@@ -592,6 +592,10 @@ enum CallResultDest<'a> {
     Stack,
 }
 
+#[cfg(feature = "structure-map")]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct StructureMapBuilder {}
+
 impl<'ctx> ByteCompiler<'ctx> {
     /// Represents a placeholder address that will be patched later.
     const DUMMY_ADDRESS: Address = Address::new(u32::MAX);

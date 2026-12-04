@@ -91,6 +91,17 @@ xsum = ["dep:xsum"]
 # Native Backtraces
 native-backtrace = []
 
+# Enable support for JIT compilation
+jit = [
+    "dep:cranelift-codegen",
+    "dep:cranelift-frontend",
+    "dep:cranelift-module",
+    "dep:cranelift-jit",
+    "dep:cranelift-native",
+]
+
+structure-map = []
+
 [dependencies]
 tag_ptr.workspace = true
 boa_interner.workspace = true
@@ -121,8 +132,8 @@ small_btree.workspace = true
 pastey.workspace = true
 thiserror.workspace = true
 dashmap.workspace = true
-num_enum.workspace = true
 thin-vec.workspace = true
+num_enum.workspace = true
 itertools = { workspace = true, default-features = false, features = ["use_alloc"] }
 icu_normalizer = { workspace = true, features = [
     "compiled_data",
@@ -198,6 +209,13 @@ iana-time-zone = { workspace = true, optional = true }
 web-time = { workspace = true, optional = true }
 # NOTE: This enables the wasm_js required for rand to work on wasm
 getrandom = { workspace = true, features = ["wasm_js"], optional = true }
+
+# JIT deps
+cranelift-codegen = { workspace = true, optional = true }
+cranelift-frontend = { workspace = true, optional = true }
+cranelift-module = { workspace = true, optional = true }
+cranelift-jit = { workspace = true, optional = true }
+cranelift-native = { workspace = true, optional = true }
 
 [dev-dependencies]
 criterion.workspace = true
