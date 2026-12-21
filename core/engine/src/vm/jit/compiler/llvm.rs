@@ -206,8 +206,11 @@ done:"
 }
 
 pub(super) fn compile(plan: &Plan) -> Option<Compiled> {
+    compile_ir(&ir(plan))
+}
+
+pub(super) fn compile_ir(text: &str) -> Option<Compiled> {
     static INIT: Once = Once::new();
-    let text = ir(plan);
     // SAFETY: the C parser consumes a copy of the input. Each compilation
     // has its own context. Only verified modules reach the pass pipeline.
     unsafe {

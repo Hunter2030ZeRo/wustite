@@ -70,7 +70,7 @@ struct Plan {
 
 pub(in crate::vm::jit) struct NumberCode {
     plan: Plan,
-    page: Mmap,
+    executable: Executable,
     pub(in crate::vm::jit) stats: LoopStats,
 }
 
@@ -323,25 +323,60 @@ fn kind(base: &JsValue) -> Option<Kind> {
     }
 }
 
+#[cfg(feature = "jit-number-bench")]
+mod compare;
+
+enum Executable {
+    SnakeDance(Mmap),
+    #[cfg(feature = "jit-number-bench")]
+    Cranelift(Box<super::super::clif::Compiled>),
+    #[cfg(feature = "jit-number-bench")]
+    Llvm(super::super::llvm::Compiled),
+}
+
 impl NumberCode {
+    pub(in crate::vm::jit) fn tier(&self) -> usize {
+        match &self.executable {
+            Executable::SnakeDance(_) => 0,
+            #[cfg(feature = "jit-number-bench")]
+            Executable::Cranelift(_) => 1,
+            #[cfg(feature = "jit-number-bench")]
+            Executable::Llvm(_) => 2,
+        }
+    }
+
     pub(in crate::vm::jit) fn compile(ctx: &Context, id: RegionId) -> Option<Self> {
         let plan = Plan::read(ctx, id)?;
-        let page = emit(&plan)?;
+        #[cfg(feature = "jit-number-bench")]
+        let executable = compare::compile(&plan)?;
+        #[cfg(not(feature = "jit-number-bench"))]
+        let executable = Executable::SnakeDance(emit(&plan)?);
         let stats = LoopStats {
             region_compilations: 1,
             number_compilations: 1,
             ..Default::default()
         };
-        Some(Self { plan, page, stats })
+        Some(Self {
+            plan,
+            executable,
+            stats,
+        })
     }
 
     fn run_views(&self, ctx: &Context, f: &mut Frame, i: usize) -> Option<i32> {
         let Some(&(r, k)) = self.plan.arrays.get(i) else {
             type Entry = unsafe extern "C" fn(*mut Frame) -> i32;
+            let ptr = match &self.executable {
+                Executable::SnakeDance(page) => page.as_ptr(),
+                #[cfg(feature = "jit-number-bench")]
+                Executable::Cranelift(c) => c.entry,
+                #[cfg(feature = "jit-number-bench")]
+                Executable::Llvm(c) => c.entry,
+            };
             // SAFETY: All views have been checked for type, byte extent and
             // lifetime. Their read borrows are held in the enclosing calls.
             // The emitter bounds checks every index and makes no calls.
-            return Some(unsafe { std::mem::transmute::<*const u8, Entry>(self.page.as_ptr())(f) });
+            return Some(unsafe { std::mem::transmute::<*const u8, Entry>(ptr)(f) });
         };
         let base = ctx.vm.get_register(self.plan.regs[r as usize]);
         let obj = base.as_object()?;

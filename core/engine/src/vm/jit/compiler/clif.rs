@@ -26,6 +26,12 @@ impl Drop for Compiled {
 }
 
 pub(super) fn compile(plan: &Plan) -> Option<Compiled> {
+    compile_ir(|b| lower(b, plan))
+}
+
+pub(super) fn compile_ir(
+    lower: impl FnOnce(&mut FunctionBuilder<'_>) -> Option<()>,
+) -> Option<Compiled> {
     let builder =
         JITBuilder::with_flags(&[("opt_level", "speed")], default_libcall_names()).ok()?;
     let mut owner = Compiled {
@@ -41,6 +47,16 @@ pub(super) fn compile(plan: &Plan) -> Option<Compiled> {
         .ok()?;
     let mut fctx = FunctionBuilderContext::new();
     let mut b = FunctionBuilder::new(&mut ctx.func, &mut fctx);
+    lower(&mut b)?;
+    b.seal_all_blocks();
+    b.finalize(module.target_config());
+    module.define_function(id, &mut ctx).ok()?;
+    module.finalize_definitions().ok()?;
+    owner.entry = module.get_finalized_function(id);
+    Some(owner)
+}
+
+fn lower(b: &mut FunctionBuilder<'_>, plan: &Plan) -> Option<()> {
     let entry = b.create_block();
     let head = b.create_block();
     let done = b.create_block();
@@ -159,10 +175,5 @@ pub(super) fn compile(plan: &Plan) -> Option<Compiled> {
     b.switch_to_block(fail);
     let minus = b.ins().iconst(I32, -1);
     b.ins().return_(&[minus]);
-    b.seal_all_blocks();
-    b.finalize(module.target_config());
-    module.define_function(id, &mut ctx).ok()?;
-    module.finalize_definitions().ok()?;
-    owner.entry = module.get_finalized_function(id);
-    Some(owner)
+    Some(())
 }

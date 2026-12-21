@@ -1,12 +1,14 @@
 //! Reproducible Number, array, object, string and call workloads.
-//! Run from the workspace root with or without --features snakedance.
+//! See docs/snakedance.md for pinned Number backend comparisons.
 use boa_engine::{Context, JsValue, Source};
 use std::time::Instant;
 
 const N: usize = 16384;
 
 fn main() {
-    println!("case,cold_ns,median_ns,p95_ns,native_pct,compile_ns,bailouts,checksum");
+    println!(
+        "case,cold_ns,median_ns,p95_ns,native_pct,compile_ns,bailouts,sd_iters,clif_iters,llvm_iters,checksum"
+    );
     for (name, src, inputs) in [
         (
             "ema",
@@ -82,16 +84,15 @@ fn bench(name: &str, src: &str, inputs: &[&str], n: usize, samples: usize) {
         }
         fun.codeblock()
             .jit_loop_stats()
-            .fold((0u64, 0u128, 0u64), |(work, ns, b), s| {
-                (
-                    work + s.iterations.iter().sum::<u64>(),
-                    ns + s.compile_ns.iter().sum::<u128>(),
-                    b + s.bailouts,
-                )
+            .fold(([0u64; 3], 0u128, 0u64), |(mut work, ns, b), s| {
+                for (total, n) in work.iter_mut().zip(s.iterations) {
+                    *total += n;
+                }
+                (work, ns + s.compile_ns.iter().sum::<u128>(), b + s.bailouts)
             })
     };
     #[cfg(not(all(feature = "snakedance", target_arch = "x86_64", target_os = "linux")))]
-    let stats = || (0u64, 0u128, 0u64);
+    let stats = || ([0u64; 3], 0u128, 0u64);
     let run = |ctx: &mut Context| {
         f.call(&JsValue::undefined(), &args, ctx)
             .unwrap()
@@ -119,10 +120,25 @@ fn bench(name: &str, src: &str, inputs: &[&str], n: usize, samples: usize) {
     }
     times.sort_unstable();
     let (work, ns, b) = stats();
-    let pct = (work - before.0) as f64 * 100.0 / (n * samples) as f64;
+    let counts: [u64; 3] = std::array::from_fn(|i| work[i] - before.0[i]);
+    let [sd, clif, llvm] = counts;
+    #[cfg(feature = "jit-number-bench")]
+    {
+        let backend =
+            std::env::var("WUSTITE_NUMBER_BACKEND").unwrap_or_else(|_| "snakedance".into());
+        let tier = ["snakedance", "cranelift", "llvm"]
+            .iter()
+            .position(|s| *s == backend)
+            .expect("invalid backend");
+        let supported = !matches!(name, "properties/access" | "strings/concat");
+        assert_eq!(counts[tier] > 0, supported, "{backend} {name} {counts:?}");
+        assert_eq!(counts[tier], counts.iter().sum::<u64>(), "{backend} {name}");
+        assert_eq!(ns, before.1, "compilation in timed samples: {name}");
+    }
+    let pct = counts.iter().sum::<u64>() as f64 * 100.0 / (n * samples) as f64;
     assert!(pct <= 100.0);
     println!(
-        "{name},{first},{},{},{pct:.4},{ns},{b},{:016x}",
+        "{name},{first},{},{},{pct:.4},{ns},{b},{sd},{clif},{llvm},{:016x}",
         times[samples / 2],
         times[(95 * samples).div_ceil(100) - 1],
         expected.to_bits()

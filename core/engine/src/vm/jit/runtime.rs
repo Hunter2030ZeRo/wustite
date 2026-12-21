@@ -72,9 +72,9 @@ pub struct LoopStats {
     pub linear_memory_ops: u16,
     /// Same estimate for the last installed SnakeDance version of that plan.
     pub snakedance_memory_ops: u16,
-    /// SnakeDance Number regions compiled for this site.
+    /// Number regions compiled for this site.
     pub number_compilations: u32,
-    /// Completed iterations in Number regions, also included in iterations[0].
+    /// Completed iterations in Number regions, also included in per-tier iterations.
     pub number_iterations: u64,
     /// Number of interference graphs built, at most one per tier 1 plan.
     pub color_attempts: u32,
@@ -275,7 +275,7 @@ fn run_ready(
         if !state.checked_number.replace(true) {
             let start = Instant::now();
             if let Some(mut code) = NumberCode::compile(ctx, id) {
-                code.stats.compile_ns[0] = start.elapsed().as_nanos();
+                code.stats.compile_ns[code.tier()] = start.elapsed().as_nanos();
                 *cache = Some(Box::new(code));
             }
         }
@@ -292,7 +292,7 @@ fn run_ready(
             };
             state.retry_after.set(0);
             code.stats.number_iterations += u64::from(n);
-            code.stats.iterations[0] += u64::from(n);
+            code.stats.iterations[code.tier()] += u64::from(n);
             drop(cache);
             for (r, v) in values.into_iter().take(len) {
                 ctx.vm.set_register(r, v);

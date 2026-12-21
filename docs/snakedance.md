@@ -77,7 +77,7 @@ No compiled code stores a heap address between calls. The Number frame
 tracks receiver aliases separately from numbers. A failed check discards
 the private frame and restarts the batch at the original entry. Consecutive
 failures increase the retry interval. A successful batch commits the
-registers and completed iteration count. Number regions remain in tier 1.
+registers and completed iteration count. By default Number regions remain in tier 1.
 Their fixed XMM allocation is independent of integer register coloring.
 The trace recorder and upper tiers below apply to the integer path.
 
@@ -259,3 +259,44 @@ nor coverage of nested callees. Timings include all checks, snapshots,
 native execution, writeback and interpreter work. Compilation time and
 bailouts are cumulative for the function. WUSTITE_DUMP prints bytecode
 to stderr for inspection outside the timed sections.
+
+### Comparing Number backends
+
+On Linux x86-64 the optional `jit-number-bench` feature builds all three
+Number emitters into a single executable. It reads `WUSTITE_NUMBER_BACKEND`
+once per process on first Number compilation. The default is `snakedance`.
+The alternative values `cranelift` and `llvm` compile the same Number plan
+directly at the same backedge threshold. This setting leaves integer
+promotion unchanged. Normal builds ignore it.
+
+All emitters share input validation, snapshots, batch limit, rollback and
+commit. Cranelift uses speed optimization. LLVM uses the existing O2 and
+MCJIT pipeline. Each checks the exact index round trip and unsigned bounds
+before accessing a view. No fast math is requested. The three iteration
+columns count work committed by each backend during timed calls. Native
+coverage must come from the requested tier. The property-call and string
+concatenation scripts serve as interpreter controls.
+
+Run from the workspace root with an available CPU selected for taskset.
+The following commands assume the default Cargo target directory.
+
+```sh
+export CARGO_PROFILE_RELEASE_LTO=false
+export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+cargo build --locked --release -p boa_engine --example js_workloads
+cp target/release/examples/js_workloads target/js_interpreter
+cargo build --locked --release -p boa_engine --features jit-number-bench --example js_workloads
+taskset -c 2 python3 benches/compare_number.py target/js_interpreter target/release/examples/js_workloads > number.csv
+for backend in snakedance cranelift llvm
+do
+    WUSTITE_NUMBER_BACKEND=$backend cargo test --locked -p boa_engine --lib --features jit-number-bench
+done
+```
+
+The driver rotates process order over eight rounds, reversing the order
+after four rounds. Use the median of each case's eight per-process medians.
+Compilation includes plan construction and executable setup for the
+selected tier. The first case (ema) also pays any lazy process initialization.
+The prototype case sums compilation across three loops. These are direct
+compilation costs. Automatic promotion could reuse a plan and has separate
+transition costs.
