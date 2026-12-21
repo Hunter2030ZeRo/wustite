@@ -1,211 +1,219 @@
-# Boa
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/wustite-dark.svg">
+    <img alt="Wustite" width="410" src="assets/wustite-light.svg">
+  </picture>
+</h1>
 
 <p align="center">
-  <a href="https://boajs.dev/">
-    <picture>
-      <source
-        media="(prefers-color-scheme: dark)"
-        srcset="https://raw.githubusercontent.com/boa-dev/boa/refs/tags/v0.21/assets/logo_yellow.svg">
-      <source
-        media="(prefers-color-scheme: light)"
-        srcset="https://raw.githubusercontent.com/boa-dev/boa/refs/tags/v0.21/assets/logo_black.svg">
-      <img
-        alt="Boa logo"
-        style="width:auto;"
-        src="https://raw.githubusercontent.com/boa-dev/boa/refs/tags/v0.21/assets/logo.png">
-    </picture>
-    </a>
+  <strong>One loop. Three compilers. One shared plan.</strong>
 </p>
 
-Boa is an experimental JavaScript lexer, parser and interpreter written in Rust 🦀, it has support for **more** than 90% of the latest ECMAScript specification. We continuously improve the conformance to keep up with the ever-evolving standard.
+<p align="center">
+  <a href="https://github.com/boa-dev/boa"><img alt="Built on Boa" src="https://img.shields.io/badge/built_on-Boa-f7df1e?logo=javascript"></a>
+  <a href="Cargo.toml"><img alt="Rust 1.100+" src="https://img.shields.io/badge/Rust-1.100%2B-ed571e?logo=rust"></a>
+  <a href="docs/snakedance.md"><img alt="Native JIT on Linux x86-64" src="https://img.shields.io/badge/JIT-Linux%20x86--64-3977c4?logo=linux"></a>
+  <a href="LICENSE-MIT"><img alt="MIT or Unlicense" src="https://img.shields.io/badge/license-MIT%20or%20Unlicense-37875b"></a>
+</p>
 
-[![Build Status][build_badge]][build_link]
-[![codecov](https://codecov.io/gh/boa-dev/boa/branch/main/graph/badge.svg)](https://codecov.io/gh/boa-dev/boa)
-[![Crates.io](https://img.shields.io/crates/v/boa_engine.svg)](https://crates.io/crates/boa_engine)
-[![Docs.rs](https://docs.rs/boa_engine/badge.svg)](https://docs.rs/boa_engine)
-[![Discord](https://img.shields.io/discord/595323158140158003?logo=discord)](https://discord.gg/tUFFk9Y)
-[![Matrix](https://img.shields.io/matrix/boa:matrix.org?logo=matrix)](https://matrix.to/#/#boa:matrix.org)
+**Wustite** is an experimental JavaScript engine written in Rust 🦀 and forked from [Boa](https://github.com/boa-dev/boa).
+It starts in Boa's bytecode interpreter. When the projected savings on a loop cover the cost of compilation,
+**SnakeDance** emits x86-64 machine code directly. A long-running loop can move on to
+**Cranelift** and **LLVM** before the function returns.
 
-[build_badge]: https://github.com/boa-dev/boa/actions/workflows/rust.yml/badge.svg?event=push&branch=main
-[build_link]: https://github.com/boa-dev/boa/actions/workflows/rust.yml?query=event%3Apush+branch%3Amain
+## ⚡️ Quick start
 
-## ⚡️ Live Demo (Wasm)
+With [Rust](https://rustup.rs/) 1.100 or newer, try the interpreter and then run your first native loop.
 
-Try out the engine now at the live Wasm playground [here](https://boajs.dev/playground)!
+```sh
+git clone https://github.com/Hunter2030ZeRo/wustite.git
+cd wustite
+cargo run --locked -p boa_cli -- examples/scripts/helloworld.js
+cargo run --locked -p boa_engine --features snakedance --example snakedance
+```
 
-Prefer a CLI? Feel free to try out `boa_cli`!
-
-## 📦 Crates
-
-Boa currently publishes and actively maintains the following crates:
-
-- **`boa_ast`** - Boa's ECMAScript Abstract Syntax Tree
-- **`boa_cli`** - Boa's CLI && REPL implementation
-- **`boa_engine`** - Boa's implementation of ECMAScript builtin objects and
-  execution
-- **`boa_gc`** - Boa's garbage collector
-- **`boa_interner`** - Boa's string interner
-- **`boa_parser`** - Boa's lexer and parser
-- **`boa_icu_provider`** - Boa's ICU4X data provider
-- **`boa_runtime`** - Boa's WebAPI features
-- **`boa_string`** - Boa's ECMAScript string implementation.
-- **`tag_ptr`** - Utility library that enables a pointer to be associated with a tag of type `usize`.
+The SnakeDance example calls `sum(20_000)` 600 times and checks every answer. It times the first call
+and reports the median and p95 of the last 100 calls. Native builds also print per-tier statistics.
 
 > [!NOTE]
->
-> The `Boa` and `boa_unicode` crates are deprecated.
+> Native compilation is opt-in on **Linux x86-64**. Other targets use the interpreter.
+> SnakeDance works without Cranelift or LLVM. The final tier needs a linkable `libLLVM.so`.
 
-## 🚀 Example
+## 🐍 Inside SnakeDance
 
-To start using Boa simply add the `boa_engine` crate to your `Cargo.toml`:
+How soon is a loop worth compiling? Consider the function in the [example](core/engine/examples/snakedance.rs).
+
+```js
+function sum(n) {
+  let x = 0;
+  for (let i = 0; i < n; i++) x += i;
+  return x;
+}
+
+sum(20_000); // 199990000
+```
+
+**Before the first call**, the bytecode compiler records where the loop starts, jumps back and exits.
+Wustite builds the rest of the [structure map](docs/structure_map.md) on demand in native builds.
+
+**On the fifth jump back**, the interpreter can already estimate the remaining work for a loop like this one.
+If the expected savings cover compilation, SnakeDance can start while the first call is still running.
+
+**As the loop heats up**, the next compiler takes the validated plan, including the branch targets
+and the set of registers to write back. Each backend generates its own code without decoding the loop again.
+
+| Tier | Engine                                               | What happens here                                                | Cargo feature on `boa_engine` |
+| ---- | ---------------------------------------------------- | ---------------------------------------------------------------- | ----------------------------- |
+| 0    | [Boa VM](docs/vm.md)                                 | Executes bytecode and collects loop profiles when JIT is enabled | Default                       |
+| 1    | [SnakeDance](docs/snakedance.md)                     | Emits native code for a trace or a whole loop region             | `snakedance`                  |
+| 2    | [Cranelift](core/engine/src/vm/jit/compiler/clif.rs) | Compiles the same plan after 262,144 committed tier 1 iterations | `jit` or `jit-cranelift`      |
+| 3    | [LLVM](core/engine/src/vm/jit/compiler/llvm.rs)      | Optimizes at O2 after 8,388,608 committed tier 2 iterations      | `jit-llvm`                    |
+
+Selecting a native tier also enables all lower tiers. Promotion happens at the next eligible entry.
+The thresholds are experimental. If a promotion fails, the current code stays in use.
+
+### 🔬 Watch the handoff
+
+Inspect `sum` without calling it, then run it with all three native compilers enabled.
+
+```sh
+cargo run --locked -p boa_engine --features structure-map --example structure_map
+cargo run --locked -p boa_engine --features jit-llvm --example snakedance
+```
+
+The first example finds **20 instructions, 6 basic blocks and 2 regions** in this version of `sum`.
+The second prints `LoopStats`. Here are three fields from a run on Linux x86-64.
+
+```text
+region_decodes: 1
+tier_reuses: [1, 1]
+iterations: [279982, 8399580, 3319834]
+```
+
+That's one decode of the loop and two successful handoffs. The three entries in `iterations`
+count loop iterations completed by SnakeDance, Cranelift and LLVM, in that order. The exact split can vary.
+
+### 🧩 Beyond integer loops
+
+- **Branches.** SnakeDance can trace the path taken through an integer loop. Frequent guard misses can trigger compilation of [both arms and their join](docs/snakedance.md#trace-and-region-selection).
+- **Registers.** Integer plans start with linear scan. Wustite tries [graph coloring](docs/snakedance.md#adaptive-register-allocation) when fewer memory accesses could repay recompilation before Cranelift takes over.
+- **JavaScript values.** [Number regions](docs/snakedance.md#javascript-number-regions) handle patterns such as `a[i] * b[i]` on typed arrays, `rows[i].price`, string length and small single-argument calls. A getter, a proxy or a failed type check can send execution back to the interpreter.
+
+## 📊 Benchmarks
+
+Compare the interpreter and SnakeDance on the same [JavaScript workloads](core/engine/examples/js_workloads.rs).
+The harness checks results against the interpreter and reports cold calls separately from warm samples.
+
+```sh
+cargo run --locked --release -p boa_engine --example js_workloads
+cargo run --locked --release -p boa_engine --features snakedance --example js_workloads
+```
+
+**When does a structure map help?** In a [13-case experiment](docs/structure_map.md#initial-measurements)
+on a Core Ultra 9 185H, we measured the time from parsing to the first return. Building region data on demand
+and adapting when to compile cut median startup time by **3.31%** compared with building the full map eagerly.
+Across the 12 cases that ran native code, the first JIT preparation and compilation took **21.19% longer**.
+Warm time changed by less than 0.1%.
+
+See the [four map strategies](docs/structure_map.md#controlled-snakedance-ablation) or
+[compare all three Number backends](docs/snakedance.md#comparing-number-backends) on your own machine.
+
+## 🚀 Embed Wustite in Rust
+
+The fork keeps Boa's crate names. To use SnakeDance in your own project, point Cargo at this repository.
 
 ```toml
 [dependencies]
-boa_engine = "0.21.0"
+boa_engine = { git = "https://github.com/Hunter2030ZeRo/wustite.git", features = ["snakedance"] }
 ```
 
-Then in `main.rs`, copy the below:
+Try the following in `src/main.rs`. How does JavaScript finish the addition?
 
 ```rust
-use boa_engine::{Context, Source, JsResult};
+//! Evaluate JavaScript with Wustite.
+use boa_engine::{Context, JsResult, Source};
 
 fn main() -> JsResult<()> {
-  let js_code = r#"
-      let two = 1 + 1;
-      let definitely_not_four = two + "2";
+    let mut context = Context::default();
+    let result = context.eval(Source::from_bytes(r#"
+        const two = 1 + 1;
+        const definitelyNotFour = two + "2";
+        definitelyNotFour
+    "#))?;
 
-      definitely_not_four
-  "#;
-
-  // Instantiate the execution context
-  let mut context = Context::default();
-
-  // Parse the source code
-  let result = context.eval(Source::from_bytes(js_code))?;
-
-  println!("{}", result.display());
-
-  Ok(())
+    println!("{}", result.display());
+    Ok(())
 }
-
 ```
 
-Now, all that's left to do is `cargo run`.
+Run `cargo run` to see `"22"`. The first addition produces a number. The second concatenates strings.
 
-Congrats! You've executed your first JavaScript code using Boa!
+## ⚙️ Command line
 
-## 🔎 Documentation
+Run `cargo run --locked -p boa_cli` to open the REPL. The executable is still called `boa`.
+Pass the engine feature through Cargo to enable native loops in a script.
 
-For more information on Boa's API, feel free to check out our documentation.
+```sh
+cargo run --locked -p boa_cli --features boa_engine/snakedance -- examples/scripts/helloworld.js
+cargo run --locked -p boa_cli -- --help
+```
 
-[**API Documentation**](https://docs.rs/boa_engine/latest/boa_engine/)
+<details>
+<summary>🕸️ WebAssembly</summary>
 
-## 🏅 Conformance
-
-To know more details about Boa's conformance surrounding the _ECMAScript_ specification,
-you can check out our _ECMAScript Test262_ test suite results [here](https://boajs.dev/conformance).
-
-## 🪚 Contributing
-
-Please, check the [CONTRIBUTING.md](CONTRIBUTING.md) file to know how to
-contribute in the project. You will need Rust installed and an editor. We have
-some configurations ready for VSCode.
-
-### 🐛 Debugging
-
-Check [debugging.md](./docs/debugging.md) for more info on debugging.
-
-### 🕸 Web Assembly
-
-> [!IMPORTANT]
->
-> This only applies to `wasm32-unknown-unknown` target,
-> `WASI` and `Emscripten` target variants are handled automatically.
-
-- Enable the `js` feature flag.
-- Set `RUSTFLAGS='--cfg getrandom_backend="wasm_js"'`
-
-The `rustflags` can also be set by adding a `.cargo/config.toml` file in the project root directory:
+For `wasm32-unknown-unknown`, enable the `js` feature on `boa_engine` and add the following
+to `.cargo/config.toml`. WASI and Emscripten handle this automatically.
 
 ```toml
 [target.wasm32-unknown-unknown]
 rustflags = '--cfg getrandom_backend="wasm_js"'
 ```
 
-For more information see: [`getrandom` WebAssembly Support][getrandom-webassembly-support]
+See [getrandom's WebAssembly support](https://docs.rs/getrandom/latest/getrandom/index.html#webassembly-support).
+The [Boa playground](https://boajs.dev/playground) runs the upstream interpreter.
 
-[getrandom-webassembly-support]: https://docs.rs/getrandom/latest/getrandom/index.html#webassembly-support
+</details>
 
-## ⚙️ Usage
+## 📦 Crates
 
-- Clone this repo.
-- Run with `cargo run -- test.js` in the project root directory where `test.js` is a path to an existing JS file with any valid JS code.
-- If any JS doesn't work then it's a bug. Please raise an [issue](https://github.com/boa-dev/boa/issues/)!
+| Area               | Workspace crates                                                                                                |
+| ------------------ | --------------------------------------------------------------------------------------------------------------- |
+| Parsing            | [`boa_parser`](core/parser), [`boa_ast`](core/ast), [`boa_interner`](core/interner)                             |
+| Execution          | [`boa_engine`](core/engine) · [bytecode compiler](core/engine/src/bytecompiler) · [JIT](core/engine/src/vm/jit) |
+| Memory and strings | [`boa_gc`](core/gc), [`boa_string`](core/string), [`boa_icu_provider`](core/icu_provider)                       |
+| Host APIs          | [`boa_runtime`](core/runtime), [`boa_wintertc`](core/wintertc)                                                  |
+| CLI and bindings   | [`boa_cli`](cli), [`boa_ffi`](ffi/boa_ffi), [`boa_wasm`](ffi/wasm)                                              |
+| Utilities          | [`boa_macros`](core/macros), [`small_btree`](utils/small_btree), [`tag_ptr`](utils/tag_ptr)                     |
 
-### Example
+## 🔎 Documentation
 
-![Example](docs/img/latestDemo.gif)
+- [Bytecode compiler](docs/bytecompiler.md) · [Virtual machine](docs/vm.md) · [Object shapes](docs/shapes.md)
+- [Structure maps](docs/structure_map.md) · [SnakeDance and tiered compilation](docs/snakedance.md)
+- [Debugging](docs/debugging.md) · [Profiling](docs/profiling.md) · [Rust examples](examples)
 
-### Command-line Options
+For API documentation matching your checkout, run `cargo doc --locked -p boa_engine --features snakedance --no-deps --open`.
 
-```txt
-Usage: boa [OPTIONS] [FILE]...
+## 🪚 Contributing
 
-Arguments:
-  [FILE]...  The JavaScript file(s) to be evaluated
+Start with the [contributing guide](CONTRIBUTING.md). For a JIT change, run the focused tests
+and exercise both predictable and alternating branches.
 
-Options:
-      --strict                        Run in strict mode
-  -a, --dump-ast [<FORMAT>]           Dump the AST to stdout with the given format [possible values: debug, json, json-pretty]
-  -t, --trace                         Dump the AST to stdout with the given format
-      --vi                            Use vi mode in the REPL
-  -O, --optimize
-      --optimizer-statistics
-      --flowgraph [<FORMAT>]          Generate instruction flowgraph. Default is Graphviz [possible values: graphviz, mermaid]
-      --flowgraph-direction <FORMAT>  Specifies the direction of the flowgraph. Default is top-top-bottom [possible values: top-to-bottom, bottom-to-top, left-to-right, right-to-left]
-      --debug-object                  Inject debugging object `$boa`
-      --test262-object                Inject the test262 host object `$262`
-  -m, --module                        Treats the input files as modules
-  -r, --root <ROOT>                   Root path from where the module resolver will try to load the modules [default: .]
-  -h, --help                          Print help (see more with '--help')
-  -V, --version                       Print version
+```sh
+cargo test --locked -p boa_engine --features snakedance --lib vm::jit
+cargo run --locked -p boa_engine --features snakedance --example trace_region
 ```
 
-## 🧭 Roadmap
+Send Wustite changes to [this fork](https://github.com/Hunter2030ZeRo/wustite/pulls).
+For a miscompiled loop, include the smallest JavaScript example you can find, the Cargo features
+you enabled and the results with and without the JIT.
 
-See [Milestones](https://github.com/boa-dev/boa/milestones).
+## 💛 Built on Boa
 
-## 📊 Benchmarks
-
-The current benchmarks are taken from v8's benchmark that you can find [here][boa-benchmarks]. You can also view the results of nightly benchmark runs comparing Boa with other JavaScript engines [here](https://boajs.dev/benchmarks).
-
-If you wish to run the benchmarks locally, then run Boa in release using the `combined.js` script which contains all the sub-benchmarks in the `bench-v8` directory.
-
-```bash
-cargo run --release -p boa_cli -- bench-v8/combined.js
-```
-
-> [!TIP]
->
-> If you'd like to run only a subset of the benchmarks, you can modify the `Makefile` located in the [`bench-v8` directory][boa-benchmarks].
-> Comment out the benchmarks you don't want to include, then run `make`. After that, you can run Boa using the same command as above.
-
-[boa-benchmarks]: https://github.com/boa-dev/data/tree/benchmarks/bench
-
-## 🧠 Profiling
-
-See [Profiling](./docs/profiling.md).
-
-## 📆 Changelog
-
-See [CHANGELOG.md](./CHANGELOG.md).
-
-## 💬 Communication
-
-Feel free to contact us on [Matrix](https://matrix.to/#/#boa:matrix.org) if you have any questions.
-Contributor discussions take place on the same Matrix Space if you're interested in contributing.
-We also have a [Discord](https://discord.gg/tUFFk9Y) for any questions or issues.
+Wustite builds on the work of the [Boa contributors](https://github.com/boa-dev/boa/graphs/contributors).
+The [published crates](https://crates.io/crates/boa_engine), [API reference](https://docs.rs/boa_engine/),
+[Test262 results](https://boajs.dev/conformance) and [changelog](CHANGELOG.md) describe upstream Boa.
+You can meet the Boa community on [Matrix](https://matrix.to/#/#boa:matrix.org) and [Discord](https://discord.gg/tUFFk9Y).
 
 ## ⚖️ License
 
-This project is licensed under the [Unlicense](./LICENSE-UNLICENSE) or [MIT](./LICENSE-MIT) licenses, at your option.
+This project is licensed under the [Unlicense](LICENSE-UNLICENSE) or [MIT](LICENSE-MIT) licenses, at your option.
