@@ -1,7 +1,7 @@
 mod payback;
-use super::structure_map::RegionSummary;
+use super::structure_map::{RegionId, RegionSummary};
 use super::{
-    compiler::Code,
+    compiler::{Code, NumberCode},
     lowering::{Frame, LIMIT, MAX_OPS, Plan, SIDE_UNIT, SLOTS},
     recording::{Recording, has_branch},
 };
@@ -24,6 +24,9 @@ const COLOR_TRAFFIC: u64 = 65_536;
 struct State {
     hits: Cell<u32>,
     inner: RefCell<Option<Box<Active>>>,
+    number: RefCell<Option<Box<NumberCode>>>,
+    checked_number: Cell<bool>,
+    retry_after: Cell<u32>,
 }
 
 impl std::fmt::Debug for State {
@@ -69,6 +72,10 @@ pub struct LoopStats {
     pub linear_memory_ops: u16,
     /// Same estimate for the last installed SnakeDance version of that plan.
     pub snakedance_memory_ops: u16,
+    /// SnakeDance Number regions compiled for this site.
+    pub number_compilations: u32,
+    /// Completed iterations in Number regions, also included in iterations[0].
+    pub number_iterations: u64,
     /// Number of interference graphs built, at most one per tier 1 plan.
     pub color_attempts: u32,
     /// Replacements that reduced the estimated loop-body scratch accesses.
@@ -107,6 +114,9 @@ impl crate::vm::CodeBlock {
                 .0
                 .get()
                 .map_or_else(LoopStats::default, |states| {
+                    if let Some(code) = states[i].number.borrow().as_ref() {
+                        return code.stats;
+                    }
                     states[i]
                         .inner
                         .borrow()
@@ -229,15 +239,71 @@ pub(in crate::vm) fn on_backedge(ctx: &mut Context, tail: u32, recorder: &mut Op
         .0
         .get_or_init(|| (0..sites.len()).map(|_| State::default()).collect());
     let state = &states[id.0 as usize];
-    let exit = site.end;
-    let register_count = block.register_count;
     let hits = state.hits.get();
     if hits == u32::MAX {
         return;
     }
-    if recorded.is_none() && hits < WARMUP {
+    if recorded.is_none() && hits < WARMUP.max(state.retry_after.get()) {
         state.hits.set(hits + 1);
         return;
+    }
+    run_ready(ctx, tail, id, recorder, recorded);
+}
+
+// Unsupported loops still reach on_backedge on every iteration. Keep the
+// native frames and the compiler out of the common disabled-site path.
+#[inline(never)]
+fn run_ready(
+    ctx: &mut Context,
+    tail: u32,
+    id: RegionId,
+    recorder: &mut Option<Recording>,
+    recorded: Option<Recording>,
+) {
+    let block = &ctx.vm.frame().code_block;
+    let map = block.structure_map();
+    let site = &map.loop_regions()[id.0 as usize];
+    let state = &block
+        .jit_profile
+        .0
+        .get()
+        .expect("profile created on backedge")[id.0 as usize];
+    let exit = site.end;
+    let register_count = block.register_count;
+    if site.summary.barriers != 0 && recorded.is_none() {
+        let mut cache = state.number.borrow_mut();
+        if !state.checked_number.replace(true) {
+            let start = Instant::now();
+            if let Some(mut code) = NumberCode::compile(ctx, id) {
+                code.stats.compile_ns[0] = start.elapsed().as_nanos();
+                *cache = Some(Box::new(code));
+            }
+        }
+        if let Some(code) = cache.as_mut() {
+            let Some((n, values, len)) = code.run(ctx) else {
+                code.stats.bailouts += 1;
+                // A failed speculative array scan can be linear in its length.
+                // Back off repeated failures instead of rescanning every 32 iterations.
+                state
+                    .retry_after
+                    .set((state.retry_after.get() * 2).clamp(WARMUP, LIMIT as u32));
+                state.hits.set(0);
+                return;
+            };
+            state.retry_after.set(0);
+            code.stats.number_iterations += u64::from(n);
+            code.stats.iterations[0] += u64::from(n);
+            drop(cache);
+            for (r, v) in values.into_iter().take(len) {
+                ctx.vm.set_register(r, v);
+            }
+            let frame = ctx.vm.frame_mut();
+            frame.loop_iteration_count = frame.loop_iteration_count.wrapping_add(u64::from(n));
+            if n < LIMIT as u32 {
+                frame.pc = exit;
+            }
+            return;
+        }
     }
     let mut cache = state.inner.borrow_mut();
     let mut scratch: Frame = [0; SLOTS];

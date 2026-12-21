@@ -1,0 +1,668 @@
+//! Read-only Number regions. Each batch borrows its indexed inputs only
+//! during the native call. The executable never embeds GC addresses.
+use super::{LIMIT, MAX_OPS, Mmap, MmapMut, Writer};
+use crate::{
+    Context, JsValue,
+    builtins::{
+        array_buffer::BufferObject,
+        typed_array::{TypedArray, TypedArrayKind},
+    },
+    object::IndexedProperties,
+    vm::jit::{
+        LoopStats,
+        structure_map::{Action, Operation as O, RegionId, ValueOrigin as V},
+    },
+};
+
+const N: usize = 14; // XMM14 and XMM15 are scratch.
+const VIEWS: usize = 4;
+const FIELDS: usize = 8;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct View {
+    data: *const u8,
+    len: u64,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct Frame {
+    values: [f64; N],
+    // Zero denotes a Number. Remaining tags name an original VM register.
+    tags: [u8; N],
+    fields: [f64; FIELDS],
+    views: [View; VIEWS],
+    last: [u32; VIEWS],
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    F64,
+    F32,
+    I32,
+    U8,
+    Records(O),
+}
+
+#[derive(Clone, Copy)]
+enum Inst {
+    Set(u8, u64),
+    Move(u8, u8),
+    Project(u8, u8),
+    Field(u8, u8),
+    Index(u8, u8, u8),
+    Math(O, u8, u8, u8),
+    Unless(u8, u8, bool, usize),
+    Jump(usize),
+    Nop,
+}
+
+struct Plan {
+    regs: Vec<usize>,
+    ops: Vec<Inst>,
+    fields: Vec<(u8, O)>,
+    arrays: Vec<(u8, Kind)>,
+    bindings: Vec<(u8, u32)>,
+    roots: u16,
+    tagged: u16,
+}
+
+pub(in crate::vm::jit) struct NumberCode {
+    plan: Plan,
+    page: Mmap,
+    pub(in crate::vm::jit) stats: LoopStats,
+}
+
+impl Plan {
+    fn read(ctx: &Context, id: RegionId) -> Option<Self> {
+        let block = &ctx.vm.frame().code_block;
+        let map = block.structure_map();
+        let site = map.loop_regions().get(id.0 as usize)?;
+        let facts = map.region_instructions(id)?;
+        let (tail, body) = facts.split_last()?;
+        if tail.action != Action::Jump(site.head) || body.len() > MAX_OPS + 1 {
+            return None;
+        }
+        let mut regs = Vec::new();
+        let mut slot = |r: u32| -> Option<u8> {
+            if r >= block.register_count {
+                return None;
+            }
+            let r = r as usize;
+            if let Some(i) = regs.iter().position(|x| *x == r) {
+                return Some(i as u8);
+            }
+            if regs.len() == N {
+                return None;
+            }
+            regs.push(r);
+            Some((regs.len() - 1) as u8)
+        };
+        let mut ops = Vec::with_capacity(body.len());
+        let mut fields = Vec::new();
+        let mut arrays: Vec<(u8, Kind)> = Vec::new();
+        let mut bindings = Vec::new();
+        let (mut roots, mut writes) = (0u16, 0u16);
+        let (mut tested, mut counted, mut special) = (false, false, false);
+        for f in body {
+            let forward = |pc: u32| {
+                if pc <= f.pc || pc > site.tail {
+                    return None;
+                }
+                facts.binary_search_by_key(&pc, |x| x.pc).ok()
+            };
+            let inst = match f.action {
+                Action::Count if tested && !counted => {
+                    counted = true;
+                    Inst::Nop
+                }
+                Action::Jump(pc) if counted => Inst::Jump(forward(pc)?),
+                Action::Define(v) => {
+                    let v = map.value(v)?;
+                    let d = slot(v.register)?;
+                    if let V::Binding(index) = v.origin {
+                        // GetName can be elided only when the register already
+                        // contains the exact lexical value at every entry.
+                        bindings.push((d, index));
+                        roots |= 1 << d;
+                        ops.push(Inst::Nop);
+                        continue;
+                    }
+                    writes |= 1 << d;
+                    match v.origin {
+                        V::Move(src) => Inst::Move(d, slot(src.register)?),
+                        V::NumberBits(bits) => {
+                            special = true;
+                            Inst::Set(d, bits)
+                        }
+                        V::Integer(x) => Inst::Set(d, f64::from(x).to_bits()),
+                        _ => return None,
+                    }
+                }
+                Action::Compute(s) => {
+                    let op = map.operation_site(s)?;
+                    let a = slot(op.lhs.register)?;
+                    let b = match op.rhs {
+                        Some(r) => Some(slot(r.register)?),
+                        None => None,
+                    };
+                    if let Some(v) = op.output {
+                        let d = slot(map.value(v)?.register)?;
+                        writes |= 1 << d;
+                        match op.kind {
+                            O::Named(_) | O::Length(_) | O::Element => {
+                                special = true;
+                                // Fuse only a direct element -> field use in one
+                                // basic block. No branch may enter the second op.
+                                if matches!(op.kind, O::Named(_))
+                                    && let Some(Inst::Index(row, view, _)) = ops.last().copied()
+                                    && row == a
+                                    && op
+                                        .lhs
+                                        .value
+                                        .and_then(|v| map.value(v))
+                                        .is_some_and(|v| v.pc == facts[ops.len() - 1].pc)
+                                {
+                                    arrays[view as usize].1 = Kind::Records(op.kind);
+                                    ops.push(Inst::Project(d, a));
+                                    continue;
+                                }
+                                // A locally proven copy may alias an immutable
+                                // receiver, even when Boa later reuses its slot.
+                                let root = match op.lhs.value.and_then(|v| map.value(v)) {
+                                    Some(v) if v.pc >= site.head => match v.origin {
+                                        V::Move(src) => src.register,
+                                        V::Binding(_) => op.lhs.register,
+                                        _ => return None,
+                                    },
+                                    _ => op.lhs.register,
+                                };
+                                let r = slot(root)?;
+                                roots |= 1 << r;
+                                let base = ctx.vm.get_register(root as usize);
+                                if op.kind == O::Element {
+                                    let k = kind(base)?;
+                                    let i = arrays.len();
+                                    arrays.push((r, k));
+                                    if i >= VIEWS {
+                                        return None;
+                                    }
+                                    Inst::Index(d, i as u8, b?)
+                                } else {
+                                    if fields.len() >= FIELDS {
+                                        return None;
+                                    }
+                                    fields.push((r, op.kind));
+                                    Inst::Field(d, (fields.len() - 1) as u8)
+                                }
+                            }
+                            O::Inc | O::Dec => Inst::Math(op.kind, d, a, a),
+                            O::Add | O::Sub | O::Mul | O::Div => {
+                                special |= matches!(op.kind, O::Mul | O::Div);
+                                Inst::Math(op.kind, d, a, b?)
+                            }
+                            _ => return None,
+                        }
+                    } else {
+                        let b = b?;
+                        // UCOMISD signals unordered via CF and ZF. Compare
+                        // greater-than or greater-or-equal, swapping as needed.
+                        let (x, y, equal, pc) = match op.kind {
+                            O::JumpUnlessLess(pc) => (b, a, false, pc),
+                            O::JumpUnlessLessEqual(pc) => (b, a, true, pc),
+                            O::JumpUnlessGreater(pc) => (a, b, false, pc),
+                            O::JumpUnlessGreaterEqual(pc) => (a, b, true, pc),
+                            _ => return None,
+                        };
+                        let t = if !tested && pc == site.end {
+                            tested = true;
+                            usize::MAX
+                        } else if counted {
+                            forward(pc)?
+                        } else {
+                            return None;
+                        };
+                        Inst::Unless(x, y, equal, t)
+                    }
+                }
+                _ => return None,
+            };
+            ops.push(inst);
+        }
+        if !counted || roots & writes != 0 || !special {
+            return None;
+        }
+        // Never treat an object alias as an IEEE value. Numeric writes
+        // clear the tag and every numeric use of a mixed slot checks it.
+        let mut tagged = roots;
+        // A temporary in the untaken arm may still contain undefined at
+        // the next function entry. Its first numeric write clears the tag.
+        if ops
+            .iter()
+            .any(|i| matches!(i, Inst::Jump(_) | Inst::Unless(_, _, _, 0..=MAX_OPS)))
+        {
+            tagged |= writes;
+        }
+        for &op in &ops {
+            if let Inst::Index(d, v, _) = op
+                && matches!(arrays[v as usize].1, Kind::Records(_))
+            {
+                tagged |= 1 << d;
+            }
+            if let Inst::Move(d, s) = op
+                && roots & (1 << s) != 0
+            {
+                tagged |= 1 << d;
+            }
+        }
+        Some(Self {
+            regs,
+            ops,
+            fields,
+            arrays,
+            bindings,
+            roots,
+            tagged,
+        })
+    }
+}
+
+fn field(ctx: &Context, base: &JsValue, op: O) -> Option<f64> {
+    let ic = match op {
+        O::Length(i) => {
+            if let Some(s) = base.as_string() {
+                return Some(s.len() as f64);
+            }
+            i
+        }
+        O::Named(i) => i,
+        _ => return None,
+    };
+    let mut obj = base.as_object()?;
+    let key = ctx
+        .vm
+        .frame()
+        .code_block
+        .ic
+        .get(ic as usize)?
+        .name
+        .clone()
+        .into();
+    for _ in 0..=16 {
+        if !(obj.is_ordinary() || obj.is_array()) {
+            return None;
+        }
+        let next = {
+            let object = obj.try_borrow().ok()?;
+            if let Some(prop) = object.properties().get(&key) {
+                return prop.value()?.as_number();
+            }
+            object.prototype()?
+        };
+        obj = next;
+    }
+    None
+}
+
+fn kind(base: &JsValue) -> Option<Kind> {
+    let obj = base.as_object()?;
+    if obj.is_array() {
+        return match &obj.try_borrow().ok()?.properties().indexed_properties {
+            IndexedProperties::DenseI32(_) => Some(Kind::I32),
+            IndexedProperties::DenseF64(_) | IndexedProperties::DenseElement(_) => Some(Kind::F64),
+            _ => None,
+        };
+    }
+    match obj.downcast_ref::<TypedArray>()?.kind() {
+        TypedArrayKind::Float64 => Some(Kind::F64),
+        TypedArrayKind::Float32 => Some(Kind::F32),
+        TypedArrayKind::Int32 => Some(Kind::I32),
+        TypedArrayKind::Uint8 | TypedArrayKind::Uint8Clamped => Some(Kind::U8),
+        _ => None,
+    }
+}
+
+impl NumberCode {
+    pub(in crate::vm::jit) fn compile(ctx: &Context, id: RegionId) -> Option<Self> {
+        let plan = Plan::read(ctx, id)?;
+        let page = emit(&plan)?;
+        let stats = LoopStats {
+            region_compilations: 1,
+            number_compilations: 1,
+            ..Default::default()
+        };
+        Some(Self { plan, page, stats })
+    }
+
+    fn run_views(&self, ctx: &Context, f: &mut Frame, i: usize) -> Option<i32> {
+        let Some(&(r, k)) = self.plan.arrays.get(i) else {
+            type Entry = unsafe extern "C" fn(*mut Frame) -> i32;
+            // SAFETY: All views have been checked for type, byte extent and
+            // lifetime. Their read borrows are held in the enclosing calls.
+            // The emitter bounds checks every index and makes no calls.
+            return Some(unsafe { std::mem::transmute::<*const u8, Entry>(self.page.as_ptr())(f) });
+        };
+        let base = ctx.vm.get_register(self.plan.regs[r as usize]);
+        let obj = base.as_object()?;
+        let mut run = |data: *const u8, len: usize| {
+            f.views[i] = View {
+                data,
+                len: len as u64,
+            };
+            self.run_views(ctx, f, i + 1)
+        };
+        if let Kind::Records(op) = k {
+            if !obj.is_array() {
+                return None;
+            }
+            let a = obj.try_borrow().ok()?;
+            let IndexedProperties::DenseElement(rows) = &a.properties().indexed_properties else {
+                return None;
+            };
+            if rows.len() > LIMIT as usize {
+                return None;
+            }
+            let values: Vec<f64> = rows
+                .iter()
+                .map(|row| field(ctx, row, op))
+                .collect::<Option<_>>()?;
+            return run(values.as_ptr().cast(), values.len());
+        }
+        if kind(base)? != k {
+            return None;
+        }
+        if obj.is_array() {
+            let a = obj.try_borrow().ok()?;
+            return match &a.properties().indexed_properties {
+                IndexedProperties::DenseI32(v) => run(v.as_ptr().cast(), v.len()),
+                IndexedProperties::DenseF64(v) => run(v.as_ptr().cast(), v.len()),
+                IndexedProperties::DenseElement(v) if v.len() <= LIMIT as usize => {
+                    let numbers: Vec<f64> =
+                        v.iter().map(JsValue::as_number).collect::<Option<_>>()?;
+                    run(numbers.as_ptr().cast(), numbers.len())
+                }
+                _ => None,
+            };
+        }
+        let ta = obj.downcast_ref::<TypedArray>()?;
+        let BufferObject::Buffer(buf) = ta.viewed_array_buffer() else {
+            return None;
+        };
+        let buf = buf.try_borrow().ok()?;
+        let bytes = buf.data().data()?;
+        if ta.is_out_of_bounds(bytes.len()) {
+            return None;
+        }
+        let start = ta.byte_offset() as usize;
+        let length = ta.byte_length(bytes.len()) as usize;
+        let view = bytes.get(start..start.checked_add(length)?)?;
+        let size = match k {
+            Kind::F64 => 8,
+            Kind::Records(_) => return None,
+            Kind::F32 | Kind::I32 => 4,
+            Kind::U8 => 1,
+        };
+        run(view.as_ptr(), view.len() / size)
+    }
+
+    pub(in crate::vm::jit) fn run(
+        &self,
+        ctx: &Context,
+    ) -> Option<(u32, [(usize, JsValue); N], usize)> {
+        let p = &self.plan;
+        if !p.bindings.is_empty() {
+            let frame = ctx.vm.frame();
+            let global = frame.realm.environment();
+            let env = frame.environments.current_declarative_ref(global)?;
+            if env.with() || env.poisoned() {
+                return None;
+            }
+            for &(r, index) in &p.bindings {
+                let binding = frame.code_block.bindings.get(index as usize)?;
+                if !matches!(
+                    binding.scope(),
+                    boa_ast::scope::BindingLocatorScope::GlobalDeclarative
+                ) || !JsValue::same_value(
+                    ctx.vm.get_register(p.regs[r as usize]),
+                    &global.get(binding.binding_index())?,
+                ) {
+                    return None;
+                }
+            }
+        }
+        let mut f = Frame::default();
+        for (i, &r) in p.regs.iter().enumerate() {
+            let v = ctx.vm.get_register(r);
+            if let Some(n) = v.as_number() {
+                f.values[i] = n;
+            } else if p.tagged & (1 << i) != 0 {
+                f.tags[i] = (i + 1) as u8;
+            } else {
+                return None;
+            }
+        }
+        for (i, &(r, op)) in p.fields.iter().enumerate() {
+            f.fields[i] = field(ctx, ctx.vm.get_register(p.regs[r as usize]), op)?;
+        }
+        let n = self.run_views(ctx, &mut f, 0)?;
+        if !(0..=LIMIT).contains(&n) {
+            return None;
+        }
+        let mut out = std::array::from_fn(|_| (0, JsValue::undefined()));
+        for (i, &r) in p.regs.iter().enumerate() {
+            let v = if f.tags[i] == 0 {
+                JsValue::from(f.values[i])
+            } else if f.tags[i] as usize > N {
+                let view = f.tags[i] as usize - N - 1;
+                let (root, _) = *p.arrays.get(view)?;
+                let rows = ctx.vm.get_register(p.regs[root as usize]).as_object()?;
+                let row = rows
+                    .try_borrow()
+                    .ok()?
+                    .properties()
+                    .get_dense_property(f.last[view])?;
+                row
+            } else {
+                ctx.vm
+                    .get_register(*p.regs.get(f.tags[i] as usize - 1)?)
+                    .clone()
+            };
+            out[i] = (r, v);
+        }
+        Some((n as u32, out, p.regs.len()))
+    }
+}
+
+impl Writer {
+    fn xmm(&mut self, prefix: u8, op: u8, dst: u8, src: u8) {
+        self.0.push(prefix);
+        self.rex(dst, src);
+        self.0
+            .extend([0x0f, op, 0xc0 | ((dst & 7) << 3) | (src & 7)]);
+    }
+
+    fn scalar(&mut self, opcode: u8, reg: u8, offset: usize) {
+        self.0.push(0xf2);
+        self.rex(reg, 7);
+        self.0.extend([0x0f, opcode, 0x87 | ((reg & 7) << 3)]);
+        self.0.extend((offset as u32).to_le_bytes());
+    }
+
+    fn literal(&mut self, dst: u8, bits: u64) {
+        self.0.extend([0x48, 0xb8]); // movabs rax, bits
+        self.0.extend(bits.to_le_bytes());
+        self.0.extend([
+            0x66,
+            0x48 | ((dst >> 3) << 2),
+            0x0f,
+            0x6e,
+            0xc0 | ((dst & 7) << 3),
+        ]);
+    }
+
+    fn number_tag(&mut self, slot: u8, tag: u8) {
+        self.0.extend([0xc6, 0x87]);
+        self.0
+            .extend(((std::mem::offset_of!(Frame, tags) + slot as usize) as u32).to_le_bytes());
+        self.0.push(tag);
+    }
+}
+
+fn emit(p: &Plan) -> Option<Mmap> {
+    use std::mem::{offset_of, size_of};
+    let mut w = Writer(Vec::with_capacity(256 + p.ops.len() * 24));
+    let mut labels = [0; MAX_OPS + 2];
+    let mut links = Vec::new();
+    let mut fail = Vec::new();
+    let mut done = None;
+    w.0.extend([0xf3, 0x0f, 0x1e, 0xfa, 0x31, 0xc9]); // endbr64, xor ecx,ecx
+    for r in 0..p.regs.len() {
+        w.scalar(0x10, r as u8, offset_of!(Frame, values) + 8 * r);
+    }
+    w.literal(14, 1f64.to_bits());
+    let head = w.0.len();
+    for (i, &op) in p.ops.iter().enumerate() {
+        labels[i] = w.0.len();
+        let mut check = |w: &mut Writer, s: u8| {
+            if p.tagged & (1 << s) != 0 {
+                w.0.extend([0x80, 0xbf]);
+                w.0.extend(((offset_of!(Frame, tags) + s as usize) as u32).to_le_bytes());
+                w.0.push(0);
+                fail.push(w.jcc(0x85)); // jne
+            }
+        };
+        let d = match op {
+            Inst::Nop => continue,
+            Inst::Jump(t) => {
+                links.push((w.jump(), t));
+                continue;
+            }
+            Inst::Unless(a, b, equal, t) => {
+                check(&mut w, a);
+                check(&mut w, b);
+                w.xmm(0x66, 0x2e, a, b); // unordered is neither above nor above/equal
+                let at = w.jcc(if equal { 0x82 } else { 0x86 });
+                if t == usize::MAX {
+                    done = Some(at);
+                } else {
+                    links.push((at, t));
+                }
+                continue;
+            }
+            Inst::Set(d, bits) => {
+                w.literal(d, bits);
+                d
+            }
+            Inst::Field(d, k) => {
+                w.scalar(0x10, d, offset_of!(Frame, fields) + 8 * k as usize);
+                d
+            }
+            Inst::Project(d, s) => {
+                // The preceding load placed the projected field in this XMM
+                // slot. The VM tag still denotes the original row object.
+                w.xmm(0xf2, 0x10, d, s);
+                d
+            }
+            Inst::Move(d, s) => {
+                if p.roots & (1 << s) != 0 {
+                    w.number_tag(d, s + 1);
+                    continue;
+                }
+                check(&mut w, s);
+                w.xmm(0xf2, 0x10, d, s);
+                d
+            }
+            Inst::Math(kind, d, a, b) => {
+                check(&mut w, a);
+                let b = if matches!(kind, O::Inc | O::Dec) {
+                    14
+                } else {
+                    check(&mut w, b);
+                    b
+                };
+                let out = if d == b && a != d { 15 } else { d };
+                if a != out {
+                    w.xmm(0xf2, 0x10, out, a);
+                }
+                let opcode = match kind {
+                    O::Add | O::Inc => 0x58,
+                    O::Sub | O::Dec => 0x5c,
+                    O::Mul => 0x59,
+                    O::Div => 0x5e,
+                    _ => return None,
+                };
+                w.xmm(0xf2, opcode, out, b);
+                if out != d {
+                    w.xmm(0xf2, 0x10, d, out);
+                }
+                d
+            }
+            Inst::Index(d, view, key) => {
+                check(&mut w, key);
+                // Round-trip to an exact signed index. Reject NaN, negative
+                // values, fractional and oversized keys before dereferencing.
+                w.xmm(0xf2, 0x2c, 0, key); // cvttsd2si eax, key
+                w.xmm(0xf2, 0x2a, 15, 0); // cvtsi2sd xmm15, eax
+                w.xmm(0x66, 0x2e, 15, key);
+                fail.push(w.jcc(0x8a)); // jp
+                fail.push(w.jcc(0x85)); // jne
+                w.0.extend([0x85, 0xc0]); // test eax,eax
+                fail.push(w.jcc(0x88)); // js
+                let base = offset_of!(Frame, views) + size_of::<View>() * view as usize;
+                w.0.extend([0x48, 0x3b, 0x87]); // cmp rax, [rdi+len]
+                w.0.extend(((base + offset_of!(View, len)) as u32).to_le_bytes());
+                fail.push(w.jcc(0x83)); // jae
+                w.0.extend([0x48, 0x8b, 0x97]); // mov rdx, [rdi+data]
+                w.0.extend(((base + offset_of!(View, data)) as u32).to_le_bytes());
+                let kind = p.arrays[view as usize].1;
+                if kind == Kind::U8 {
+                    w.0.extend([0x0f, 0xb6, 0x04, 0x02]); // movzx eax, byte [rdx+rax]
+                    w.xmm(0xf2, 0x2a, d, 0);
+                } else {
+                    let (prefix, opcode, scale) = match kind {
+                        Kind::F64 | Kind::Records(_) => (0xf2, 0x10, 0xc2),
+                        Kind::F32 => (0xf3, 0x5a, 0x82),
+                        Kind::I32 => (0xf2, 0x2a, 0x82),
+                        Kind::U8 => unreachable!(),
+                    };
+                    w.0.push(prefix);
+                    w.rex(d, 2);
+                    w.0.extend([0x0f, opcode, 0x04 | ((d & 7) << 3), scale]);
+                }
+                if matches!(kind, Kind::Records(_)) {
+                    w.0.extend([0x89, 0x87]); // mov [rdi+last], eax
+                    w.0.extend(
+                        ((offset_of!(Frame, last) + 4 * view as usize) as u32).to_le_bytes(),
+                    );
+                    w.number_tag(d, N as u8 + view + 1);
+                    continue;
+                }
+                d
+            }
+        };
+        if p.tagged & (1 << d) != 0 {
+            w.number_tag(d, 0);
+        }
+    }
+    labels[p.ops.len()] = w.0.len();
+    for (at, t) in links {
+        w.bind(at, labels[t]);
+    }
+    w.0.extend([0xff, 0xc1, 0x81, 0xf9]);
+    w.0.extend(LIMIT.to_le_bytes());
+    let again = w.jcc(0x82);
+    w.bind(again, head);
+    w.bind(done?, w.0.len());
+    for r in 0..p.regs.len() {
+        w.scalar(0x11, r as u8, offset_of!(Frame, values) + 8 * r);
+    }
+    w.0.extend([0x89, 0xc8, 0xc3]);
+    for at in fail {
+        w.bind(at, w.0.len());
+    }
+    w.0.extend([0xb8, 0xff, 0xff, 0xff, 0xff, 0xc3]);
+    let mut page = MmapMut::map_anon(w.0.len()).ok()?;
+    page.copy_from_slice(&w.0);
+    page.make_exec().ok()
+}

@@ -25,13 +25,13 @@ regions, instruction facts, operation sites and local value definitions.
 
 Only synchronous dispatch checks the recorded backedge. After 32 interpreted
 backedges the next eligible hit consults the map. A straight loop goes
-directly to region compilation. For a loop with an internal comparison the
+directly to region compilation. For an integer loop with an internal comparison the
 interpreter records one actual iteration as pairs of bytecode offsets. The
 recorder follows the same frame and code block up to the original backedge.
 A call, opaque opcode, other backedge or unexpected transfer cancels the
 recording. A fresh attempt requires another warmup.
 
-The planner reads instruction facts without decoding bytecode again. It
+The i32 planner reads instruction facts without decoding bytecode again. It
 accepts up to 64 operations plus one iteration counter and the backedge,
 with at most 32 distinct VM registers. A single signed comparison must
 exit to the loop fallthrough before the counter. Supported operations are
@@ -39,6 +39,47 @@ integer constants, moves, increment, decrement, addition, subtraction,
 forward jumps and fused comparisons (`<`, `<=`, `>`, `>=`). Every referenced
 slot, including temporaries, must contain an exact i32 on entry. This
 conservative rule excludes negative zero.
+
+## JavaScript Number regions
+
+When the structure map contains operations beyond the i32 subset,
+SnakeDance first tries a read-only Number region. This path is opt-in
+through the existing snakedance feature. It emits scalar SSE2 instructions
+on Linux x86-64 and uses XMM0 through XMM13 for VM values. XMM14 holds
+one and XMM15 is scratch. Each region can reference up to four indexed
+views and eight invariant property loads. The loop must fit the same
+bytecode budget as the integer path.
+
+* Number constants retain their IEEE bits. Addition, subtraction, increment,
+  decrement, multiplication and division require numeric inputs. Relational
+  branches check ordered comparisons, including the unordered NaN case.
+  Unsupported conversions, string addition and BigInt stay interpreted.
+* For a stable receiver, resolve numeric data properties anew before each
+  batch. Follow at most 16 prototype links through ordinary objects or
+  arrays. Stop on accessors, exotic receivers or a missing property.
+  String length counts UTF-16 code units. A global declarative lookup can
+  be elided only if the register already holds the same value and the
+  current environment rules out dynamic lookup.
+* Dense i32 and f64 arrays and private, attached Float32Array, Float64Array,
+  Int32Array, Uint8Array and Uint8ClampedArray views are borrowed through
+  the native call. Typed arrays use an explicit loop bound in the examples.
+  Every index must be an exact nonnegative signed i32 below the current
+  view length. The emitter checks this before the load. Sparse arrays,
+  shared buffers, out-of-range views and unsupported storage fall back.
+* A dense boxed array can be unpacked into a temporary number vector.
+  For an adjacent element lookup and named field lookup in the same basic
+  block, project read-only numeric fields such as rows[i].price into
+  this vector. Both paths cap the snapshot at 65,536 entries and may cost
+  O(array length) per batch. Field projection retains the last index to
+  restore the original row object at a poll or exit.
+
+No compiled code stores a heap address between calls. The Number frame
+tracks receiver aliases separately from numbers. A failed check discards
+the private frame and restarts the batch at the original entry. Consecutive
+failures increase the retry interval. A successful batch commits the
+registers and completed iteration count. Number regions remain in tier 1.
+Their fixed XMM allocation is independent of integer register coloring.
+The trace recorder and upper tiers below apply to the integer path.
 
 ## Trace and region selection
 
@@ -132,7 +173,7 @@ optimizes a generated module with signed overflow intrinsics. Each new tier
 consumes the same plan. No tier disassembles or recompiles a previous tier's
 machine code.
 
-## Execution and fallback
+## Integer execution and fallback
 
 The only native argument is a pointer to 32 private i32 slots. Native code
 cannot call JavaScript, allocate GC objects or hold VM pointers. The returned
@@ -158,8 +199,8 @@ the next eligible entry requests Cranelift. After 8388608 committed
 Cranelift iterations, it can request LLVM. A failed promotion keeps the
 existing code. These thresholds are experimental. Small loops can already
 run as fast in tier 1 as in a higher tier. The current implementation has
-no background compilation, global code-cache budget, object fast paths,
-floating-point lowering or general deoptimization support.
+no background compilation, global code-cache budget, native object writes
+or general deoptimization support.
 
 ## Reproduction
 
@@ -191,3 +232,30 @@ do
     cargo run --locked --release -p boa_engine --features "$features" --example trace_region
 done
 ```
+
+
+## JavaScript workload benchmark
+
+Run from the repository root. Build both binaries with the same toolchain
+and release profile. To compare with an older engine, copy only the
+js_workloads.rs example to that checkout and rebuild it there.
+
+```sh
+export CARGO_PROFILE_RELEASE_LTO=false
+export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+cargo run --locked --release -p boa_engine --example js_workloads
+cargo run --locked --release -p boa_engine --features snakedance --example js_workloads
+```
+
+Each case uses a fresh context. Input setup and parsing are outside the
+timer. Cold time includes the first call and synchronous JIT compilation.
+A finite loop budget forces an interpreter reference call. The benchmark
+compares the Number bits on the cold call, three warmups and every timed
+call. The seven focused cases use 16,384 iterations per call and 31 timed
+calls. Three repository scripts use 11 timed calls each. The reported p95
+uses nearest rank. The percentage counts completed native iterations of
+the measured function's loops during timed calls. It is neither CPU time
+nor coverage of nested callees. Timings include all checks, snapshots,
+native execution, writeback and interpreter work. Compilation time and
+bailouts are cumulative for the function. WUSTITE_DUMP prints bytecode
+to stderr for inspection outside the timed sections.

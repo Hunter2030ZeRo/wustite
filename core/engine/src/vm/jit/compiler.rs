@@ -4,6 +4,7 @@ mod clif;
 #[cfg(feature = "jit-llvm")]
 mod llvm;
 mod snakedance;
+pub(super) use snakedance::number::NumberCode;
 
 /// SysV: a private array of i32 values, never an address into the GC heap.
 /// Returns a count with an optional side-exit tag, or -1 to discard this batch.

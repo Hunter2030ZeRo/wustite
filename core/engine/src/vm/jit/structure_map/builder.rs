@@ -180,7 +180,19 @@ impl StructureMap {
         counts.push(total);
         for f in &self.instructions {
             match f.action {
-                Action::Compute(_) => total[0] += 1,
+                Action::Compute(id) => {
+                    total[0] += 1;
+                    if matches!(
+                        self.sites[id.0 as usize].kind,
+                        Operation::Element
+                            | Operation::Named(_)
+                            | Operation::Length(_)
+                            | Operation::Mul
+                            | Operation::Div
+                    ) {
+                        total[2] += 1;
+                    }
+                }
                 Action::Call => {
                     total[1] += 1;
                     total[2] += 1;

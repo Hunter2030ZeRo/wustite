@@ -50,8 +50,12 @@ impl ValueUse {
 pub enum ValueOrigin {
     /// Immediate i32.
     Integer(i32),
+    /// IEEE 754 Number constant, preserving signed zero.
+    NumberBits(u64),
     /// Other primitive constant.
     Primitive,
+    /// Binding table index. Resolution can have observable effects.
+    Binding(u32),
     /// Positional argument index.
     Argument(u32),
     /// Copy of a register, possibly with a known reaching definition.
@@ -80,6 +84,16 @@ pub enum Operation {
     Add,
     /// JavaScript subtraction.
     Sub,
+    /// Number or BigInt multiplication.
+    Mul,
+    /// Number or BigInt division.
+    Div,
+    /// Read a named property using the bytecode inline cache index.
+    Named(u32),
+    /// Specialized length lookup.
+    Length(u32),
+    /// Indexed property lookup with identical base and receiver.
+    Element,
     /// Numeric increment.
     Inc,
     /// Numeric decrement.
@@ -173,7 +187,13 @@ impl Facts {
                 pc,
                 r,
                 ValueOrigin::Operation(id),
-                Fact::Guardable(SlotType::Int32),
+                match kind {
+                    Operation::Named(_) | Operation::Length(_) | Operation::Element => {
+                        Fact::Unknown
+                    }
+                    Operation::Mul | Operation::Div => Fact::Guardable(SlotType::Number),
+                    _ => Fact::Guardable(SlotType::Int32),
+                },
             )
         });
         self.sites.push(OperationSite {
@@ -201,11 +221,78 @@ impl Facts {
             }
             I::StoreNull { dst } => (dst, V::Primitive, Fact::Proven(T::Null)),
             I::StoreUndefined { dst } => (dst, V::Primitive, Fact::Proven(T::Undefined)),
-            I::StoreFloat { dst, .. }
-            | I::StoreDouble { dst, .. }
-            | I::StoreNan { dst }
-            | I::StorePositiveInfinity { dst }
-            | I::StoreNegativeInfinity { dst } => (dst, V::Primitive, Fact::Proven(T::Number)),
+            I::StoreFloat { dst, value } => (
+                dst,
+                V::NumberBits(f64::from(value).to_bits()),
+                Fact::Proven(T::Number),
+            ),
+            I::StoreDouble { dst, value } => {
+                (dst, V::NumberBits(value.to_bits()), Fact::Proven(T::Number))
+            }
+            I::StoreNan { dst } => (
+                dst,
+                V::NumberBits(f64::NAN.to_bits()),
+                Fact::Proven(T::Number),
+            ),
+            I::StorePositiveInfinity { dst } => (
+                dst,
+                V::NumberBits(f64::INFINITY.to_bits()),
+                Fact::Proven(T::Number),
+            ),
+            I::StoreNegativeInfinity { dst } => (
+                dst,
+                V::NumberBits(f64::NEG_INFINITY.to_bits()),
+                Fact::Proven(T::Number),
+            ),
+            I::Mul { dst, lhs, rhs } => {
+                return self.compute(pc, O::Mul, lhs.into(), Some(rhs.into()), Some(dst.into()));
+            }
+            I::Div { dst, lhs, rhs } => {
+                return self.compute(pc, O::Div, lhs.into(), Some(rhs.into()), Some(dst.into()));
+            }
+            I::GetLengthProperty {
+                dst,
+                value,
+                ic_index,
+            } => {
+                return self.compute(
+                    pc,
+                    O::Length(ic_index.into()),
+                    value.into(),
+                    None,
+                    Some(dst.into()),
+                );
+            }
+            I::GetPropertyByName {
+                dst,
+                value,
+                ic_index,
+            } => {
+                return self.compute(
+                    pc,
+                    O::Named(ic_index.into()),
+                    value.into(),
+                    None,
+                    Some(dst.into()),
+                );
+            }
+            I::GetPropertyByValue {
+                dst,
+                key,
+                object,
+                receiver,
+            } if u32::from(object) == u32::from(receiver) => {
+                return self.compute(
+                    pc,
+                    O::Element,
+                    object.into(),
+                    Some(key.into()),
+                    Some(dst.into()),
+                );
+            }
+            I::GetName { dst, binding_index } => {
+                (dst, V::Binding(binding_index.into()), Fact::Unknown)
+            }
             I::GetArgument { index, dst } => (dst, V::Argument(index.into()), Fact::Unknown),
             I::Move { dst, src } => (dst, V::Move(ValueUse::new(src.into())), Fact::Unknown),
             I::Add { dst, lhs, rhs } => {
@@ -292,7 +379,9 @@ impl Facts {
                 |r: u32| defs[r as usize].filter(|id| self.values[id.0 as usize].pc >= floor);
             let write = match fact.action {
                 Action::Define(id) => {
-                    if let ValueOrigin::Move(mut src) = self.values[id.0 as usize].origin {
+                    if matches!(self.values[id.0 as usize].origin, ValueOrigin::Binding(_)) {
+                        floor = fact.pc;
+                    } else if let ValueOrigin::Move(mut src) = self.values[id.0 as usize].origin {
                         src.value = read(src.register);
                         let ty = src
                             .value
@@ -312,6 +401,13 @@ impl Facts {
                     // Inc/Dec can also replace the source with ToNumeric(src).
                     if matches!(site.kind, Operation::Inc | Operation::Dec) {
                         defs[site.lhs.register as usize] = None;
+                    }
+                    if matches!(
+                        site.kind,
+                        Operation::Named(_) | Operation::Length(_) | Operation::Element
+                    ) {
+                        // Invalidate older evidence, retaining the lookup's result.
+                        floor = fact.pc;
                     }
                     site.output
                 }

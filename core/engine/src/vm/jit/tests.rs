@@ -452,3 +452,214 @@ fn spill_overflow_replays_entire_batch() {
     assert!(s.linear_memory_ops > 0, "{s:?}");
     assert_eq!(s.bailouts, 1);
 }
+
+fn differential_number(src: &str, args: &str) -> LoopStats {
+    let ctx = &mut Context::default();
+    let f = function(ctx, src);
+    ctx.runtime_limits_mut().set_loop_iteration_limit(1_000_000);
+    let arg = ctx.eval(Source::from_bytes(args)).unwrap();
+    let reference = call(ctx, &f, arg.clone());
+    ctx.runtime_limits_mut().set_loop_iteration_limit(u64::MAX);
+    for _ in 0..2 {
+        let got = call(ctx, &f, arg.clone());
+        assert!(
+            got.to_bits() == reference.to_bits() || (got.is_nan() && reference.is_nan()),
+            "{src} {args} got {got}, expected {reference}"
+        );
+    }
+    stats(&f)
+}
+
+#[test]
+fn number_math_preserves_ieee_rules() {
+    for (src, arg) in [
+        (
+            "(function(n){let s=0.75;for(let i=0;i<n;i++)s=s*0.99+i/3.75;return s;})",
+            "140000",
+        ),
+        (
+            "(function(x){for(let i=0;i<999;i++)x=x*0.5;return x;})",
+            "-0",
+        ),
+        ("(function(x){for(let i=0;i<999;i++)x=x/0;return x;})", "1"),
+        ("(function(x){for(let i=0;i<999;i++)x=x/0;return x;})", "0"),
+        (
+            "(function(s){let n=0;for(let i=0;i<1000;i++)n+=s.length/(i+1);return n;})",
+            "'a🎶한'",
+        ),
+    ] {
+        let s = differential_number(src, arg);
+        assert!(s.number_iterations > 1700, "{src} {s:?}");
+    }
+}
+
+#[test]
+fn number_arrays_and_unordered_branches() {
+    let src = "(function(a){let s=0;for(let i=0;i<a.length;i++)s+=a[i];return s;})";
+    for a in [
+        "Array.from({length:200},(_,i)=>i*1.25)",
+        "(()=>{let a=[];for(let i=0;i<200;i++)a.push(i);return a;})()",
+        "(()=>{let a=[];for(let i=0;i<200;i++)a.push(i/8);return a;})()",
+    ] {
+        let s = differential_number(src, a);
+        assert!(s.number_iterations > 300, "{a} {s:?}");
+    }
+    for k in [
+        "Float32Array",
+        "Float64Array",
+        "Int32Array",
+        "Uint8Array",
+        "Uint8ClampedArray",
+    ] {
+        let s = differential_number(
+            "(function(a){let s=0;for(let i=0;i<200;i++)s+=a[i]*1.125;return s;})",
+            &format!("{k}.from({{length:206}},(_,i)=>i-129.5).subarray(3,203)"),
+        );
+        assert!(s.number_iterations > 300, "{k} {s:?}");
+    }
+    for op in ["<", ">", "<=", ">="] {
+        let s = differential_number(
+            &format!(
+                "(function(a){{let s=0;for(let i=0;i<200;i++){{if(a[i]{op}0.5)s++;else s--;}}return s;}})"
+            ),
+            "Float64Array.from({length:200},(_,i)=>i%3===0?NaN:i%3-0.5)",
+        );
+        assert!(s.number_iterations > 300, "{op} {s:?}");
+    }
+}
+
+#[test]
+fn number_prototypes_getters_and_input_changes() {
+    let ctx = &mut Context::default();
+    let f = function(
+        ctx,
+        "(function(p){let x=0;for(let i=0;i<500;i++)x+=p.price*0.5;return x;})",
+    );
+    let obj = ctx
+        .eval(Source::from_bytes(
+            "let proto={price:3.5}; let p=Object.create(proto);p",
+        ))
+        .unwrap();
+    assert_eq!(call(ctx, &f, obj.clone()), 875.);
+    let good = stats(&f).number_iterations;
+    assert!(good > 400);
+    ctx.eval(Source::from_bytes("proto.price=-2;")).unwrap();
+    assert_eq!(call(ctx, &f, obj.clone()), -500.);
+    ctx.eval(Source::from_bytes(
+        "let gets=0;Object.defineProperty(p,'price',{configurable:true,get(){gets++;return 6;}});",
+    ))
+    .unwrap();
+    let before = stats(&f).number_iterations;
+    assert_eq!(call(ctx, &f, obj.clone()), 1500.);
+    assert_eq!(stats(&f).number_iterations, before);
+    assert_eq!(
+        ctx.eval(Source::from_bytes("gets")).unwrap().as_i32(),
+        Some(500)
+    );
+    ctx.eval(Source::from_bytes("delete p.price; p.price=1;"))
+        .unwrap();
+    assert_eq!(call(ctx, &f, obj), 250.);
+    let proxy = ctx
+        .eval(Source::from_bytes("new Proxy(p,{get(){gets++;return 4}})"))
+        .unwrap();
+    assert_eq!(call(ctx, &f, proxy), 1000.);
+    assert_eq!(
+        ctx.eval(Source::from_bytes("gets")).unwrap().as_i32(),
+        Some(1000)
+    );
+}
+
+#[test]
+fn number_records_preserve_last_object_and_effects() {
+    let s = differential_number(
+        "(function(a){let s=0;for(let i=0;i<a.length;i++)s+=a[i].price;return s;})",
+        "Array.from({length:500},(_,i)=>({price:i*0.75}))",
+    );
+    assert!(s.number_iterations > 900, "{s:?}");
+    let ctx = &mut Context::default();
+    let f = function(
+        ctx,
+        "(function(a){let s=0;for(let i=0;i<a.length;i++)s+=a[i].price;return s;})",
+    );
+    let rows = ctx
+        .eval(Source::from_bytes(
+            "let reads=0;let rows=Array.from({length:256},()=>({price:1}));rows",
+        ))
+        .unwrap();
+    assert_eq!(call(ctx, &f, rows.clone()), 256.);
+    ctx.eval(Source::from_bytes(
+        "rows[200]={get price(){reads++;return 4}};",
+    ))
+    .unwrap();
+    assert_eq!(call(ctx, &f, rows), 259.);
+    assert_eq!(
+        ctx.eval(Source::from_bytes("reads")).unwrap().as_i32(),
+        Some(1)
+    );
+}
+
+#[test]
+fn number_index_guards_rollback_and_sparse_arrays() {
+    let ctx = &mut Context::default();
+    let f = function(
+        ctx,
+        "(function(a){let s=0;for(let i=0;i<256;i++)s+=a[i];return s;})",
+    );
+    let a = ctx
+        .eval(Source::from_bytes(
+            "let a=[]; for(let i=0;i<256;i++)a.push(i); a;",
+        ))
+        .unwrap();
+    assert_eq!(call(ctx, &f, a.clone()), 32640.);
+    assert!(stats(&f).number_iterations > 200);
+    ctx.eval(Source::from_bytes("a.length=200;")).unwrap();
+    assert!(call(ctx, &f, a.clone()).is_nan());
+    ctx.eval(Source::from_bytes(
+        "for(let i=200;i<256;i++)a.push(i);delete a[150];Array.prototype[150]=150;",
+    ))
+    .unwrap();
+    assert_eq!(call(ctx, &f, a), 32640.);
+    assert!(stats(&f).bailouts > 0);
+    for key in ["-1", "1.5", "NaN", "Infinity", "4294967296"] {
+        let s = differential_number(
+            &format!("(function(a){{let s=0;for(let i=0;i<200;i++)s+=a[{key}]*1.5;return s;}})"),
+            "[1,2,3]",
+        );
+        assert_eq!(s.number_iterations, 0);
+    }
+}
+
+#[test]
+fn number_rechecks_global_declarative_receivers() {
+    let ctx = &mut Context::default();
+    let f = function(
+        ctx,
+        "let globalRow={x:2}; (function(n){let s=0;for(let i=0;i<n;i++)s+=globalRow.x;return s;})",
+    );
+    assert_eq!(call(ctx, &f, 1000), 2000.);
+    assert!(stats(&f).number_iterations > 900);
+    ctx.eval(Source::from_bytes("globalRow=Object.create({x:3.25});"))
+        .unwrap();
+    assert_eq!(call(ctx, &f, 1000), 3250.);
+    assert!(stats(&f).number_iterations > 1800);
+}
+
+#[test]
+fn number_coercions_stay_in_the_interpreter() {
+    let ctx = &mut Context::default();
+    let f = function(
+        ctx,
+        "(function(p){let s=0;for(let i=0;i<300;i++)s+=p.x*2;return s;})",
+    );
+    let p = ctx
+        .eval(Source::from_bytes(
+            "let n=0;({x:{valueOf(){n++;return 4;}}})",
+        ))
+        .unwrap();
+    assert_eq!(call(ctx, &f, p), 2400.);
+    assert_eq!(
+        ctx.eval(Source::from_bytes("n")).unwrap().as_i32(),
+        Some(300)
+    );
+    assert_eq!(stats(&f).number_iterations, 0);
+}

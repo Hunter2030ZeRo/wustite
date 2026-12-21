@@ -137,7 +137,7 @@ impl Plan {
                                 Operation::JumpUnlessGreater(pc) => (rhs, lhs, false, pc),
                                 Operation::JumpUnlessLessEqual(pc) => (rhs, lhs, true, pc),
                                 Operation::JumpUnlessGreaterEqual(pc) => (lhs, rhs, true, pc),
-                                _ => unreachable!(),
+                                _ => return None,
                             };
                             let target = if !test && pc == site.end {
                                 test = true;

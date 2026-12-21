@@ -59,9 +59,15 @@ Integer constants establish exact i32 values. Copies forward local evidence.
 Arguments have unknown types. Arithmetic sites carry an i32 specialization
 candidate that needs operand checks and signed overflow handling. JavaScript
 addition can concatenate strings, and increment may convert its source.
-Opaque instructions, calls and new blocks stop local propagation.
+Number constants retain their bit patterns. Multiplication and division
+carry guarded Number candidates. Named properties, length, indexed reads
+and binding loads retain operands but have unknown results. A possible
+getter or dynamic lookup invalidates earlier local evidence. Opaque
+instructions, calls and new blocks also stop local propagation.
 
-The map retains explicit call counts and conservative barriers. A zero
+The map retains explicit call counts and conservative i32 barriers.
+SnakeDance can also validate a read-only Number region across selected
+barriers using runtime guards on the complete plan. A zero
 barrier count alone never authorizes execution. Plan::read still checks
 the exact sequence, exit targets and register bounds. The runtime still
 validates the current JS values. A [trace](snakedance.md) can skip a cold

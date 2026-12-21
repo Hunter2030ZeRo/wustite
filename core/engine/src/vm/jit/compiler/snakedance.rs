@@ -1,5 +1,6 @@
 //! Direct x86-64 SysV emitter. Spills live in private scratch, never on the VM stack.
 mod allocate;
+pub(super) mod number;
 use super::super::lowering::{LIMIT, MAX_OPS, Op, Plan, SIDE_UNIT, SLOTS, Target};
 use allocate::Allocation;
 use memmap2::{Mmap, MmapMut};
