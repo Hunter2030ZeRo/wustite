@@ -1,7 +1,7 @@
 use super::{
     LoopStats,
     compiler::Code,
-    lowering::{LIMIT, Op, Plan},
+    lowering::{Frame, LIMIT, Op, Plan, SLOTS},
 };
 use crate::{Context, JsObject, JsValue, Source, builtins::function::OrdinaryFunction};
 
@@ -106,11 +106,17 @@ fn nested_loops_in_emission_order() {
 
 #[test]
 fn six_slots_aliases_and_signed_overflow() {
-    use Op::{Add, ExitGe, Mov, Set, Step, Sub};
+    use Op::{Add, Branch, Mov, Set, Step, Sub};
     let plan = Plan {
         regs: (0..6).collect(),
+        exits: Box::default(),
         ops: Box::new([
-            ExitGe(0, 1),
+            Branch {
+                a: 0,
+                b: 1,
+                lt: false,
+                target: super::lowering::Target::Done,
+            },
             Set(5, -7),
             Mov(4, 5),
             Sub(4, 3, 4),
@@ -119,12 +125,17 @@ fn six_slots_aliases_and_signed_overflow() {
         ]),
     };
     let check = |code: &Code| {
-        let mut frame = [-2, 2, 0, 3, 0, 0];
+        let init = |values: [i32; 6]| {
+            let mut frame: Frame = [0; SLOTS];
+            frame[..6].copy_from_slice(&values);
+            frame
+        };
+        let mut frame = init([-2, 2, 0, 3, 0, 0]);
         assert_eq!(code.run(&mut frame), 4);
-        assert_eq!(frame, [2, 2, 40, 3, 10, -7]);
-        assert_eq!(code.run(&mut [0, 1, i32::MAX, 3, 0, 0]), -1);
-        assert_eq!(code.run(&mut [0, 1, 0, i32::MAX, 0, 0]), -1);
-        assert_eq!(code.run(&mut [0, LIMIT + 2, 0, 3, 0, 0]), LIMIT);
+        assert_eq!(frame[..6], [2, 2, 40, 3, 10, -7]);
+        assert_eq!(code.run(&mut init([0, 1, i32::MAX, 3, 0, 0])), -1);
+        assert_eq!(code.run(&mut init([0, 1, 0, i32::MAX, 0, 0])), -1);
+        assert_eq!(code.run(&mut init([0, LIMIT + 2, 0, 3, 0, 0])), LIMIT);
     };
     let code = Code::compile(&plan).unwrap();
     check(&code);
@@ -162,4 +173,277 @@ fn negative_zero_does_not_become_positive_zero() {
     let before = stats(&f).iterations;
     assert_eq!(call(ctx, &f, -0.0).to_bits(), (-0.0_f64).to_bits());
     assert_eq!(stats(&f).iterations, before);
+}
+
+#[test]
+fn trace_commits_prefix_and_cold_property_write_once() {
+    let ctx = &mut Context::default();
+    let f = function(
+        ctx,
+        "(function(n){
+        let x=0; const o={calls:0};
+        for(let i=0;i<n;i++){x++; if(i<999){x++;}else{o.calls++;}}
+        return 10000*o.calls+x;
+    })",
+    );
+    assert_eq!(call(ctx, &f, 1000), 11999.);
+    let s = stats(&f);
+    assert_eq!(s.trace_compilations, 1, "{s:?}");
+    assert!(s.trace_iterations > 900);
+    assert_eq!(s.side_exits, 1);
+    assert!(s.last_exit_pc.is_some());
+    assert_eq!(s.region_compilations, 0);
+    ctx.runtime_limits_mut().set_loop_iteration_limit(2000);
+    let reference = call(ctx, &f, 1050);
+    assert_eq!(reference, 51. * 10000. + 1050. + 999.);
+    ctx.runtime_limits_mut().set_loop_iteration_limit(u64::MAX);
+    assert_eq!(call(ctx, &f, 1050), reference);
+    assert_eq!(stats(&f).region_compilations, 0);
+}
+
+#[test]
+fn trace_inverted_branch_and_guard_at_last_iteration() {
+    let ctx = &mut Context::default();
+    let f = function(
+        ctx,
+        "(function(n){let x=0; for(let i=0;i<n;i++){if(i>=999){x--;}else{x++;}} return x;})",
+    );
+    assert_eq!(call(ctx, &f, 1000), 998.);
+    let s = stats(&f);
+    assert_eq!(s.trace_compilations, 1, "{s:?}");
+    assert_eq!(s.side_exits, 1);
+    assert_eq!(s.region_compilations, 0);
+    assert_eq!(call(ctx, &f, 30), 30.);
+}
+
+#[test]
+fn alternating_paths_merge_and_promote() {
+    let ctx = &mut Context::default();
+    let f = function(
+        ctx,
+        "(function(n){let x=0;for(let i=0;i<n;i++){if(x<1)x++;else x--;}return x;})",
+    );
+    assert_eq!(call(ctx, &f, 9_000_001), 1.);
+    let s = stats(&f);
+    assert_eq!(s.trace_compilations, 1, "{s:?}");
+    assert_eq!(s.region_compilations, 1, "{s:?}");
+    assert_eq!(s.side_exits, 4);
+    assert!(s.iterations.iter().sum::<u64>() > 8_999_500);
+    #[cfg(feature = "jit-cranelift")]
+    assert!(s.iterations[1] > 0);
+    #[cfg(feature = "jit-llvm")]
+    assert!(s.iterations[2] > 0);
+    for n in [1, 2, 3, 77, 88, 65535, 65536, 65537] {
+        assert_eq!(call(ctx, &f, n), f64::from(n % 2));
+    }
+    assert_eq!(stats(&f).side_exits, 4);
+}
+
+#[test]
+fn stable_trace_promotes_with_multiple_side_exits() {
+    let ctx = &mut Context::default();
+    let f = function(
+        ctx,
+        "(function(n,k){let x=0;for(let i=0;i<n;i++){
+        if(i<k)x++;else x--;
+        if(i>8999999)x++;else x--;
+    }return x;})",
+    );
+    let run = |ctx: &mut Context, n: i32, k: i32| {
+        f.call(&JsValue::undefined(), &[n.into(), k.into()], ctx)
+            .unwrap()
+            .as_i32()
+            .unwrap()
+    };
+    assert_eq!(run(ctx, 9_000_001, 9_000_001), 2);
+    let s = stats(&f);
+    assert_eq!(s.trace_compilations, 1, "{s:?}");
+    assert_eq!(s.side_exits, 1);
+    assert_eq!(s.region_compilations, 0);
+    assert!(s.trace_iterations > 8_999_500);
+    #[cfg(feature = "jit-cranelift")]
+    assert!(s.iterations[1] > 0);
+    #[cfg(feature = "jit-llvm")]
+    assert!(s.iterations[2] > 0);
+    assert_eq!(run(ctx, 200, 199), -2);
+    assert_eq!(stats(&f).side_exits, 2);
+    assert_ne!(stats(&f).last_exit_pc, s.last_exit_pc);
+}
+
+#[test]
+fn differential_relations_and_guard_direction() {
+    for op in ["<", "<=", ">", ">="] {
+        let ctx = &mut Context::default();
+        let f = function(
+            ctx,
+            &format!(
+                "(function(n){{let x=0;for(let i=0;i<n;i++){{if(i{op}80)x++;else x--;}}return x;}})"
+            ),
+        );
+        for n in [0, 2, 36, 72, 80, 81, 82, 1024, 65537] {
+            ctx.runtime_limits_mut().set_loop_iteration_limit(100_000);
+            let reference = call(ctx, &f, n);
+            ctx.runtime_limits_mut().set_loop_iteration_limit(u64::MAX);
+            assert_eq!(call(ctx, &f, n), reference, "{op} {n}");
+        }
+        assert!(stats(&f).trace_iterations > 0, "{op}");
+        assert_eq!(stats(&f).region_compilations, 1);
+    }
+}
+
+#[test]
+fn trace_overflow_is_transactional() {
+    let ctx = &mut Context::default();
+    let f = function(
+        ctx,
+        "(function(n){let x=2147483500;for(let i=0;i<n;i++){if(i<2000)x++;else x--;}return x;})",
+    );
+    assert_eq!(call(ctx, &f, 1000), 2147484500.);
+    let s = stats(&f);
+    assert_eq!(s.trace_compilations, 1);
+    assert_eq!(s.bailouts, 1);
+    assert_eq!(s.side_exits, 0);
+}
+
+#[test]
+fn cold_callback_throws_at_the_original_pc() {
+    let ctx = &mut Context::default();
+    let f = function(
+        ctx,
+        "(function(n){
+        let x=0;
+        function cold(){throw 7;}
+        try {
+            for(let i=0;i<n;i++){x++;if(i<999)x++;else cold();}
+        } catch(e){return x+e;}
+        return x;
+    })",
+    );
+    ctx.runtime_limits_mut().set_loop_iteration_limit(2000);
+    let reference = call(ctx, &f, 1000);
+    ctx.runtime_limits_mut().set_loop_iteration_limit(u64::MAX);
+    assert_eq!(call(ctx, &f, 1000), reference);
+    assert_eq!(reference, 2006.);
+    assert_eq!(stats(&f).side_exits, 1);
+    assert_eq!(stats(&f).region_compilations, 0);
+}
+
+#[test]
+fn abort_recording_on_unsupported_hot_arm_and_recover() {
+    let ctx = &mut Context::default();
+    let f = function(
+        ctx,
+        "(function(n,k){let x=0;let o={y:0};for(let i=0;i<n;i++){if(i<k)o.y++;else x++;}return x-o.y;})",
+    );
+    let run = |ctx: &mut Context, k: i32| {
+        f.call(&JsValue::undefined(), &[500.into(), k.into()], ctx)
+            .unwrap()
+            .as_i32()
+            .unwrap()
+    };
+    assert_eq!(run(ctx, 500), -500);
+    assert_eq!(stats(&f).trace_compilations, 0);
+    assert_eq!(run(ctx, 0), 500);
+    assert_eq!(stats(&f).trace_compilations, 1);
+    assert!(stats(&f).trace_iterations > 400);
+}
+
+#[test]
+fn repeated_region_joins_and_reverse_loop() {
+    for src in [
+        "(function(n){let x=0;while(n>0){if(x<=0)x++;else x--;n--;}return x;})",
+        "(function(n){let x=0;for(let i=0;i<n;i++){if(x<1)x++;else x--;if(i>=70)x--;else x++;}return x;})",
+        "(function(n){let x=0;for(let i=0;i<=n;i++){if(i<45)x++;}return x;})",
+    ] {
+        let ctx = &mut Context::default();
+        let f = function(ctx, src);
+        for n in [2049, 300, 42, 100, 65_535, 65_536, 65_537, 97] {
+            ctx.runtime_limits_mut().set_loop_iteration_limit(100_000);
+            let reference = call(ctx, &f, n);
+            ctx.runtime_limits_mut().set_loop_iteration_limit(u64::MAX);
+            assert_eq!(call(ctx, &f, n), reference, "{src} {n}");
+        }
+        let s = stats(&f);
+        assert_eq!(s.trace_compilations, 1, "{src} {s:?}");
+        assert_eq!(s.region_compilations, 1, "{src} {s:?}");
+    }
+}
+
+#[test]
+fn pressure_drives_one_upgrade_before_tier_promotion() {
+    let ctx = &mut Context::default();
+    let f = function(
+        ctx,
+        "(function(n){let a=0,b=0,c=0,d=0,e=0,x=0;
+        for(let i=0;i<n;i++){
+            a++;b++;c++;d++;e++;x++;x++;x++;x++;
+            if(i<19999)x++;else x--;
+        }return a+b+c+d+e+x;})",
+    );
+    assert_eq!(call(ctx, &f, 1000), 10000.);
+    let first = stats(&f);
+    assert!(first.linear_memory_ops > 0, "{first:?}");
+    assert_eq!(first.color_attempts, 0);
+    assert_eq!(first.snakedance_memory_ops, first.linear_memory_ops);
+    for _ in 0..17 {
+        assert_eq!(call(ctx, &f, 20000), 199998.);
+    }
+    let s = stats(&f);
+    assert_eq!(s.color_attempts, 1, "{s:?}");
+    assert_eq!(s.color_upgrades, 1);
+    assert!(s.snakedance_memory_ops < first.linear_memory_ops);
+    assert_eq!(s.side_exits, 17);
+    assert!(s.compile_ns[0] >= s.color_ns);
+    #[cfg(feature = "jit-cranelift")]
+    assert!(s.iterations[1] > 0);
+}
+
+#[test]
+fn no_recolor_without_spills() {
+    let ctx = &mut Context::default();
+    let f = function(ctx, COUNT);
+    assert_eq!(call(ctx, &f, 200000), 200000.);
+    let s = stats(&f);
+    assert_eq!(s.linear_memory_ops, 0);
+    assert_eq!(s.color_attempts, 0);
+}
+
+#[test]
+fn wide_region_matches_interpreter_after_merging_and_promoting() {
+    let ctx = &mut Context::default();
+    let f = function(
+        ctx,
+        "(function(n){let a=0,b=0,c=0,d=0,e=0,x=0;
+        for(let i=0;i<n;i++){
+            if(x<1){a++;b++;x++;}else{c++;d++;x--;}
+            e++;e++;e++;
+        }return a+b*2+c*3+d*4+e*5+x;})",
+    );
+    for n in [25000, 65535, 65536, 65537, 70003, 12345, 97] {
+        ctx.runtime_limits_mut().set_loop_iteration_limit(100000);
+        let reference = call(ctx, &f, n);
+        ctx.runtime_limits_mut().set_loop_iteration_limit(u64::MAX);
+        assert_eq!(call(ctx, &f, n), reference);
+    }
+    let s = stats(&f);
+    assert_eq!(s.region_compilations, 1, "{s:?}");
+    assert_eq!(s.color_attempts, 1, "{s:?}");
+    assert_eq!(s.side_exits, 4);
+    #[cfg(feature = "jit-cranelift")]
+    assert!(s.iterations[1] > 0);
+}
+
+#[test]
+fn spill_overflow_replays_entire_batch() {
+    let ctx = &mut Context::default();
+    let f = function(
+        ctx,
+        "(function(n){let a=0,b=0,c=0,d=0,e=0,f=0,x=2147483500;
+        for(let i=0;i<n;i++){a++;b++;c++;d++;e++;f++;x++;}
+        return a+b+c+d+e+f+x;})",
+    );
+    assert_eq!(call(ctx, &f, 1000), 2147490500.);
+    let s = stats(&f);
+    assert!(s.linear_memory_ops > 0, "{s:?}");
+    assert_eq!(s.bailouts, 1);
 }

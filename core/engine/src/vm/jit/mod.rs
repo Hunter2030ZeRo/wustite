@@ -7,7 +7,11 @@ mod compiler;
 #[cfg(all(feature = "snakedance", target_arch = "x86_64", target_os = "linux"))]
 mod lowering;
 #[cfg(all(feature = "snakedance", target_arch = "x86_64", target_os = "linux"))]
+mod recording;
+#[cfg(all(feature = "snakedance", target_arch = "x86_64", target_os = "linux"))]
 mod runtime;
+#[cfg(all(feature = "snakedance", target_arch = "x86_64", target_os = "linux"))]
+pub(super) use recording::Recording;
 #[cfg(all(feature = "snakedance", target_arch = "x86_64", target_os = "linux"))]
 pub use runtime::LoopStats;
 #[cfg(all(feature = "snakedance", target_arch = "x86_64", target_os = "linux"))]

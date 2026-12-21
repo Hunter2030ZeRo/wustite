@@ -49,10 +49,10 @@ mod completion_record;
 mod inline_cache;
 #[cfg(feature = "structure-map")]
 pub(crate) mod jit;
-#[cfg(feature = "structure-map")]
-pub use jit::structure_map;
 #[cfg(all(feature = "snakedance", target_arch = "x86_64", target_os = "linux"))]
 pub use jit::LoopStats;
+#[cfg(feature = "structure-map")]
+pub use jit::structure_map;
 mod runtime_limits;
 
 pub(crate) mod opcode;
@@ -992,6 +992,8 @@ impl Context {
     }
 
     pub(crate) fn run(&mut self) -> CompletionRecord {
+        #[cfg(all(feature = "snakedance", target_arch = "x86_64", target_os = "linux"))]
+        let mut recording: Option<jit::Recording> = None;
         while let Some(byte) = self
             .vm
             .frame()
@@ -1008,9 +1010,20 @@ impl Context {
                     let pc = frame.pc as usize;
 
                     let result = OPCODE_HANDLERS[opcode as usize](context, pc);
-                    #[cfg(all(feature = "snakedance", target_arch = "x86_64", target_os = "linux"))]
-                    if matches!(opcode, Opcode::Jump) && context.vm.frame().pc < pc as u32 {
-                        jit::on_backedge(context, pc as u32);
+                    #[cfg(all(
+                        feature = "snakedance",
+                        target_arch = "x86_64",
+                        target_os = "linux"
+                    ))]
+                    {
+                        if let Some(rec) = recording.as_mut()
+                            && (result.is_break() || !rec.observe(context.vm.frame(), pc as u32))
+                        {
+                            recording = None;
+                        }
+                        if matches!(opcode, Opcode::Jump) && context.vm.frame().pc < pc as u32 {
+                            jit::on_backedge(context, pc as u32, &mut recording);
+                        }
                     }
                     result
                 },

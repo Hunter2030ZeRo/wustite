@@ -1,6 +1,6 @@
 //! Optional Linux libLLVM backend. Textual IR keeps the C API surface small.
 //! Only validated indices and integer constants are interpolated.
-use super::super::lowering::{LIMIT, Op, Plan};
+use super::super::lowering::{LIMIT, Op, Plan, SIDE_UNIT, Target};
 use std::{
     ffi::{c_char, c_void},
     fmt::Write as _,
@@ -90,7 +90,21 @@ entry:
         .unwrap();
     }
     s.push_str("  br label %head\nhead:\n");
+    let mut labels = vec![false; plan.ops.len() + 1];
+    for &op in &plan.ops {
+        if let Some(i) = op.label() {
+            labels[i] = true;
+        }
+    }
+    let mut jumped = false;
     for (i, &op) in plan.ops.iter().enumerate() {
+        if labels[i] {
+            if !jumped {
+                writeln!(s, "  br label %join{i}").unwrap();
+            }
+            writeln!(s, "join{i}:").unwrap();
+        }
+        jumped = false;
         match op {
             Op::Set(d, x) => writeln!(s, "  store i32 {x}, ptr %v{d}").unwrap(),
             Op::Mov(d, a) => writeln!(
@@ -99,15 +113,39 @@ entry:
   store i32 %x{i}, ptr %v{d}"
             )
             .unwrap(),
-            Op::ExitGe(a, b) => writeln!(
-                s,
-                "  %x{i} = load i32, ptr %v{a}
+            Op::Jump(t) => {
+                writeln!(s, "  br label %join{t}").unwrap();
+                jumped = true;
+            }
+            Op::Branch { a, b, lt, target } => {
+                let pred = if lt { "slt" } else { "sge" };
+                let dest = match target {
+                    Target::Done => "done".to_owned(),
+                    Target::Local(t) => format!("join{t}"),
+                    Target::Side(id) => format!("side{id}"),
+                };
+                writeln!(
+                    s,
+                    "  %x{i} = load i32, ptr %v{a}
   %y{i} = load i32, ptr %v{b}
-  %stop = icmp sge i32 %x{i}, %y{i}
-  br i1 %stop, label %done, label %body
-body:"
-            )
-            .unwrap(),
+  %stop{i} = icmp {pred} i32 %x{i}, %y{i}
+  br i1 %stop{i}, label %{dest}, label %body{i}"
+                )
+                .unwrap();
+                if let Target::Side(id) = target {
+                    let tag = (id as i32 + 1) * SIDE_UNIT;
+                    writeln!(
+                        s,
+                        "side{id}:
+  %partial{i} = load i32, ptr %count
+  %tagged{i} = or i32 %partial{i}, {tag}
+  store i32 %tagged{i}, ptr %count
+  br label %done"
+                    )
+                    .unwrap();
+                }
+                writeln!(s, "body{i}:").unwrap();
+            }
             Op::Add(d, a, _) | Op::Sub(d, a, _) | Op::Step(d, a, _) => {
                 let kind = if matches!(op, Op::Sub(..)) {
                     "ssub"
@@ -135,6 +173,13 @@ ok{i}:
                 .unwrap();
             }
         }
+    }
+    let end = plan.ops.len();
+    if labels[end] {
+        if !jumped {
+            writeln!(s, "  br label %join{end}").unwrap();
+        }
+        writeln!(s, "join{end}:").unwrap();
     }
     writeln!(
         s,

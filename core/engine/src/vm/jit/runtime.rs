@@ -1,6 +1,7 @@
 use super::{
     compiler::Code,
-    lowering::{Frame, LIMIT, Plan, SLOTS},
+    lowering::{Frame, LIMIT, MAX_OPS, Plan, SIDE_UNIT, SLOTS},
+    recording::{Recording, has_branch},
 };
 use crate::Context;
 use std::{
@@ -9,6 +10,11 @@ use std::{
 };
 
 const WARMUP: u32 = 32;
+const WIDEN_AFTER: u8 = 4;
+const SHORT_RUN: i32 = 128;
+// Avoid delaying tiny loops or compiling twice just before tier promotion.
+const COLOR_AFTER: u64 = 16_384;
+const COLOR_TRAFFIC: u64 = 65_536;
 
 #[derive(Default)]
 struct State {
@@ -38,6 +44,10 @@ struct Active {
     plan: Plan,
     code: Code,
     stats: LoopStats,
+    pressure: u8,
+    tried_region: bool,
+    tried_color: bool,
+    tier_work: u64,
     #[cfg(feature = "jit-cranelift")]
     frozen: bool,
 }
@@ -50,8 +60,28 @@ pub struct LoopStats {
     pub iterations: [u64; 3],
     /// Time in nanoseconds to compile each tier, including plan lowering for tier 1.
     pub compile_ns: [u128; 3],
+    /// Estimated static scratch accesses in the latest linear-scan loop body.
+    pub linear_memory_ops: u16,
+    /// Same estimate for the last installed SnakeDance version of that plan.
+    pub snakedance_memory_ops: u16,
+    /// Number of interference graphs built, at most one per tier 1 plan.
+    pub color_attempts: u32,
+    /// Replacements that reduced the estimated loop-body scratch accesses.
+    pub color_upgrades: u32,
+    /// Total coloring and re-emission time, also included in compile_ns[0].
+    pub color_ns: u128,
     /// Failed type checks and discarded overflowing batches.
     pub bailouts: u64,
+    /// Successful path-specialized compilations at tier 1.
+    pub trace_compilations: u32,
+    /// Successful whole-loop compilations at tier 1.
+    pub region_compilations: u32,
+    /// Completed iterations in path-specialized code across all tiers.
+    pub trace_iterations: u64,
+    /// Branch guards returning to the interpreter with a partial iteration.
+    pub side_exits: u64,
+    /// Most recent alternative bytecode offset, if any.
+    pub last_exit_pc: Option<u32>,
 }
 
 impl crate::vm::CodeBlock {
@@ -73,6 +103,27 @@ impl crate::vm::CodeBlock {
 }
 
 impl Active {
+    fn maybe_recolor(&mut self) {
+        if self.tried_color || self.tier_work < COLOR_AFTER || self.pressure != 0 {
+            return;
+        }
+        let cost = self.code.memory_ops();
+        if cost == 0 || self.tier_work.saturating_mul(u64::from(cost)) < COLOR_TRAFFIC {
+            return;
+        }
+        self.tried_color = true;
+        self.stats.color_attempts += 1;
+        let start = Instant::now();
+        if let Some(code) = self.code.recolor(&self.plan) {
+            self.stats.snakedance_memory_ops = code.memory_ops();
+            self.stats.color_upgrades += 1;
+            self.code = code;
+        }
+        let elapsed = start.elapsed().as_nanos();
+        self.stats.color_ns += elapsed;
+        self.stats.compile_ns[0] += elapsed;
+    }
+
     #[cfg(feature = "jit-cranelift")]
     fn promote(&mut self) {
         let tier = self.code.tier();
@@ -81,12 +132,13 @@ impl Active {
             2 if cfg!(feature = "jit-llvm") => 8_388_608,
             _ => return,
         };
-        if self.frozen || self.stats.iterations[tier - 1] < threshold {
+        if self.frozen || self.tier_work < threshold {
             return;
         }
         let start = Instant::now();
         if let Some(next) = self.code.promote(&self.plan) {
-            self.stats.compile_ns[tier] = start.elapsed().as_nanos();
+            self.stats.compile_ns[tier] += start.elapsed().as_nanos();
+            self.tier_work = 0;
             self.code = next;
         } else {
             self.frozen = true;
@@ -95,7 +147,8 @@ impl Active {
 }
 
 /// Called only from synchronous dispatch, after the interpreter executed Jump.
-pub(in crate::vm) fn on_backedge(ctx: &mut Context, tail: u32) {
+pub(in crate::vm) fn on_backedge(ctx: &mut Context, tail: u32, recorder: &mut Option<Recording>) {
+    let recorded = recorder.take();
     if cfg!(feature = "fuzz") || ctx.vm.runtime_limits.loop_iteration_limit() != u64::MAX {
         return;
     }
@@ -110,10 +163,7 @@ pub(in crate::vm) fn on_backedge(ctx: &mut Context, tail: u32) {
     };
     let sites = map.loop_regions();
     let site = &sites[id.0 as usize];
-    if site.head != ctx.vm.frame().pc
-        || site.summary.barriers != 0
-        || site.summary.instructions > 66
-    {
+    if site.head != ctx.vm.frame().pc || site.summary.instructions as usize > MAX_OPS + 2 {
         return;
     }
     let states = block
@@ -127,7 +177,7 @@ pub(in crate::vm) fn on_backedge(ctx: &mut Context, tail: u32) {
     if hits == u32::MAX {
         return;
     }
-    if hits < WARMUP {
+    if recorded.is_none() && hits < WARMUP {
         state.hits.set(hits + 1);
         return;
     }
@@ -140,6 +190,30 @@ pub(in crate::vm) fn on_backedge(ctx: &mut Context, tail: u32) {
         Some(())
     };
     let active = if let Some(active) = cache.as_mut() {
+        // Repeated short runs favor a single native CFG. Compile at most
+        // once per site, and keep the old trace if either arm is unsupported.
+        if active.pressure >= WIDEN_AFTER && !active.tried_region {
+            active.tried_region = true;
+            let start = Instant::now();
+            if let Some(plan) = Plan::read(map, id, register_count, None)
+                && read(&plan, &mut scratch).is_some()
+                && let Some(code) = Code::compile(&plan)
+            {
+                active.plan = plan;
+                active.stats.linear_memory_ops = code.memory_ops();
+                active.stats.snakedance_memory_ops = code.memory_ops();
+                active.tried_color = false;
+                active.code = code;
+                active.stats.region_compilations += 1;
+                active.stats.compile_ns[0] += start.elapsed().as_nanos();
+                active.tier_work = 0;
+                active.pressure = 0;
+                #[cfg(feature = "jit-cranelift")]
+                {
+                    active.frozen = false;
+                }
+            }
+        }
         if read(&active.plan, &mut scratch).is_none() {
             active.stats.bailouts += 1;
             state.hits.set(0);
@@ -147,10 +221,18 @@ pub(in crate::vm) fn on_backedge(ctx: &mut Context, tail: u32) {
         }
         #[cfg(feature = "jit-cranelift")]
         active.promote();
+        active.maybe_recolor();
         active
     } else {
+        if recorded.is_none() && has_branch(map, id) {
+            // Normal interpreter dispatch records exactly one iteration. A
+            // cancelled recording must warm up again instead of spinning.
+            state.hits.set(0);
+            *recorder = Some(Recording::start(ctx.vm.frame(), tail));
+            return;
+        }
         let start = Instant::now();
-        let Some(plan) = Plan::read(map, id, register_count) else {
+        let Some(plan) = Plan::read(map, id, register_count, recorded.as_ref()) else {
             state.hits.set(u32::MAX);
             return;
         };
@@ -162,18 +244,35 @@ pub(in crate::vm) fn on_backedge(ctx: &mut Context, tail: u32) {
             state.hits.set(u32::MAX);
             return;
         };
-        let mut stats = LoopStats::default();
+        state.hits.set(WARMUP);
+        let is_trace = !plan.exits.is_empty();
+        let mut stats = LoopStats {
+            linear_memory_ops: code.memory_ops(),
+            snakedance_memory_ops: code.memory_ops(),
+            trace_compilations: u32::from(is_trace),
+            region_compilations: u32::from(!is_trace),
+            ..Default::default()
+        };
         stats.compile_ns[0] = start.elapsed().as_nanos();
         cache.insert(Box::new(Active {
             plan,
             code,
             stats,
+            pressure: 0,
+            tried_region: !is_trace,
+            tried_color: false,
+            tier_work: 0,
             #[cfg(feature = "jit-cranelift")]
             frozen: false,
         }))
     };
-    let n = active.code.run(&mut scratch);
-    if !(0..=LIMIT).contains(&n) {
+    let result = active.code.run(&mut scratch);
+    let tag = result / SIDE_UNIT;
+    let n = result % SIDE_UNIT;
+    if result < 0
+        || n > LIMIT
+        || (tag > 0 && (n == LIMIT || tag as usize > active.plan.exits.len()))
+    {
         // All native effects are confined to scratch. Replay at the original
         // header with full JS semantics and avoid repeated speculative work.
         active.stats.bailouts += 1;
@@ -181,6 +280,28 @@ pub(in crate::vm) fn on_backedge(ctx: &mut Context, tail: u32) {
         return;
     }
     active.stats.iterations[active.code.tier() - 1] += n as u64;
+    active.tier_work += n as u64;
+    if !active.plan.exits.is_empty() {
+        active.stats.trace_iterations += n as u64;
+    }
+    let resume = if tag > 0 {
+        let pc = active.plan.exits[tag as usize - 1];
+        active.stats.side_exits += 1;
+        active.stats.last_exit_pc = Some(pc);
+        if n < SHORT_RUN {
+            active.pressure = active.pressure.saturating_add(1);
+        } else {
+            active.pressure = active.pressure.saturating_sub(1);
+        }
+        if active.tried_region && active.pressure >= WIDEN_AFTER * 2 {
+            state.hits.set(0);
+            active.pressure = 0;
+        }
+        Some(pc)
+    } else {
+        active.pressure = active.pressure.saturating_sub(1);
+        (n < LIMIT).then_some(exit)
+    };
     let mut writes = [0usize; SLOTS];
     let nregs = active.plan.regs.len();
     writes[..nregs].copy_from_slice(&active.plan.regs);
@@ -189,9 +310,12 @@ pub(in crate::vm) fn on_backedge(ctx: &mut Context, tail: u32) {
         ctx.vm.set_register(r, value.into());
     }
     let frame = ctx.vm.frame_mut();
-    frame.loop_iteration_count = frame.loop_iteration_count.wrapping_add(n as u64);
-    // On reaching the batch limit leave PC at head for one interpreted pass.
-    if n < LIMIT {
-        frame.pc = exit;
+    // A side exit has already passed IncrementLoopIteration for the
+    // partial body. Resume after the comparison, never replay its prefix.
+    frame.loop_iteration_count = frame
+        .loop_iteration_count
+        .wrapping_add(n as u64 + u64::from(tag > 0));
+    if let Some(pc) = resume {
+        frame.pc = pc;
     }
 }

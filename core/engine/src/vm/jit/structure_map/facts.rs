@@ -86,6 +86,12 @@ pub enum Operation {
     Dec,
     /// Branch to the supplied PC unless lhs is less than rhs.
     JumpUnlessLess(u32),
+    /// Branch unless lhs <= rhs.
+    JumpUnlessLessEqual(u32),
+    /// Branch unless lhs > rhs.
+    JumpUnlessGreater(u32),
+    /// Branch unless lhs >= rhs.
+    JumpUnlessGreaterEqual(u32),
 }
 
 /// Operands and optional definition at one semantic operation.
@@ -218,6 +224,33 @@ impl Facts {
                 return self.compute(
                     pc,
                     O::JumpUnlessLess(address.as_u32()),
+                    lhs.into(),
+                    Some(rhs.into()),
+                    None,
+                );
+            }
+            I::JumpIfNotGreaterThanOrEqual { address, lhs, rhs } => {
+                return self.compute(
+                    pc,
+                    O::JumpUnlessGreaterEqual(address.as_u32()),
+                    lhs.into(),
+                    Some(rhs.into()),
+                    None,
+                );
+            }
+            I::JumpIfNotGreaterThan { address, lhs, rhs } => {
+                return self.compute(
+                    pc,
+                    O::JumpUnlessGreater(address.as_u32()),
+                    lhs.into(),
+                    Some(rhs.into()),
+                    None,
+                );
+            }
+            I::JumpIfNotLessThanOrEqual { address, lhs, rhs } => {
+                return self.compute(
+                    pc,
+                    O::JumpUnlessLessEqual(address.as_u32()),
                     lhs.into(),
                     Some(rhs.into()),
                     None,

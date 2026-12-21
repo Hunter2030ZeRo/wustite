@@ -243,6 +243,10 @@ bench = false
 name = "structure_map"
 required-features = ["structure-map"]
 
+[[example]]
+name = "trace_region"
+required-features = ["structure-map"]
+
 [[bench]]
 name = "full"
 harness = false

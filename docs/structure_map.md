@@ -63,16 +63,19 @@ Opaque instructions, calls and new blocks stop local propagation.
 
 The map retains explicit call counts and conservative barriers. A zero
 barrier count alone never authorizes execution. Plan::read still checks
-the exact sequence, exit target and register bounds. The runtime still
-validates the current JS values. A loop with property access stays in the
-interpreter. No profile observation changes a static fact.
+the exact sequence, exit targets and register bounds. The runtime still
+validates the current JS values. A [trace](snakedance.md) can skip a cold
+arm containing property access. The interpreter executes that arm on a
+guard miss. Whole-loop compilation checks both arms and permits internal
+forward jumps to verified instruction boundaries. Recording and guard
+counters belong to the runtime and never change a static fact.
 
 ## Cost and scope
 
 Static analysis is eager whenever structure-map is enabled, even for cold
 functions. The default build omits the map. The native profile allocates its
 per-loop state lazily. The compile_ns counter measures plan construction and
-native compilation, excluding byte compilation and static map construction.
+native compilation, excluding recording, byte compilation and static map construction.
 Measure end-to-end startup separately before drawing speedup conclusions.
 
 This first version limits value propagation to one block. It does not yet

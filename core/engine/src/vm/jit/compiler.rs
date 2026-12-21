@@ -5,12 +5,12 @@ mod clif;
 mod llvm;
 mod snakedance;
 
-/// SysV: a private array of six i32 values, never an address into the GC heap.
-/// Returns completed bodies, LIMIT for a poll, or -1 to discard this batch.
+/// SysV: a private array of i32 values, never an address into the GC heap.
+/// Returns a count with an optional side-exit tag, or -1 to discard this batch.
 type Entry = unsafe extern "C" fn(*mut i32) -> i32;
 
 pub(super) enum Code {
-    SnakeDance(memmap2::Mmap),
+    SnakeDance(memmap2::Mmap, u16),
     #[cfg(feature = "jit-cranelift")]
     Cranelift(Box<clif::Compiled>),
     #[cfg(feature = "jit-llvm")]
@@ -19,12 +19,26 @@ pub(super) enum Code {
 
 impl Code {
     pub(super) fn compile(plan: &Plan) -> Option<Self> {
-        snakedance::compile(plan).map(Self::SnakeDance)
+        let (page, cost) = snakedance::compile(plan, None)?;
+        Some(Self::SnakeDance(page, cost))
+    }
+
+    pub(super) fn memory_ops(&self) -> u16 {
+        match self {
+            Self::SnakeDance(_, cost) => *cost,
+            #[cfg(feature = "jit-cranelift")]
+            _ => 0,
+        }
+    }
+
+    pub(super) fn recolor(&self, plan: &Plan) -> Option<Self> {
+        let (page, cost) = snakedance::compile(plan, Some(self.memory_ops()))?;
+        Some(Self::SnakeDance(page, cost))
     }
 
     pub(super) fn tier(&self) -> usize {
         match self {
-            Self::SnakeDance(_) => 1,
+            Self::SnakeDance(..) => 1,
             #[cfg(feature = "jit-cranelift")]
             Self::Cranelift(_) => 2,
             #[cfg(feature = "jit-llvm")]
@@ -35,7 +49,7 @@ impl Code {
     #[cfg(feature = "jit-cranelift")]
     pub(super) fn promote(&self, plan: &Plan) -> Option<Self> {
         match self {
-            Self::SnakeDance(_) => clif::compile(plan).map(Box::new).map(Self::Cranelift),
+            Self::SnakeDance(..) => clif::compile(plan).map(Box::new).map(Self::Cranelift),
             #[cfg(feature = "jit-llvm")]
             Self::Cranelift(_) => llvm::compile(plan).map(Self::Llvm),
             _ => None,
@@ -44,7 +58,7 @@ impl Code {
 
     pub(super) fn run(&self, frame: &mut Frame) -> i32 {
         let ptr = match self {
-            Self::SnakeDance(map) => map.as_ptr(),
+            Self::SnakeDance(map, _) => map.as_ptr(),
             #[cfg(feature = "jit-cranelift")]
             Self::Cranelift(c) => c.entry,
             #[cfg(feature = "jit-llvm")]

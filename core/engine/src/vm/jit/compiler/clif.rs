@@ -1,4 +1,4 @@
-use super::super::lowering::{LIMIT, Op, Plan};
+use super::super::lowering::{LIMIT, Op, Plan, SIDE_UNIT, Target};
 use cranelift_codegen::ir::{
     AbiParam, InstBuilder, MemFlagsData,
     condcodes::IntCC,
@@ -61,17 +61,59 @@ pub(super) fn compile(plan: &Plan) -> Option<Compiled> {
         .collect();
     b.ins().jump(head, &[]);
     b.switch_to_block(head);
+    let mut labels = vec![None; plan.ops.len() + 1];
     for &op in &plan.ops {
+        if let Some(i) = op.label() {
+            labels[i].get_or_insert_with(|| b.create_block());
+        }
+    }
+    let mut jumped = false;
+    for (i, &op) in plan.ops.iter().enumerate() {
+        if let Some(label) = labels[i] {
+            if !jumped {
+                b.ins().jump(label, &[]);
+            }
+            b.switch_to_block(label);
+        }
+        jumped = false;
         let (d, value) = match op {
             Op::Set(d, n) => (d, b.ins().iconst(I32, i64::from(n))),
             Op::Mov(d, s) => (d, b.use_var(vars[s])),
-            Op::ExitGe(a, c) => {
+            Op::Jump(t) => {
+                b.ins().jump(labels[t]?, &[]);
+                jumped = true;
+                continue;
+            }
+            Op::Branch {
+                a,
+                b: c,
+                lt,
+                target,
+            } => {
                 let x = b.use_var(vars[a]);
                 let y = b.use_var(vars[c]);
-                let cond = b.ins().icmp(IntCC::SignedGreaterThanOrEqual, x, y);
-                let body = b.create_block();
-                b.ins().brif(cond, done, &[], body, &[]);
-                b.switch_to_block(body);
+                let cc = if lt {
+                    IntCC::SignedLessThan
+                } else {
+                    IntCC::SignedGreaterThanOrEqual
+                };
+                let cond = b.ins().icmp(cc, x, y);
+                let next = b.create_block();
+                let destination = match target {
+                    Target::Done => done,
+                    Target::Local(i) => labels[i]?,
+                    Target::Side(_) => b.create_block(),
+                };
+                b.ins().brif(cond, destination, &[], next, &[]);
+                if let Target::Side(id) = target {
+                    b.switch_to_block(destination);
+                    let n = b.use_var(counter);
+                    let tag = b.ins().iconst(I32, i64::from((id as i32 + 1) * SIDE_UNIT));
+                    let result = b.ins().bor(n, tag);
+                    b.def_var(counter, result);
+                    b.ins().jump(done, &[]);
+                }
+                b.switch_to_block(next);
                 continue;
             }
             Op::Step(d, a, _) | Op::Add(d, a, _) | Op::Sub(d, a, _) => {
@@ -93,6 +135,12 @@ pub(super) fn compile(plan: &Plan) -> Option<Compiled> {
             }
         };
         b.def_var(vars[d], value);
+    }
+    if let Some(label) = labels[plan.ops.len()] {
+        if !jumped {
+            b.ins().jump(label, &[]);
+        }
+        b.switch_to_block(label);
     }
     let n = b.use_var(counter);
     let inc = b.ins().iadd_imm_u(n, 1);
