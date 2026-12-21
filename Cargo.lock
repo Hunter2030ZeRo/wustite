@@ -499,6 +499,7 @@ dependencies = [
  "intrusive-collections",
  "itertools 0.15.0",
  "lz4_flex",
+ "memmap2",
  "num-bigint 0.5.1",
  "num-integer",
  "num-traits",

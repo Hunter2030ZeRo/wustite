@@ -92,7 +92,11 @@ xsum = ["dep:xsum"]
 native-backtrace = []
 
 # Enable support for JIT compilation
-jit = [
+jit = ["jit-cranelift"]
+jit-llvm = ["jit-cranelift"]
+snakedance = ["structure-map", "dep:memmap2"]
+jit-cranelift = [
+    "snakedance",
     "dep:cranelift-codegen",
     "dep:cranelift-frontend",
     "dep:cranelift-module",
@@ -205,17 +209,19 @@ temporal_rs = { workspace = true, optional = true }
 timezone_provider = { workspace = true, optional = true }
 iana-time-zone = { workspace = true, optional = true }
 
-[target.'cfg(all(target_family = "wasm", not(any(target_os = "emscripten", target_os = "wasi"))))'.dependencies]
-web-time = { workspace = true, optional = true }
-# NOTE: This enables the wasm_js required for rand to work on wasm
-getrandom = { workspace = true, features = ["wasm_js"], optional = true }
-
+[target.'cfg(all(target_arch = "x86_64", target_os = "linux"))'.dependencies]
+memmap2 = { version = "0.9", optional = true }
 # JIT deps
 cranelift-codegen = { workspace = true, optional = true }
 cranelift-frontend = { workspace = true, optional = true }
 cranelift-module = { workspace = true, optional = true }
 cranelift-jit = { workspace = true, optional = true }
 cranelift-native = { workspace = true, optional = true }
+
+[target.'cfg(all(target_family = "wasm", not(any(target_os = "emscripten", target_os = "wasi"))))'.dependencies]
+web-time = { workspace = true, optional = true }
+# NOTE: This enables the wasm_js required for rand to work on wasm
+getrandom = { workspace = true, features = ["wasm_js"], optional = true }
 
 [dev-dependencies]
 criterion.workspace = true
@@ -232,6 +238,10 @@ tikv-jemallocator.workspace = true
 crate-type = ["cdylib", "lib"]
 name = "boa_engine"
 bench = false
+
+[[example]]
+name = "structure_map"
+required-features = ["structure-map"]
 
 [[bench]]
 name = "full"

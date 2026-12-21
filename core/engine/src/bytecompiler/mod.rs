@@ -513,6 +513,8 @@ pub struct ByteCompiler<'ctx> {
 
     /// Bytecode
     pub(crate) bytecode: BytecodeEmitter,
+    #[cfg(feature = "structure-map")]
+    structure_map: crate::vm::jit::StructureMapBuilder,
 
     pub(crate) source_map_builder: SourceMapBuilder,
     pub(crate) source_path: SourcePath,
@@ -592,11 +594,18 @@ enum CallResultDest<'a> {
     Stack,
 }
 
-#[cfg(feature = "structure-map")]
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct StructureMapBuilder {}
-
 impl<'ctx> ByteCompiler<'ctx> {
+    fn loop_backedge(&mut self, head: Address) {
+        #[cfg(feature = "structure-map")]
+        let tail = self.next_opcode_location();
+        self.bytecode.emit_jump(head);
+        #[cfg(feature = "structure-map")]
+        {
+            let end = self.next_opcode_location();
+            self.structure_map.record(head, tail, end);
+        }
+    }
+
     /// Represents a placeholder address that will be patched later.
     const DUMMY_ADDRESS: Address = Address::new(u32::MAX);
     const DUMMY_LABEL: Label = Label {
@@ -663,6 +672,8 @@ impl<'ctx> ByteCompiler<'ctx> {
             function_name: name,
             length: 0,
             bytecode: BytecodeEmitter::new(),
+            #[cfg(feature = "structure-map")]
+            structure_map: Default::default(),
             source_map_builder: SourceMapBuilder::default(),
             constants: ThinVec::default(),
             bindings: Vec::default(),
@@ -2808,13 +2819,24 @@ impl<'ctx> ByteCompiler<'ctx> {
 
         let source_map_entries = self.source_map_builder.build(final_bytecode_len.as_u32());
 
+        let bytecode = self.bytecode.into_bytecode();
+        #[cfg(feature = "structure-map")]
+        let structure_map = self
+            .structure_map
+            .finish(&bytecode, register_count, &self.handlers)
+            .into();
+
         CodeBlock {
             length: self.length,
             register_count,
             this_mode: self.this_mode,
             parameter_length: self.params.as_ref().len() as u32,
             mapped_arguments_binding_indices,
-            bytecode: self.bytecode.into_bytecode(),
+            bytecode,
+            #[cfg(feature = "structure-map")]
+            structure_map,
+            #[cfg(all(feature = "snakedance", target_arch = "x86_64", target_os = "linux"))]
+            jit_profile: Default::default(),
             constants: self.constants,
             bindings: self.bindings.into_boxed_slice(),
             handlers: self.handlers,

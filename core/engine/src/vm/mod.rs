@@ -47,6 +47,12 @@ mod call_frame;
 mod code_block;
 mod completion_record;
 mod inline_cache;
+#[cfg(feature = "structure-map")]
+pub(crate) mod jit;
+#[cfg(feature = "structure-map")]
+pub use jit::structure_map;
+#[cfg(all(feature = "snakedance", target_arch = "x86_64", target_os = "linux"))]
+pub use jit::LoopStats;
 mod runtime_limits;
 
 pub(crate) mod opcode;
@@ -1001,7 +1007,12 @@ impl Context {
                     let frame = context.vm.frame();
                     let pc = frame.pc as usize;
 
-                    OPCODE_HANDLERS[opcode as usize](context, pc)
+                    let result = OPCODE_HANDLERS[opcode as usize](context, pc);
+                    #[cfg(all(feature = "snakedance", target_arch = "x86_64", target_os = "linux"))]
+                    if matches!(opcode, Opcode::Jump) && context.vm.frame().pc < pc as u32 {
+                        jit::on_backedge(context, pc as u32);
+                    }
+                    result
                 },
                 opcode,
             ) {

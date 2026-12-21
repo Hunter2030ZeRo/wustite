@@ -146,6 +146,14 @@ pub struct CodeBlock {
     #[unsafe_ignore_trace]
     pub(crate) bytecode: Bytecode,
 
+    // Static facts and runtime code ownership are separate. Neither holds GC roots.
+    #[cfg(feature = "structure-map")]
+    #[unsafe_ignore_trace]
+    pub(crate) structure_map: std::rc::Rc<super::jit::StructureMap>,
+    #[cfg(all(feature = "snakedance", target_arch = "x86_64", target_os = "linux"))]
+    #[unsafe_ignore_trace]
+    pub(crate) jit_profile: super::jit::Profile,
+
     pub(crate) constants: ThinVec<Constant>,
 
     /// Locators for all bindings in the codeblock.
@@ -183,6 +191,10 @@ impl CodeBlock {
         flags.set(CodeBlockFlags::STRICT, strict);
         Self {
             bytecode: Bytecode::default(),
+            #[cfg(feature = "structure-map")]
+            structure_map: Default::default(),
+            #[cfg(all(feature = "snakedance", target_arch = "x86_64", target_os = "linux"))]
+            jit_profile: Default::default(),
             constants: ThinVec::default(),
             bindings: Box::default(),
             flags: Cell::new(flags),
