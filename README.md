@@ -6,10 +6,6 @@
 </h1>
 
 <p align="center">
-  <strong>One loop. Three compilers. One shared plan.</strong>
-</p>
-
-<p align="center">
   <a href="https://github.com/boa-dev/boa"><img alt="Built on Boa" src="https://img.shields.io/badge/built_on-Boa-f7df1e?logo=javascript"></a>
   <a href="Cargo.toml"><img alt="Rust 1.100+" src="https://img.shields.io/badge/Rust-1.100%2B-ed571e?logo=rust"></a>
   <a href="docs/snakedance.md"><img alt="Native JIT on Linux x86-64" src="https://img.shields.io/badge/JIT-Linux%20x86--64-3977c4?logo=linux"></a>
