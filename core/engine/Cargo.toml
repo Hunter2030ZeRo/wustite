@@ -96,6 +96,8 @@ jit = ["jit-cranelift"]
 jit-llvm = ["jit-cranelift"]
 # Experimental, explicitly pinned Number backends for js_workloads.
 jit-number-bench = ["jit-llvm"]
+# Controlled eager metadata vs local bytecode decode experiment.
+jit-map-bench = ["snakedance"]
 snakedance = ["structure-map", "dep:memmap2"]
 jit-cranelift = [
     "snakedance",

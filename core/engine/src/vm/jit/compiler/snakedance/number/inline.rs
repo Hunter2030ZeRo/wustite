@@ -5,9 +5,9 @@ use crate::{
     JsObject, JsString,
     builtins::function::OrdinaryFunction,
     property::PropertyKey,
-    vm::jit::structure_map::{InstructionFact, StructureMap, UnaryCall},
+    vm::jit::structure_map::{Input, InstructionFact, UnaryCall},
 };
-use std::rc::Rc;
+use {crate::vm::jit::structure_map::Maps, std::rc::Rc};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Key {
@@ -117,7 +117,7 @@ impl Target {
 
 pub(super) struct Guard {
     target: Target,
-    map: Rc<StructureMap>,
+    map: Rc<Maps>,
     names: Vec<JsString>,
 }
 
@@ -135,11 +135,13 @@ impl Guard {
         if code.traceable() {
             return None;
         }
-        Rc::ptr_eq(&self.map, &code.structure_map).then_some(())
+        let same = Rc::ptr_eq(&self.map, &code.structure_map);
+        same.then_some(())
     }
 }
 
 pub(super) struct Expansion<'a> {
+    pub input: Input<'a>,
     pub ctx: &'a Context,
     pub body: &'a [InstructionFact],
     pub regs: &'a [usize],
@@ -160,7 +162,7 @@ impl Expansion<'_> {
     }
 
     fn target(&self, c: UnaryCall) -> Option<Target> {
-        let map = self.ctx.vm.frame().code_block.structure_map();
+        let map = self.input;
         if let Action::Define(v) = self.body[c.callee_at - 1].action
             && map.value(v)?.register == c.callee
             && let V::Global(index) | V::Binding(index) = map.value(v)?.origin
@@ -225,11 +227,19 @@ impl Expansion<'_> {
             || code.is_class_constructor()
             || !code.handlers.is_empty()
             || code.register_count > 24
-            || code.structure_map().instruction_facts().len() > 32
         {
             return None;
         }
-        let map = code.structure_map();
+        let decoded;
+        let map = if code.structure_map.full().is_none() {
+            decoded = crate::vm::jit::structure_map::local::Decoded::leaf(code)?;
+            decoded.view()
+        } else {
+            code.structure_map().whole()
+        };
+        if map.instructions.len() > 32 {
+            return None;
+        }
         let (expr, result) = map.leaf_expression()?;
         let arg = self.slot(c.argument)?;
         let dst = self.slot(c.result)?;

@@ -5,10 +5,23 @@ use std::time::Instant;
 
 const N: usize = 16384;
 
+#[cfg(all(feature = "jit-map-bench", target_arch = "x86_64", target_os = "linux"))]
+#[path = "map_ablation/measure.rs"]
+mod measure;
+
 fn main() {
+    #[cfg(all(feature = "jit-map-bench", target_arch = "x86_64", target_os = "linux"))]
+    if std::env::args().any(|s| s == "--map-ablation") {
+        measure::run();
+        return;
+    }
     println!(
         "case,cold_ns,median_ns,p95_ns,native_pct,compile_ns,bailouts,sd_iters,clif_iters,llvm_iters,checksum"
     );
+    workloads(bench);
+}
+
+fn workloads(mut bench: impl FnMut(&str, &str, &[&str], usize, usize)) {
     for (name, src, inputs) in [
         (
             "ema",

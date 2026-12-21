@@ -1,6 +1,6 @@
 //! Lower either a recorded path or a complete loop CFG from the same static map.
 use super::Recording;
-use super::structure_map::{Action, Operation, RegionId, StructureMap, ValueOrigin};
+use super::structure_map::{Action, Input, Operation, ValueOrigin};
 
 pub(super) const SLOTS: usize = 32;
 pub(super) const LIMIT: i32 = 65_536;
@@ -49,6 +49,10 @@ impl Op {
 }
 
 pub(super) struct Plan {
+    /// Validated local join targets and write set, indexed in the lowered
+    /// region (after trace selection). Shared by all three code generators.
+    pub joins: u128,
+    pub writes: u32,
     pub regs: Box<[usize]>,
     pub ops: Box<[Op]>,
     /// Alternate interpreter PCs. Every slot is materialized on every exit.
@@ -57,13 +61,12 @@ pub(super) struct Plan {
 
 impl Plan {
     pub(super) fn read(
-        map: &StructureMap,
-        id: RegionId,
+        map: Input<'_>,
         register_count: u32,
         trace: Option<&Recording>,
     ) -> Option<Self> {
-        let site = map.loop_regions().get(id.0 as usize)?;
-        let facts = map.region_instructions(id)?;
+        let site = &map;
+        let facts = map.instructions;
         let (last, body) = facts.split_last()?;
         if last.action != Action::Jump(site.head) || body.len() > MAX_OPS + 1 {
             return None;
@@ -191,23 +194,45 @@ impl Plan {
         if !counted || trace.is_some_and(|r| r.path.len() != visited || exits.is_empty()) {
             return None;
         }
+        Self::freeze(
+            regs.into_boxed_slice(),
+            exits.into_boxed_slice(),
+            ops.into_boxed_slice(),
+        )
+    }
+
+    pub(super) fn freeze(regs: Box<[usize]>, exits: Box<[u32]>, ops: Box<[Op]>) -> Option<Self> {
+        if ops.len() > MAX_OPS || regs.len() > SLOTS {
+            return None;
+        }
         // A region may have joins but cannot start an unreachable basic block.
-        let mut labels = [false; MAX_OPS + 1];
+        let mut joins = 0u128;
+        let mut writes = 0u32;
         for (i, op) in ops.iter().enumerate() {
-            if i > 0 && matches!(ops[i - 1], Op::Jump(_)) && !labels[i] {
+            if i > 0 && matches!(ops[i - 1], Op::Jump(_)) && joins & (1 << i) == 0 {
                 return None;
             }
             if let Some(t) = op.label() {
                 if t <= i || t > ops.len() {
                     return None;
                 }
-                labels[t] = true;
+                joins |= 1 << t;
+            }
+            match *op {
+                Op::Set(d, _)
+                | Op::Mov(d, _)
+                | Op::Step(d, ..)
+                | Op::Add(d, ..)
+                | Op::Sub(d, ..) => writes |= 1 << d,
+                _ => {}
             }
         }
         Some(Self {
-            regs: regs.into_boxed_slice(),
-            ops: ops.into_boxed_slice(),
-            exits: exits.into_boxed_slice(),
+            regs,
+            exits,
+            ops,
+            joins,
+            writes,
         })
     }
 }

@@ -1,6 +1,6 @@
 //! Loop metadata is independent of the native compiler and its dependencies.
 pub mod structure_map;
-pub(crate) use structure_map::{StructureMap, StructureMapBuilder};
+pub(crate) use structure_map::StructureMapBuilder;
 
 #[cfg(all(feature = "snakedance", target_arch = "x86_64", target_os = "linux"))]
 mod compiler;

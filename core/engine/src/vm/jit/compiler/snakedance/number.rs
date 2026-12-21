@@ -11,7 +11,7 @@ use crate::{
     object::IndexedProperties,
     vm::jit::{
         LoopStats,
-        structure_map::{Action, Operation as O, RegionId, ValueOrigin as V},
+        structure_map::{Action, Input, Operation as O, ValueOrigin as V},
     },
 };
 use inline::{Guard, Key};
@@ -62,7 +62,47 @@ enum Inst {
     Nop,
 }
 
+// Freeze the mixed-slot checks and output tag once, after inlining and
+// register assignment. An object projection must keep its original VM tag.
+#[derive(Clone, Copy)]
+struct Checks {
+    inputs: [Option<u8>; 2],
+    tag: Option<u8>,
+}
+
+impl Checks {
+    fn new(op: Inst, roots: u16, tagged: u16, arrays: &[(u8, Kind)]) -> Self {
+        let inputs = match op {
+            Inst::Math(_, _, a, b) | Inst::Unless(a, b, _, _) => [Some(a), (a != b).then_some(b)],
+            Inst::Move(_, s) if roots & (1 << s) == 0 => [Some(s), None],
+            Inst::Rem(_, k, _) | Inst::Index(_, _, k) => [Some(k), None],
+            _ => [None, None],
+        }
+        .map(|r| r.filter(|s| tagged & (1 << s) != 0));
+        let tag = match op {
+            Inst::Move(_, s) if roots & (1 << s) != 0 => Some(s + 1),
+            Inst::Index(_, v, _) if matches!(arrays[v as usize].1, Kind::Records(_)) => {
+                Some(N as u8 + 1 + v)
+            }
+            Inst::Move(d, _)
+            | Inst::Index(d, ..)
+            | Inst::Set(d, _)
+            | Inst::Field(d, _)
+            | Inst::Project(d, _)
+            | Inst::Math(_, d, ..)
+            | Inst::Rem(d, ..)
+                if tagged & (1 << d) != 0 =>
+            {
+                Some(0)
+            }
+            _ => None,
+        };
+        Self { inputs, tag }
+    }
+}
+
 struct Plan {
+    checks: Box<[Checks]>,
     regs: Vec<usize>,
     ops: Vec<Inst>,
     fields: Vec<(u8, Key)>,
@@ -77,15 +117,16 @@ struct Plan {
 pub(in crate::vm::jit) struct NumberCode {
     plan: Plan,
     executable: Executable,
+    #[cfg(all(feature = "jit-cranelift", not(feature = "jit-number-bench")))]
+    frozen: bool,
     pub(in crate::vm::jit) stats: LoopStats,
 }
 
 impl Plan {
-    fn read(ctx: &Context, id: RegionId) -> Option<Self> {
+    fn read(ctx: &Context, map: Input<'_>) -> Option<Self> {
         let block = &ctx.vm.frame().code_block;
-        let map = block.structure_map();
-        let site = map.loop_regions().get(id.0 as usize)?;
-        let facts = map.region_instructions(id)?;
+        let site = &map;
+        let facts = map.instructions;
         let (tail, body) = facts.split_last()?;
         if tail.action != Action::Jump(site.head) || body.len() > MAX_OPS + 1 {
             return None;
@@ -95,7 +136,7 @@ impl Plan {
             return None;
         }
         let call = if site.summary.calls > 0 {
-            Some(map.unary_call(id)?)
+            Some(map.unary_call()?)
         } else {
             None
         };
@@ -279,6 +320,7 @@ impl Plan {
         let mut width = regs.len();
         let guard = if let Some(c) = call {
             let mut expansion = inline::Expansion {
+                input: map,
                 ctx,
                 body,
                 regs: &regs,
@@ -319,7 +361,12 @@ impl Plan {
                 tagged |= 1 << d;
             }
         }
+        let checks = ops
+            .iter()
+            .map(|&op| Checks::new(op, roots, tagged, &arrays))
+            .collect();
         Some(Self {
+            checks,
             regs,
             width,
             guard,
@@ -369,30 +416,57 @@ fn kind(base: &JsValue) -> Option<Kind> {
     }
 }
 
-#[cfg(feature = "jit-number-bench")]
+#[cfg(feature = "jit-cranelift")]
 mod compare;
 
 enum Executable {
     SnakeDance(Mmap),
-    #[cfg(feature = "jit-number-bench")]
+    #[cfg(feature = "jit-cranelift")]
     Cranelift(Box<super::super::clif::Compiled>),
-    #[cfg(feature = "jit-number-bench")]
+    #[cfg(feature = "jit-llvm")]
     Llvm(super::super::llvm::Compiled),
 }
 
 impl NumberCode {
+    #[cfg(all(feature = "jit-cranelift", not(feature = "jit-number-bench")))]
+    pub(in crate::vm::jit) fn promote(&mut self) {
+        let tier = self.tier();
+        let Some(threshold) = crate::vm::jit::runtime::promotion_threshold(tier) else {
+            return;
+        };
+        if self.frozen || self.stats.iterations[tier] < threshold {
+            return;
+        }
+        let start = std::time::Instant::now();
+        if let Some(next) = compare::upper(&self.plan, tier + 1) {
+            self.stats.compile_ns[tier + 1] += start.elapsed().as_nanos();
+            self.stats.tier_reuses[tier] += 1;
+            self.executable = next;
+        } else {
+            self.frozen = true;
+        }
+    }
+
+    #[cfg(feature = "jit-map-bench")]
+    pub(in crate::vm::jit) fn bytes(&self) -> &[u8] {
+        match &self.executable {
+            Executable::SnakeDance(page) => page.as_ref(),
+            #[cfg(feature = "jit-cranelift")]
+            _ => panic!("expected SnakeDance"),
+        }
+    }
     pub(in crate::vm::jit) fn tier(&self) -> usize {
         match &self.executable {
             Executable::SnakeDance(_) => 0,
-            #[cfg(feature = "jit-number-bench")]
+            #[cfg(feature = "jit-cranelift")]
             Executable::Cranelift(_) => 1,
-            #[cfg(feature = "jit-number-bench")]
+            #[cfg(feature = "jit-llvm")]
             Executable::Llvm(_) => 2,
         }
     }
 
-    pub(in crate::vm::jit) fn compile(ctx: &Context, id: RegionId) -> Option<Self> {
-        let plan = Plan::read(ctx, id)?;
+    pub(in crate::vm::jit) fn compile(ctx: &Context, input: Input<'_>) -> Option<Self> {
+        let plan = Plan::read(ctx, input)?;
         #[cfg(feature = "jit-number-bench")]
         let executable = compare::compile(&plan)?;
         #[cfg(not(feature = "jit-number-bench"))]
@@ -406,6 +480,8 @@ impl NumberCode {
         Some(Self {
             plan,
             executable,
+            #[cfg(all(feature = "jit-cranelift", not(feature = "jit-number-bench")))]
+            frozen: false,
             stats,
         })
     }
@@ -415,9 +491,9 @@ impl NumberCode {
             type Entry = unsafe extern "C" fn(*mut Frame) -> i32;
             let ptr = match &self.executable {
                 Executable::SnakeDance(page) => page.as_ptr(),
-                #[cfg(feature = "jit-number-bench")]
+                #[cfg(feature = "jit-cranelift")]
                 Executable::Cranelift(c) => c.entry,
-                #[cfg(feature = "jit-number-bench")]
+                #[cfg(feature = "jit-llvm")]
                 Executable::Llvm(c) => c.entry,
             };
             // SAFETY: All views have been checked for type, byte extent and
@@ -620,14 +696,13 @@ fn emit(p: &Plan) -> Option<Mmap> {
     let head = w.0.len();
     for (i, &op) in p.ops.iter().enumerate() {
         labels[i] = w.0.len();
-        let mut check = |w: &mut Writer, s: u8| {
-            if p.tagged & (1 << s) != 0 {
-                w.0.extend([0x80, 0xbf]);
-                w.0.extend(((offset_of!(Frame, tags) + s as usize) as u32).to_le_bytes());
-                w.0.push(0);
-                fail.push(w.jcc(0x85)); // jne
-            }
-        };
+        let checks = p.checks[i];
+        for s in checks.inputs.into_iter().flatten() {
+            w.0.extend([0x80, 0xbf]);
+            w.0.extend(((offset_of!(Frame, tags) + s as usize) as u32).to_le_bytes());
+            w.0.push(0);
+            fail.push(w.jcc(0x85));
+        }
         let d = match op {
             Inst::Nop => continue,
             Inst::Jump(t) => {
@@ -635,8 +710,6 @@ fn emit(p: &Plan) -> Option<Mmap> {
                 continue;
             }
             Inst::Unless(a, b, equal, t) => {
-                check(&mut w, a);
-                check(&mut w, b);
                 w.xmm(0x66, 0x2e, a, b); // unordered is neither above nor above/equal
                 let at = w.jcc(if equal { 0x82 } else { 0x86 });
                 if t == usize::MAX {
@@ -662,19 +735,16 @@ fn emit(p: &Plan) -> Option<Mmap> {
             }
             Inst::Move(d, s) => {
                 if p.roots & (1 << s) != 0 {
-                    w.number_tag(d, s + 1);
+                    w.number_tag(d, checks.tag?);
                     continue;
                 }
-                check(&mut w, s);
                 w.xmm(0xf2, 0x10, d, s);
                 d
             }
             Inst::Math(kind, d, a, b) => {
-                check(&mut w, a);
                 let b = if matches!(kind, O::Inc | O::Dec) {
                     14
                 } else {
-                    check(&mut w, b);
                     b
                 };
                 let out = if d == b && a != d { 15 } else { d };
@@ -695,7 +765,6 @@ fn emit(p: &Plan) -> Option<Mmap> {
                 d
             }
             Inst::Rem(d, key, divisor) => {
-                check(&mut w, key);
                 // Only exact positive i32 and +0. Reject the sign bit including -0.
                 w.xmm(0x66, 0x50, 0, key); // movmskpd eax,key
                 w.0.extend([0xa8, 1]);
@@ -718,7 +787,6 @@ fn emit(p: &Plan) -> Option<Mmap> {
                 d
             }
             Inst::Index(d, view, key) => {
-                check(&mut w, key);
                 // Round-trip to an exact signed index. Reject NaN, negative
                 // values, fractional and oversized keys before dereferencing.
                 w.xmm(0xf2, 0x2c, 0, key); // cvttsd2si eax, key
@@ -754,14 +822,14 @@ fn emit(p: &Plan) -> Option<Mmap> {
                     w.0.extend(
                         ((offset_of!(Frame, last) + 4 * view as usize) as u32).to_le_bytes(),
                     );
-                    w.number_tag(d, N as u8 + view + 1);
+                    w.number_tag(d, checks.tag?);
                     continue;
                 }
                 d
             }
         };
-        if p.tagged & (1 << d) != 0 {
-            w.number_tag(d, 0);
+        if let Some(tag) = checks.tag {
+            w.number_tag(d, tag);
         }
     }
     labels[p.ops.len()] = w.0.len();

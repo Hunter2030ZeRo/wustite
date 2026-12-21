@@ -149,7 +149,7 @@ pub struct CodeBlock {
     // Static facts and runtime code ownership are separate. Neither holds GC roots.
     #[cfg(feature = "structure-map")]
     #[unsafe_ignore_trace]
-    pub(crate) structure_map: std::rc::Rc<super::jit::StructureMap>,
+    pub(crate) structure_map: std::rc::Rc<super::jit::structure_map::Maps>,
     #[cfg(all(feature = "snakedance", target_arch = "x86_64", target_os = "linux"))]
     #[unsafe_ignore_trace]
     pub(crate) jit_profile: super::jit::Profile,

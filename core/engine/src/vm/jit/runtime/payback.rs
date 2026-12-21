@@ -162,11 +162,7 @@ mod decisions {
         }
         ops.extend([Op::Step(6, 6, 1); 5]);
         ops.push(Op::Step(0, 0, 1));
-        let plan = Plan {
-            ops: ops.into_boxed_slice(),
-            regs: (0..7).collect(),
-            exits: Box::default(),
-        };
+        let plan = Plan::freeze((0..7).collect(), Box::default(), ops.into_boxed_slice()).unwrap();
         let code = Code::compile(&plan).unwrap();
         assert_eq!(code.memory_ops(), 10);
         let mut calibration = Calibration::default();

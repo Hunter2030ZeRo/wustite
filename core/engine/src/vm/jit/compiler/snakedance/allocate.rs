@@ -263,10 +263,10 @@ pub(super) fn minimum_savings(plan: &Plan, old: &Allocation, new: &Allocation) -
 #[test]
 fn mutually_exclusive_savings_are_never_added_together() {
     use super::Target;
-    let plan = Plan {
-        regs: (0..8).collect(),
-        exits: Box::default(),
-        ops: Box::new([
+    let plan = Plan::freeze(
+        (0..8).collect(),
+        Box::default(),
+        Box::new([
             Op::Branch {
                 a: 0,
                 b: 1,
@@ -278,7 +278,8 @@ fn mutually_exclusive_savings_are_never_added_together() {
             Op::Step(7, 7, 1),
             Op::Step(0, 0, 1),
         ]),
-    };
+    )
+    .unwrap();
     let mut old = Allocation {
         regs: [None; SLOTS],
         entry: 0,

@@ -14,7 +14,7 @@ fn compile(src: &str) -> Rc<StructureMap> {
         .as_object()
         .unwrap();
     let fun = f.downcast_ref::<OrdinaryFunction>().unwrap();
-    let map = Rc::clone(&fun.codeblock().structure_map);
+    let map = Rc::new(fun.codeblock().structure_map().clone());
     map.verify().unwrap();
     map
 }

@@ -77,12 +77,9 @@ fn lower(b: &mut FunctionBuilder<'_>, plan: &Plan) -> Option<()> {
         .collect();
     b.ins().jump(head, &[]);
     b.switch_to_block(head);
-    let mut labels = vec![None; plan.ops.len() + 1];
-    for &op in &plan.ops {
-        if let Some(i) = op.label() {
-            labels[i].get_or_insert_with(|| b.create_block());
-        }
-    }
+    let labels: Vec<_> = (0..=plan.ops.len())
+        .map(|i| (plan.joins & (1 << i) != 0).then(|| b.create_block()))
+        .collect();
     let mut jumped = false;
     for (i, &op) in plan.ops.iter().enumerate() {
         if let Some(label) = labels[i] {
@@ -167,6 +164,9 @@ fn lower(b: &mut FunctionBuilder<'_>, plan: &Plan) -> Option<()> {
     b.ins().brif(more, head, &[], done, &[]);
     b.switch_to_block(done);
     for (i, var) in vars.into_iter().enumerate() {
+        if plan.writes & (1 << i) == 0 {
+            continue;
+        }
         let x = b.use_var(var);
         b.ins().store(MemFlagsData::new(), x, base, (i * 4) as i32);
     }

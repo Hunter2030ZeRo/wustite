@@ -395,12 +395,12 @@ impl Facts {
     pub(super) fn resolve(
         &mut self,
         code: &[InstructionFact],
-        blocks: &[super::BasicBlock],
+        leaders: impl Iterator<Item = u32>,
         registers: u32,
     ) {
         let mut defs = vec![None::<ValueId>; registers as usize];
         let mut floor = 0;
-        let mut leaders = blocks.iter().map(|b| b.start).peekable();
+        let mut leaders = leaders.peekable();
         for fact in code {
             if leaders.next_if_eq(&fact.pc).is_some() {
                 floor = fact.pc;

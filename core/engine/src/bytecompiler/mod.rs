@@ -2823,7 +2823,7 @@ impl<'ctx> ByteCompiler<'ctx> {
         #[cfg(feature = "structure-map")]
         let structure_map = self
             .structure_map
-            .finish(&bytecode, register_count, &self.handlers)
+            .freeze(&bytecode, register_count, &self.handlers)
             .into();
 
         CodeBlock {

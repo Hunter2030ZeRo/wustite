@@ -19,12 +19,13 @@ LLVM nor Cranelift.
 
 The bytecode compiler records (entry, backward jump, fallthrough) when it
 emits a loop's final jump. A for loop can enter at the update expression.
-Using the condition as the entry would silently skip the update. After
-jump patching, the [structure map](structure_map.md) captures block edges,
-regions, instruction facts, operation sites and local value definitions.
+Using the condition as the entry would silently skip the update. The native build initially keeps just these three offsets. It builds
+[structure map](structure_map.md) facts for a selected region on demand.
 
-Only synchronous dispatch checks the recorded backedge. After 32 interpreted
-backedges the next eligible hit consults the map. A straight loop goes
+Only synchronous dispatch checks the recorded backedge. A unit-step loop with an
+integer bound can enter on the fifth backedge if measured interpreter
+cost and projected remaining work justify compilation. The fallback
+uses 32 interpreted backedges and admits on the next hit. A straight loop goes
 directly to region compilation. For an integer loop with an internal comparison the
 interpreter records one actual iteration as pairs of bytecode offsets. The
 recorder follows the same frame and code block up to the original backedge.
@@ -77,9 +78,12 @@ No compiled code stores a heap address between calls. The Number frame
 tracks receiver aliases separately from numbers. A failed check discards
 the private frame and restarts the batch at the original entry. Consecutive
 failures increase the retry interval. A successful batch commits the
-registers and completed iteration count. By default Number regions remain in tier 1.
+registers and completed iteration count. Number regions can promote at the same thresholds as integer regions.
 Their fixed XMM allocation is independent of integer register coloring.
-The trace recorder and upper tiers below apply to the integer path.
+Trace recording remains specific to integers. Number tiers share the
+expanded operations, array and field layout, call target guard, and
+per-operation input checks and output tags. Only executable ownership
+changes on promotion. The benchmark pin disables Number promotion.
 
 ### One-argument leaf calls and object arrays
 
@@ -292,7 +296,7 @@ On Linux x86-64 the optional `jit-number-bench` feature builds all three
 Number emitters into a single executable. It reads `WUSTITE_NUMBER_BACKEND`
 once per process on first Number compilation. The default is `snakedance`.
 The alternative values `cranelift` and `llvm` compile the same Number plan
-directly at the same backedge threshold. This setting leaves integer
+directly at admission. This setting leaves integer
 promotion unchanged. Normal builds ignore it.
 
 All emitters share input validation, snapshots, batch limit, rollback and

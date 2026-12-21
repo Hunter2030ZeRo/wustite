@@ -1,4 +1,6 @@
+mod admission;
 mod payback;
+use super::structure_map::local::{Decoded, Policy, policy};
 use super::structure_map::{RegionId, RegionSummary};
 use super::{
     compiler::{Code, NumberCode},
@@ -27,6 +29,14 @@ struct State {
     number: RefCell<Option<Box<NumberCode>>>,
     checked_number: Cell<bool>,
     retry_after: Cell<u32>,
+    probe: admission::Probe,
+    region: OnceCell<Box<Decoded>>,
+    reads: Cell<u32>,
+    admitted_at: Cell<u32>,
+    decodes: Cell<u32>,
+    cached_summary: Cell<Option<RegionSummary>>,
+    #[cfg(feature = "jit-map-bench")]
+    prepare_ns: Cell<u128>,
 }
 
 impl std::fmt::Debug for State {
@@ -41,9 +51,33 @@ impl std::fmt::Debug for State {
 #[derive(Default, Debug)]
 pub(crate) struct Profile(OnceCell<Box<[State]>>);
 
+impl Profile {
+    pub(super) fn region(&self, id: RegionId) -> Option<&Decoded> {
+        self.0
+            .get()?
+            .get(id.0 as usize)?
+            .region
+            .get()
+            .map(Box::as_ref)
+    }
+}
+
 impl Clone for Profile {
     fn clone(&self) -> Self {
         Self::default()
+    }
+}
+
+#[cfg(feature = "jit-map-bench")]
+impl Profile {
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.0.get().map_or(0, |sites| {
+            sites
+                .iter()
+                .filter_map(|s| s.region.get())
+                .map(|r| r.bytes())
+                .sum()
+        })
     }
 }
 
@@ -64,6 +98,19 @@ struct Active {
 /// SnakeDance, Cranelift and LLVM. Times include executable memory setup.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LoopStats {
+    /// Estimated (iterations remaining, ns saved per iteration, compilation cost in ns).
+    pub forecast: Option<(u32, u32, u32)>,
+    /// First backedge selected for admission, counting from one.
+    pub admitted_at: u32,
+    /// Bounded bytecode decodes and consumers of cached region facts.
+    pub region_decodes: u32,
+    /// Repeated reads of the same detailed loop input.
+    pub region_reuses: u32,
+    /// Successful promotions consuming the current plan's frozen structural facts.
+    pub tier_reuses: [u32; 2],
+    /// Time to acquire the loop input before lowering (ablation only).
+    #[cfg(feature = "jit-map-bench")]
+    pub prepare_ns: u128,
     /// Native loop body executions successfully committed to the VM.
     pub iterations: [u64; 3],
     /// Time in nanoseconds to compile each tier, including plan lowering for tier 1.
@@ -111,21 +158,62 @@ pub struct LoopStats {
 impl crate::vm::CodeBlock {
     /// Returns per-loop counters in the same order as `loop_offsets`.
     pub fn jit_loop_stats(&self) -> impl Iterator<Item = LoopStats> + '_ {
-        (0..self.structure_map.loop_regions().len()).map(|i| {
-            self.jit_profile
-                .0
-                .get()
-                .map_or_else(LoopStats::default, |states| {
-                    if let Some(code) = states[i].number.borrow().as_ref() {
-                        return code.stats;
-                    }
-                    states[i]
-                        .inner
-                        .borrow()
-                        .as_ref()
-                        .map_or_else(LoopStats::default, |a| a.stats)
-                })
+        let len = self.structure_map.len();
+        (0..len).map(|i| {
+            let Some(states) = self.jit_profile.0.get() else {
+                return LoopStats::default();
+            };
+            let state = &states[i];
+            let stats = if let Some(code) = state.number.borrow().as_ref() {
+                code.stats
+            } else {
+                state
+                    .inner
+                    .borrow()
+                    .as_ref()
+                    .map_or_else(LoopStats::default, |a| a.stats)
+            };
+            LoopStats {
+                forecast: state.probe.estimate.get(),
+                region_decodes: state.decodes.get(),
+                region_reuses: state.reads.get(),
+                admitted_at: state.admitted_at.get(),
+                #[cfg(feature = "jit-map-bench")]
+                prepare_ns: state.prepare_ns.get(),
+                ..stats
+            }
         })
+    }
+    /// Fingerprint emitted SnakeDance bytes after timing. No executable
+    /// address is included. A disabled site has no bytes.
+    #[cfg(feature = "jit-map-bench")]
+    pub fn jit_code_fingerprint(&self) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut h = DefaultHasher::new();
+        if let Some(states) = self.jit_profile.0.get() {
+            for state in states {
+                if let Some(n) = state.number.borrow().as_ref() {
+                    n.bytes().hash(&mut h);
+                }
+                if let Some(a) = state.inner.borrow().as_ref() {
+                    match &a.code {
+                        Code::SnakeDance(bytes, _) => bytes.as_ref().hash(&mut h),
+                        #[cfg(feature = "jit-cranelift")]
+                        _ => panic!("expected SnakeDance"),
+                    }
+                }
+            }
+        }
+        h.finish()
+    }
+}
+
+#[cfg(feature = "jit-cranelift")]
+pub(super) fn promotion_threshold(tier: usize) -> Option<u64> {
+    match tier {
+        0 => Some(CLIF_AFTER),
+        1 if cfg!(feature = "jit-llvm") => Some(8_388_608),
+        _ => None,
     }
 }
 
@@ -196,10 +284,8 @@ impl Active {
     #[cfg(feature = "jit-cranelift")]
     fn promote(&mut self) {
         let tier = self.code.tier();
-        let threshold = match tier {
-            1 => CLIF_AFTER,
-            2 if cfg!(feature = "jit-llvm") => 8_388_608,
-            _ => return,
+        let Some(threshold) = promotion_threshold(tier - 1) else {
+            return;
         };
         if self.frozen || self.tier_work < threshold {
             return;
@@ -207,6 +293,7 @@ impl Active {
         self.calibration = None;
         let start = Instant::now();
         if let Some(next) = self.code.promote(&self.plan) {
+            self.stats.tier_reuses[tier - 1] += 1;
             self.stats.compile_ns[tier] += start.elapsed().as_nanos();
             self.tier_work = 0;
             self.code = next;
@@ -227,29 +314,49 @@ pub(in crate::vm) fn on_backedge(ctx: &mut Context, tail: u32, recorder: &mut Op
         return;
     }
     let block = &ctx.vm.frame().code_block;
-    let map = block.structure_map();
-    let Some(id) = map.loop_by_tail(tail) else {
+    let maps = &block.structure_map;
+    let Some(id) = maps.find(tail) else {
         return;
     };
-    let sites = map.loop_regions();
-    let site = &sites[id.0 as usize];
-    if site.head != ctx.vm.frame().pc || site.summary.instructions as usize > MAX_OPS + 2 {
+    let (head, _, exit) = maps.bounds(id.0 as usize);
+    let len = maps.len();
+    if head != ctx.vm.frame().pc {
         return;
     }
     let states = block
         .jit_profile
         .0
-        .get_or_init(|| (0..sites.len()).map(|_| State::default()).collect());
+        .get_or_init(|| (0..len).map(|_| State::default()).collect());
     let state = &states[id.0 as usize];
     let hits = state.hits.get();
     if hits == u32::MAX {
         return;
     }
-    if recorded.is_none() && hits < WARMUP.max(state.retry_after.get()) {
-        state.hits.set(hits + 1);
-        return;
+    if recorded.is_none()
+        && hits
+            < WARMUP
+                .max(state.retry_after.get())
+                .max(state.probe.threshold.get())
+    {
+        let threshold = if policy() == Policy::Adaptive && state.admitted_at.get() == 0 {
+            if hits == 0 || hits == 4 {
+                state.probe.observe(ctx, head, exit, hits);
+            }
+            state.probe.threshold.get()
+        } else {
+            WARMUP
+        };
+        if hits < threshold.max(state.retry_after.get()) {
+            state.hits.set(hits + 1);
+            return;
+        }
     }
-    run_ready(ctx, tail, id, recorder, recorded);
+    if state.admitted_at.get() == 0 {
+        state.admitted_at.set(hits + 1);
+        state.probe.threshold.set(WARMUP);
+        state.hits.set(WARMUP);
+    }
+    run_ready(ctx, tail, id, exit, recorder, recorded);
 }
 
 // Unsupported loops still reach on_backedge on every iteration. Keep the
@@ -259,29 +366,80 @@ fn run_ready(
     ctx: &mut Context,
     tail: u32,
     id: RegionId,
+    exit: u32,
     recorder: &mut Option<Recording>,
     recorded: Option<Recording>,
 ) {
     let block = &ctx.vm.frame().code_block;
-    let map = block.structure_map();
-    let site = &map.loop_regions()[id.0 as usize];
+
     let state = &block
         .jit_profile
         .0
         .get()
         .expect("profile created on backedge")[id.0 as usize];
-    let exit = site.end;
+    let decoded;
+    let need = state.number.borrow().is_none()
+        && state
+            .inner
+            .borrow()
+            .as_ref()
+            .is_none_or(|a| a.pressure >= WIDEN_AFTER && !a.tried_region);
+    let (input, summary) = if need {
+        #[cfg(feature = "jit-map-bench")]
+        let t = Instant::now();
+        let input = if let Some(map) = block.structure_map.full() {
+            let Some(input) = map
+                .input(id)
+                .filter(|i| i.summary.instructions as usize <= MAX_OPS + 2)
+            else {
+                state.hits.set(u32::MAX);
+                return;
+            };
+            if state.cached_summary.get().is_some() {
+                state.reads.set(state.reads.get() + 1);
+            }
+            input
+        } else if let Some(region) = state.region.get() {
+            state.reads.set(state.reads.get() + 1);
+            region.view()
+        } else {
+            let Some(local) = Decoded::region(block, id, MAX_OPS + 2) else {
+                state.hits.set(u32::MAX);
+                return;
+            };
+            state.decodes.set(state.decodes.get() + 1);
+            // Only a path with an interior branch can need another pass.
+            // Straight regions retain the compact lowered plan alone.
+            if policy() != Policy::Direct && has_branch(local.view()) {
+                state.region.get_or_init(|| Box::new(local)).view()
+            } else {
+                decoded = local;
+                decoded.view()
+            }
+        };
+        #[cfg(feature = "jit-map-bench")]
+        state
+            .prepare_ns
+            .set(state.prepare_ns.get() + t.elapsed().as_nanos());
+        state.cached_summary.set(Some(input.summary));
+        (Some(input), input.summary)
+    } else {
+        (None, state.cached_summary.get().expect("compiled loop"))
+    };
+    let source = || input.expect("lowering requires loop input");
     let register_count = block.register_count;
-    if site.summary.barriers != 0 && recorded.is_none() {
+    if summary.barriers != 0 && recorded.is_none() {
         let mut cache = state.number.borrow_mut();
         if !state.checked_number.replace(true) {
             let start = Instant::now();
-            if let Some(mut code) = NumberCode::compile(ctx, id) {
+            if let Some(mut code) = NumberCode::compile(ctx, source()) {
                 code.stats.compile_ns[code.tier()] = start.elapsed().as_nanos();
                 *cache = Some(Box::new(code));
             }
         }
         if let Some(code) = cache.as_mut() {
+            #[cfg(all(feature = "jit-cranelift", not(feature = "jit-number-bench")))]
+            code.promote();
             let Some((n, values, len)) = code.run(ctx) else {
                 code.stats.bailouts += 1;
                 // A failed speculative array scan can be linear in its length.
@@ -321,7 +479,7 @@ fn run_ready(
         if active.pressure >= WIDEN_AFTER && !active.tried_region {
             active.tried_region = true;
             let start = Instant::now();
-            if let Some(plan) = Plan::read(map, id, register_count, None)
+            if let Some(plan) = Plan::read(source(), register_count, None)
                 && read(&plan, &mut scratch).is_some()
                 && let Some(code) = Code::compile(&plan)
             {
@@ -351,18 +509,18 @@ fn run_ready(
         }
         #[cfg(feature = "jit-cranelift")]
         active.promote();
-        active.maybe_recolor(&site.summary);
+        active.maybe_recolor(&summary);
         active
     } else {
-        if recorded.is_none() && has_branch(map, id) {
+        if recorded.is_none() && has_branch(source()) {
             // Normal interpreter dispatch records exactly one iteration. A
             // cancelled recording must warm up again instead of spinning.
             state.hits.set(0);
-            *recorder = Some(Recording::start(ctx.vm.frame(), tail));
+            *recorder = Some(Recording::start(ctx.vm.frame(), tail, id));
             return;
         }
         let start = Instant::now();
-        let Some(plan) = Plan::read(map, id, register_count, recorded.as_ref()) else {
+        let Some(plan) = Plan::read(source(), register_count, recorded.as_ref()) else {
             state.hits.set(u32::MAX);
             return;
         };

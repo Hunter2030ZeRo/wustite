@@ -9,7 +9,12 @@ cargo run --locked -p boa_engine --features structure-map --example structure_ma
 cargo test --locked -p boa_engine --features structure-map --lib vm::jit::structure_map
 ```
 
-## Construction
+## Full map construction
+
+The standalone structure-map feature performs these steps eagerly.
+On native SnakeDance builds, only step 1 runs unconditionally. The public
+structure_map() inspection method can materialize the full tables once.
+Reading loop_offsets() and jit_loop_stats() does not trigger inspection.
 
 1. The byte compiler records loop offsets in emission order. The backedge
    offset identifies the loop even when several regions start at the same PC.
@@ -92,22 +97,142 @@ calls. The caller query pairs three ordered pushes (receiver, function and
 argument) with one call and an immediate result pop. It rejects control
 transfers inside the body. The callee query accepts a restricted expression
 over argument zero, constants, moves, named reads and arithmetic followed
-by a balanced return. Neither query decodes bytecode again or adds a
-per-instruction side table. The compiler separately checks the code kind,
+by a balanced return. Both queries use borrowed facts. In lazy mode a candidate
+callee is decoded once per inlining attempt with a 32-instruction bound. The compiler separately checks the code kind,
 limits, argument representation and field descriptors. A runtime guard
 keeps an Rc to the immutable callee map and rechecks its identity before
 every batch. No GC-managed function or object is retained by the plan.
 
 ## Cost and scope
 
-Static analysis is eager whenever structure-map is enabled, even for cold
-functions. The default build omits the map. The native profile allocates its
-per-loop state lazily. The compile_ns counter measures plan construction and
-native compilation, excluding recording, byte compilation and static map construction.
-Measure end-to-end startup separately before drawing speedup conclusions.
+With native compilation enabled, each code block starts with three u32
+offsets per loop. One bounded decode supplies local operations, operands,
+definition links and counts when a loop is selected. Loops with internal
+branches can retain these facts for recording, trace selection and region
+widening. Straight loops discard the decoder after lowering. Native plans,
+temporary scratch and profiles are separate from the static tables.
+The standalone interpreter build without structure-map keeps no metadata.
+
+### Admission
+
+The default native policy samples four iterations between backedges one
+and five. A unit increment or decrement followed by an optional integer
+literal and an ordered comparison to the loop exit provides a trip-count
+estimate. The VM frame counter must advance by four. This check filters
+some interrupted samples but cannot prove frame continuity. The bound or
+counter may change. These estimates never authorize an unchecked operation.
+
+For byte span B capped at 1024, the initial compilation estimate is
+12000 + 65 B ns. The saving estimate per iteration is 75% of the observed
+time capped before discount at 600 + 12 B ns. These experimental constants
+are machine dependent. If projected savings exceed the estimate, request
+compilation at backedge five. Otherwise, when fewer than 64 iterations
+remain, defer to at least the first hit beyond the predicted end. Unknown
+and longer unprofitable projections keep the cumulative fallback at hit 33.
+Retries after guard failures retain the existing backoff. The profile
+reports the forecast and first request separately from successful compilation.
+
+### Tier handoff
+
+The i32 plan freezes its forward join bitmap and modified-slot mask at
+validation. SnakeDance uses these for coloring decisions and frame commits.
+Cranelift and LLVM consume the same masks for block creation and stores.
+Widening creates a new plan from the cached region. The Number plan freezes
+tag tests and tag writes after inlining. All tiers consume the same checks
+with the same guarded frame layout. No tier keeps borrowed JS addresses.
+Promotions do not decode bytecode or repeat inlining. Layout facts are
+shared at the plan level, while each backend builds its own native IR.
+LoopStats counts local loop decodes, cached input reuses and successful
+tier handoffs separately. A failed promotion retains the current executable.
 
 This first version limits value propagation to one block. It does not yet
 implement inter-block fixed-point analysis, escape analysis, alias analysis
 of objects, precise side effects, complete live-in sets or deoptimization
 snapshots. Unsupported opcodes stay opaque. Static information cannot be
 used to elide runtime guards without a new proof.
+
+## Controlled SnakeDance ablation
+
+One Linux x86-64 release executable supports four modes with jit-map-bench.
+
+| WUSTITE_MAP | Analysis | Admission |
+| --- | --- | --- |
+| direct | Temporary local decoding on each request | Hit 33 |
+| eager | Full inspection map during byte compilation | Hit 33 |
+| selective | Lazy region facts with branch reuse | Hit 33 |
+| adaptive | Same selective analysis | Cost forecast with fallback |
+
+All four share the new lowered plans. Comparing selective with adaptive
+isolates admission. Comparing eager with adaptive combines construction
+and admission. This experiment runs only SnakeDance. To exercise both
+promotions, run the separate jit-llvm tests below.
+
+Run from the repository root on a free CPU. Substitute an available CPU
+number for 2 where necessary.
+
+```sh
+export CARGO_PROFILE_RELEASE_LTO=false
+export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+cargo build --locked --release -p boa_engine --features jit-map-bench --example js_workloads
+taskset -c 2 python3 benches/compare_maps.py target/release/examples/js_workloads 20 > map-raw.csv
+python3 benches/summarize_maps.py map-raw.csv > map-summary.csv
+for mode in direct eager selective adaptive
+do
+    WUSTITE_MAP=$mode cargo test --locked -p boa_engine --lib --features jit-map-bench
+done
+cargo test --locked -p boa_engine --lib --features jit-llvm vm::jit
+```
+
+Each round balances four process positions across a four-round cycle. There are seven fresh contexts per
+case and mode after a discarded reference context. Argument preparation
+is separate. The total timer starts before Script::parse and ends on return
+from the first call. It includes the bytecode compiler, map construction,
+top-level script evaluation, and first call. First-call JIT time combines
+input preparation and successful compilation counters. It excludes trace
+recording, scratch destruction and native execution. The warm median uses
+the first measured context with three additional warmups. A short loop
+can cross the compilation threshold during warmup. All modes must match the interpreter result bits.
+The three fixed-policy modes additionally match cold and warm fingerprints,
+iteration counts, side exits, bailouts and inlining. Adaptive admission can
+change the installed code and execution counts. The last seven raw columns
+report the first loop's admission, total local decode, reuse and early
+admission counts, then the first loop's forecast. Zero denotes a missing
+forecast when the estimate is zero.
+
+Table bytes cover the script and declared code blocks reachable through
+its function constants. They omit prebuilt arguments, allocator overhead,
+common CodeBlock fields, runtime profiles, temporary vectors and executable
+memory. The byte counter includes offset payloads, retained local decoder capacities
+and full map tables where present. It excludes shared plan data. These figures are not process RSS.
+
+Summary rows use per-process medians and equally weighted geometric means
+over the original 13 cases. The JIT aggregate uses the 12 native cases.
+Byte counts are summed. The paired change is 100 times (candidate/baseline - 1)
+with a median over pairs and a percentile 95% interval from 5,000 bootstrap
+resamples of whole pairs. Negative time changes favor the candidate. Intervals
+measure run-to-run variability on this machine. The ten additional cases
+are separate diagnostics. Individual case intervals are exploratory.
+
+### Initial measurements
+
+Linux x86-64, Core Ultra 9 185H, CPU 2, rustc 1.100.1, 20 rounds.
+The 13-case paired median startup change (parse through first return)
+was −3.31% versus eager (95% interval −4.74% to −2.46%), −1.35%
+versus selective (−2.92% to −0.23%), and −1.34% versus direct
+(−2.56% to +0.53%). Adaptive retained 1,484 table bytes across the
+suite versus 33,272 eager and 240 direct. In the 12 native cases the
+adaptive first JIT preparation and compile time increased 21.19% versus
+eager. Warm time changed −0.09% versus eager and +0.35% versus selective.
+
+The chain32 diagnostic reads four inherited fields through twelve
+prototype levels. Adaptive admitted on hit five in 140/140 cold samples.
+Against selective its first call took 40.17 versus 71.07 microseconds,
+including compilation. Sum32 made no cold native entry in either mode.
+Its first call cost increased 9.44% with probing. First_hot, a 64-trip
+sum, avoided the fixed policy's late compilation in all 140 samples.
+In widen, selective reused one decode twice. Its JIT preparation and
+compilation cost fell 7.47% versus direct. These case-specific observations
+are sensitive to the machine and the test inputs.
+
+The 9-million-iteration tests cover both promotions and guard failures
+separately. No upper-tier speedup can be inferred from these timings.

@@ -107,10 +107,10 @@ fn nested_loops_in_emission_order() {
 #[test]
 fn six_slots_aliases_and_signed_overflow() {
     use Op::{Add, Branch, Mov, Set, Step, Sub};
-    let plan = Plan {
-        regs: (0..6).collect(),
-        exits: Box::default(),
-        ops: Box::new([
+    let plan = Plan::freeze(
+        (0..6).collect(),
+        Box::default(),
+        Box::new([
             Branch {
                 a: 0,
                 b: 1,
@@ -123,7 +123,8 @@ fn six_slots_aliases_and_signed_overflow() {
             Add(2, 4, 2),
             Step(0, 0, 1),
         ]),
-    };
+    )
+    .unwrap();
     let check = |code: &Code| {
         let init = |values: [i32; 6]| {
             let mut frame: Frame = [0; SLOTS];
@@ -228,6 +229,18 @@ fn alternating_paths_merge_and_promote() {
     assert_eq!(s.trace_compilations, 1, "{s:?}");
     assert_eq!(s.region_compilations, 1, "{s:?}");
     assert_eq!(s.side_exits, 4);
+    use super::structure_map::local::{Policy, policy};
+    if policy() != Policy::Direct {
+        assert_eq!(s.region_decodes, u32::from(policy() != Policy::Eager));
+        assert_eq!(s.region_reuses, 2);
+    }
+    assert_eq!(
+        s.tier_reuses,
+        [
+            u32::from(cfg!(feature = "jit-cranelift")),
+            u32::from(cfg!(feature = "jit-llvm"))
+        ]
+    );
     assert!(s.iterations.iter().sum::<u64>() > 8_999_500);
     #[cfg(feature = "jit-cranelift")]
     assert!(s.iterations[1] > 0);
@@ -793,4 +806,89 @@ fn inline_throw_and_recursion_limit() {
     );
     ctx.runtime_limits_mut().set_recursion_limit(1);
     assert!(f.call(&JsValue::undefined(), &[fast.into()], ctx).is_err());
+}
+
+#[test]
+fn bounded_admission_and_lazy_inspection() {
+    use super::structure_map::local::{Policy, policy};
+    let ctx = &mut Context::default();
+    let f = function(ctx, SUM);
+    let fun = f.downcast_ref::<OrdinaryFunction>().unwrap();
+    let block = fun.codeblock();
+    assert_eq!(block.loop_offsets().len(), 1);
+    assert_eq!(
+        block.structure_map.full().is_some(),
+        policy() == Policy::Eager
+    );
+    assert_eq!(call(ctx, &f, 16), 120.);
+    let cold = stats(&f);
+    assert_eq!(cold.region_decodes, 0);
+    if policy() == Policy::Adaptive {
+        assert_eq!(cold.forecast.unwrap().0, 11);
+    }
+    assert_eq!(call(ctx, &f, 1000), 499500.);
+    assert!(stats(&f).iterations[0] > 0);
+    assert_eq!(
+        block.structure_map.full().is_some(),
+        policy() == Policy::Eager
+    );
+    block.structure_map().verify().unwrap();
+    assert_eq!(call(ctx, &f, 99), 4851.);
+    assert_eq!(
+        stats(&f).region_decodes,
+        cold.region_decodes + u32::from(policy() != Policy::Eager)
+    );
+}
+
+#[test]
+fn reverse_literal_budget_and_variable_direction() {
+    use super::structure_map::local::{Policy, policy};
+    let ctx = &mut Context::default();
+    for src in [
+        "(function(n){let s=0;for(let i=n;i>=1;i--)s+=i;return s;})",
+        "(function(n){let s=0;for(let i=1;n>=i;i++)s+=i;return s;})",
+    ] {
+        let f = function(ctx, src);
+        assert_eq!(call(ctx, &f, 10000), 50005000.);
+        let s = stats(&f);
+        if policy() == Policy::Adaptive {
+            assert_eq!(s.forecast.unwrap().0, 9995);
+            assert_eq!(s.admitted_at, 5);
+        } else {
+            assert_eq!(s.admitted_at, 33);
+        }
+    }
+}
+
+#[cfg(all(feature = "jit-cranelift", not(feature = "jit-number-bench")))]
+#[test]
+fn promoted_number_retains_inline_target_and_array_guards() {
+    let ctx = &mut Context::default();
+    let f = function(
+        ctx,
+        "(function(f,a,n){let s=0;for(let i=0;i<n;i++)s+=f(a[i%2]);return s;})",
+    );
+    let a = ctx.eval(Source::from_bytes("[1.5, 2.5]")).unwrap();
+    let g = function(ctx, "(x=>x*2)");
+    let run = |ctx: &mut Context, cb: JsObject, a: JsValue, n: i32| {
+        f.call(&JsValue::undefined(), &[cb.into(), a, n.into()], ctx)
+            .unwrap()
+            .as_number()
+            .unwrap()
+    };
+    assert_eq!(run(ctx, g.clone(), a.clone(), 9_000_000), 36_000_000.);
+    let s = stats(&f);
+    assert_eq!(s.number_compilations, 1, "{s:?}");
+    assert_eq!(s.inlined_calls, 1);
+    assert_eq!(s.tier_reuses, [1, u32::from(cfg!(feature = "jit-llvm"))]);
+    assert!(s.iterations[1] > 0);
+    if cfg!(feature = "jit-llvm") {
+        assert!(s.iterations[2] > 0);
+    }
+    assert!(s.region_decodes <= 1);
+    let other = function(ctx, "(x=>x*4)");
+    assert_eq!(run(ctx, other, a, 1024), 8192.);
+    let sparse = ctx.eval(Source::from_bytes("[1.5,,]")).unwrap();
+    assert!(run(ctx, g, sparse, 1024).is_nan());
+    assert!(stats(&f).bailouts > s.bailouts);
 }

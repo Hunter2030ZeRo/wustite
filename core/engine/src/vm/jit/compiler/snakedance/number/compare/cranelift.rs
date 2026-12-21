@@ -39,7 +39,7 @@ pub(super) fn lower(b: &mut FunctionBuilder<'_>, p: &Plan) -> Option<()> {
     b.ins().jump(labels[0], &[]);
     for (i, &op) in p.ops.iter().enumerate() {
         b.switch_to_block(labels[i]);
-        for r in p.guards(op) {
+        for r in p.checks[i].inputs.into_iter().flatten() {
             let t = b.ins().load(I8, mem, base, tag(r));
             let ok = b.ins().icmp_imm_u(IntCC::Equal, t, 0);
             guard(b, ok, fail);
@@ -153,7 +153,7 @@ pub(super) fn lower(b: &mut FunctionBuilder<'_>, p: &Plan) -> Option<()> {
             }
         };
         b.def_var(var(d), x);
-        if let Some(t) = p.tag(op, d) {
+        if let Some(t) = p.checks[i].tag {
             let val = b.ins().iconst(I8, i64::from(t));
             b.ins().store(mem, val, base, tag(d));
         }

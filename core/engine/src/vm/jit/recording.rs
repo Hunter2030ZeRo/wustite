@@ -1,14 +1,14 @@
 //! A recording belongs to one synchronous interpreter invocation. Never keep
 //! a Context, GC reference or interpreter frame pointer across dispatch.
 use super::{
-    StructureMap,
     lowering::MAX_OPS,
-    structure_map::{Action, Operation, RegionId},
+    structure_map::{Action, Input, Operation, RegionId},
 };
 use crate::vm::CallFrame;
 
 pub(in crate::vm) struct Recording {
     code: u64,
+    region: RegionId,
     base: u32,
     head: u32,
     tail: u32,
@@ -17,9 +17,10 @@ pub(in crate::vm) struct Recording {
 }
 
 impl Recording {
-    pub(super) fn start(frame: &CallFrame, tail: u32) -> Self {
+    pub(super) fn start(frame: &CallFrame, tail: u32, region: RegionId) -> Self {
         Self {
             code: frame.code_block.debug_id,
+            region,
             base: frame.rp,
             head: frame.pc,
             tail,
@@ -45,11 +46,22 @@ impl Recording {
         if next <= pc || next > self.tail {
             return false;
         }
-        let Some(f) = frame.code_block.structure_map().instruction_fact(pc) else {
-            return false;
+        let action = if let Some(map) = frame.code_block.structure_map.full() {
+            let Some(f) = map.instruction_fact(pc) else {
+                return false;
+            };
+            f.action
+        } else if let Some(region) = frame.code_block.jit_profile.region(self.region) {
+            let facts = region.view().instructions;
+            let Ok(i) = facts.binary_search_by_key(&pc, |f| f.pc) else {
+                return false;
+            };
+            facts[i].action
+        } else {
+            super::structure_map::local::action(&frame.code_block, pc)
         };
         if matches!(
-            f.action,
+            action,
             Action::Call
                 | Action::CallOne
                 | Action::Opaque
@@ -69,10 +81,8 @@ impl Recording {
 
 /// Keep the straight loop path free of recording. An internal comparison
 /// may bypass even an unsupported cold arm.
-pub(super) fn has_branch(map: &StructureMap, id: RegionId) -> bool {
-    let Some(facts) = map.region_instructions(id) else {
-        return false;
-    };
+pub(super) fn has_branch(map: Input<'_>) -> bool {
+    let facts = map.instructions;
     let mut body = false;
     for f in facts {
         match f.action {

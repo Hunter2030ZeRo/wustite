@@ -27,7 +27,7 @@ entry:
     for (i, &op) in p.ops.iter().enumerate() {
         let next = i + 1;
         writeln!(s, "op{i}:").unwrap();
-        for r in p.guards(op) {
+        for r in p.checks[i].inputs.into_iter().flatten() {
             writeln!(
                 s,
                 "  %t{i}_{r} = load i8, ptr %tag{r}
@@ -177,7 +177,7 @@ read{i}:
             }
         };
         writeln!(s, "  store double %out{i}, ptr %v{d}").unwrap();
-        if let Some(t) = p.tag(op, d) {
+        if let Some(t) = p.checks[i].tag {
             writeln!(s, "  store i8 {t}, ptr %tag{d}").unwrap();
         }
         writeln!(s, "  br label %op{next}").unwrap();

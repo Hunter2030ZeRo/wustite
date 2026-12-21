@@ -161,7 +161,7 @@ impl StructureMapBuilder {
             ..Default::default()
         };
         let branches = flow.finish(&mut map, code.bytes.len() as u32, handlers);
-        facts.resolve(&map.instructions, &map.blocks, regs);
+        facts.resolve(&map.instructions, map.blocks.iter().map(|b| b.start), regs);
         map.values = facts.values.into_boxed_slice();
         map.sites = facts.sites.into_boxed_slice();
         if !self.0.is_empty() || !branches.is_empty() {
@@ -179,42 +179,7 @@ impl StructureMap {
         let mut total = [0u32; 3];
         counts.push(total);
         for f in &self.instructions {
-            match f.action {
-                Action::Compute(id) => {
-                    total[0] += 1;
-                    if matches!(
-                        self.sites[id.0 as usize].kind,
-                        Operation::Element
-                            | Operation::Named(_)
-                            | Operation::Length(_)
-                            | Operation::Rem
-                            | Operation::Mul
-                            | Operation::Div
-                    ) {
-                        total[2] += 1;
-                    }
-                }
-                Action::Call | Action::CallOne => {
-                    total[1] += 1;
-                    total[2] += 1;
-                }
-                Action::Jump(_)
-                | Action::Opaque
-                | Action::Push(_)
-                | Action::Pop(_)
-                | Action::Result(_)
-                | Action::Return
-                | Action::CheckReturn => total[2] += 1,
-                Action::Define(id)
-                    if !matches!(
-                        self.values[id.0 as usize].origin,
-                        ValueOrigin::Integer(_) | ValueOrigin::Move(_)
-                    ) =>
-                {
-                    total[2] += 1
-                }
-                Action::Define(_) | Action::Count => {}
-            }
+            tally(f, &self.sites, &self.values, &mut total);
             counts.push(total);
         }
         self.regions = loops
@@ -252,5 +217,49 @@ impl StructureMap {
                 }
             })
             .collect();
+    }
+}
+
+pub(super) fn tally(
+    f: &InstructionFact,
+    sites: &[OperationSite],
+    values: &[ValueFact],
+    total: &mut [u32; 3],
+) {
+    match f.action {
+        Action::Compute(id) => {
+            total[0] += 1;
+            if matches!(
+                sites[id.0 as usize].kind,
+                Operation::Element
+                    | Operation::Named(_)
+                    | Operation::Length(_)
+                    | Operation::Rem
+                    | Operation::Mul
+                    | Operation::Div
+            ) {
+                total[2] += 1;
+            }
+        }
+        Action::Call | Action::CallOne => {
+            total[1] += 1;
+            total[2] += 1;
+        }
+        Action::Jump(_)
+        | Action::Opaque
+        | Action::Push(_)
+        | Action::Pop(_)
+        | Action::Result(_)
+        | Action::Return
+        | Action::CheckReturn => total[2] += 1,
+        Action::Define(id)
+            if !matches!(
+                values[id.0 as usize].origin,
+                ValueOrigin::Integer(_) | ValueOrigin::Move(_)
+            ) =>
+        {
+            total[2] += 1
+        }
+        Action::Define(_) | Action::Count => {}
     }
 }

@@ -90,15 +90,9 @@ entry:
         .unwrap();
     }
     s.push_str("  br label %head\nhead:\n");
-    let mut labels = vec![false; plan.ops.len() + 1];
-    for &op in &plan.ops {
-        if let Some(i) = op.label() {
-            labels[i] = true;
-        }
-    }
     let mut jumped = false;
     for (i, &op) in plan.ops.iter().enumerate() {
-        if labels[i] {
+        if plan.joins & (1 << i) != 0 {
             if !jumped {
                 writeln!(s, "  br label %join{i}").unwrap();
             }
@@ -175,7 +169,7 @@ ok{i}:
         }
     }
     let end = plan.ops.len();
-    if labels[end] {
+    if plan.joins & (1 << end) != 0 {
         if !jumped {
             writeln!(s, "  br label %join{end}").unwrap();
         }
@@ -194,6 +188,9 @@ done:"
     )
     .unwrap();
     for i in 0..plan.regs.len() {
+        if plan.writes & (1 << i) == 0 {
+            continue;
+        }
         writeln!(
             s,
             "  %out{i} = load i32, ptr %v{i}

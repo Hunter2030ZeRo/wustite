@@ -4,6 +4,8 @@ use crate::vm::opcode::Address;
 use std::ops::Range;
 
 mod builder;
+pub(crate) mod local;
+pub(crate) use local::Maps;
 mod facts;
 #[cfg(test)]
 mod tests;
@@ -254,15 +256,12 @@ impl crate::vm::CodeBlock {
     /// Static compilation metadata. Valid for this code block's bytecode only.
     #[must_use]
     pub fn structure_map(&self) -> &StructureMap {
-        &self.structure_map
+        self.structure_map.inspect(self)
     }
-    /// Returns (entry, backward jump, fallthrough) bytecode offsets in emission order.
+    /// Return loop offsets without forcing a full inspection map.
     #[must_use]
     pub fn loop_offsets(&self) -> impl ExactSizeIterator<Item = (u32, u32, u32)> + '_ {
-        self.structure_map
-            .loop_regions()
-            .iter()
-            .map(|l| (l.head, l.tail, l.end))
+        (0..self.structure_map.len()).map(|i| self.structure_map.bounds(i))
     }
 }
 
@@ -290,7 +289,65 @@ impl StructureMap {
         if site.kind != RegionKind::Loop || site.summary.calls != 1 {
             return None;
         }
-        let code = self.region_instructions(id)?;
+        self.input(id)?.unary_call()
+    }
+    /// Return the expression and register feeding an ordinary return.
+    pub fn leaf_expression(&self) -> Option<(&[InstructionFact], u32)> {
+        self.whole().leaf_expression()
+    }
+
+    pub(crate) fn input(&self, id: RegionId) -> Option<Input<'_>> {
+        let site = self.region(id)?;
+        Some(Input {
+            head: site.head,
+            tail: site.tail,
+            end: site.end,
+            summary: site.summary,
+            instructions: self.region_instructions(id)?,
+            ..self.whole()
+        })
+    }
+    pub(crate) fn whole(&self) -> Input<'_> {
+        Input {
+            head: 0,
+            tail: 0,
+            end: 0,
+            summary: RegionSummary::default(),
+            instructions: &self.instructions,
+            values: &self.values,
+            sites: &self.sites,
+        }
+    }
+}
+
+/// Borrowed lowering input. Offsets in value and operation IDs refer to
+/// the supplied slices. No references escape into the compiled plan.
+#[derive(Clone, Copy)]
+pub(crate) struct Input<'a> {
+    pub head: u32,
+    pub tail: u32,
+    pub end: u32,
+    pub summary: RegionSummary,
+    pub instructions: &'a [InstructionFact],
+    values: &'a [ValueFact],
+    sites: &'a [OperationSite],
+}
+
+impl<'a> Input<'a> {
+    pub(crate) fn value(&self, id: ValueId) -> Option<&'a ValueFact> {
+        self.values.get(id.0 as usize)
+    }
+    pub(crate) fn operation_site(&self, id: OperationSiteId) -> Option<&'a OperationSite> {
+        self.sites.get(id.0 as usize)
+    }
+    pub(crate) fn unary_call(&self) -> Option<UnaryCall> {
+        if self.summary.calls != 1 {
+            return None;
+        }
+        let code = self.instructions;
+        debug_assert_eq!(code.first().map(|f| f.pc), Some(self.head));
+        debug_assert_eq!(code.last().map(|f| f.pc), Some(self.tail));
+        debug_assert!(self.tail < self.end);
         let mut pushes = [(0, 0); 3];
         let mut depth = 0;
         let mut call = None;
@@ -327,7 +384,7 @@ impl StructureMap {
     /// Return straight-line expression facts and the register feeding the
     /// ordinary return sequence. The consumer must guard argument types,
     /// property reads, function kind and call limits before specialization.
-    pub fn leaf_expression(&self) -> Option<(&[InstructionFact], u32)> {
+    pub(crate) fn leaf_expression(&self) -> Option<(&'a [InstructionFact], u32)> {
         let end = self
             .instructions
             .iter()

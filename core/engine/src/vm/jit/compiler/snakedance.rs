@@ -94,7 +94,7 @@ pub(super) fn recolor(
     let saved = old.saturating_sub(candidate.memory_ops);
     // A region can visit only one arm on a given iteration. A trace visits
     // all its operations on every completed iteration.
-    let saved = if saved > 0 && plan.ops.iter().any(|op| op.label().is_some()) {
+    let saved = if saved > 0 && plan.joins != 0 {
         allocate::minimum_savings(plan, &allocate::linear(plan), &candidate)
     } else {
         saved
@@ -197,6 +197,7 @@ fn emit(plan: &Plan, a: Allocation) -> Option<(Mmap, u16)> {
     for (s, &r) in a.regs[..plan.regs.len()].iter().enumerate() {
         if let Some(r) = r
             && a.shared & (1 << s) == 0
+            && plan.writes & (1 << s) != 0
         {
             w.mem(0x89, r, s);
         }
@@ -234,10 +235,10 @@ mod tests {
     #[test]
     fn disjoint_temporaries_survive_early_exits() {
         use Op::{Add, Branch, Set, Step};
-        let plan = Plan {
-            regs: (0..9).collect(),
-            exits: Box::new([77]),
-            ops: Box::new([
+        let plan = Plan::freeze(
+            (0..9).collect(),
+            Box::new([77]),
+            Box::new([
                 Branch {
                     a: 0,
                     b: 1,
@@ -262,7 +263,8 @@ mod tests {
                 Add(2, 2, 7),
                 Step(0, 0, 1),
             ]),
-        };
+        )
+        .unwrap();
         assert_ne!(allocate::linear(&plan).shared, 0);
         for code in versions(&plan) {
             for (n, stop) in [(0, 0), (3, 0), (3, 2), (3, 4)] {
@@ -297,11 +299,7 @@ mod tests {
         ops.extend([Set(5, 3), Add(2, 2, 5), Set(6, 4)]);
         ops.extend([Add(2, 2, 6); 4]);
         ops.extend([Set(5, 7), Add(2, 2, 5), Step(0, 0, 1)]);
-        let plan = Plan {
-            regs: (0..7).collect(),
-            exits: Box::default(),
-            ops: ops.into_boxed_slice(),
-        };
+        let plan = Plan::freeze((0..7).collect(), Box::default(), ops.into_boxed_slice()).unwrap();
         let linear = allocate::linear(&plan);
         let colored = allocate::color(&plan);
         assert!(colored.regs[5].is_some());
@@ -338,11 +336,8 @@ mod tests {
                 Mov(d - 1, d),
                 Step(0, 0, 1),
             ]);
-            let plan = Plan {
-                regs: (0..width).collect(),
-                exits: Box::default(),
-                ops: ops.into_boxed_slice(),
-            };
+            let plan =
+                Plan::freeze((0..width).collect(), Box::default(), ops.into_boxed_slice()).unwrap();
             let input: Frame = std::array::from_fn(|s| if s == 1 { 17 } else { s as i32 });
             let mut expected = input;
             for _ in 0..17 {
