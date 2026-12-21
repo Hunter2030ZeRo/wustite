@@ -19,7 +19,7 @@ pub(super) enum Code {
 
 impl Code {
     pub(super) fn compile(plan: &Plan) -> Option<Self> {
-        let (page, cost) = snakedance::compile(plan, None)?;
+        let (page, cost) = snakedance::compile(plan)?;
         Some(Self::SnakeDance(page, cost))
     }
 
@@ -31,8 +31,8 @@ impl Code {
         }
     }
 
-    pub(super) fn recolor(&self, plan: &Plan) -> Option<Self> {
-        let (page, cost) = snakedance::compile(plan, Some(self.memory_ops()))?;
+    pub(super) fn recolor(&self, plan: &Plan, approve: impl FnOnce(u16) -> bool) -> Option<Self> {
+        let (page, cost) = snakedance::recolor(plan, self.memory_ops(), approve)?;
         Some(Self::SnakeDance(page, cost))
     }
 

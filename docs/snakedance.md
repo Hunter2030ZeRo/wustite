@@ -67,21 +67,56 @@ liveness over forward branches and one backedge. Each slot gets a single
 interval from first to last occupancy. When all registers are busy, the
 interval ending farthest away spills to scratch.
 
-A new allocation is considered at the next eligible entry after at least
-16,384 committed tier 1 iterations, once estimated scratch traffic reaches
-65,536 accesses and the guard miss counter is zero. Traffic is the static
-loop-body access count times committed iterations. The estimate counts
-both arms of a region and excludes entry and exit transfers. It does not
-measure cache misses or actual dynamic traffic.
+### Payback before Cranelift
 
-The second pass builds an interference graph from per-instruction
-occupancy, so two slots can share a register even when their enclosing
-intervals overlap. Greedy coloring prioritizes slots with many references
-and breaks ties by degree. It charges the extra writes needed when a
-register gains a second owner. A candidate with equal or greater estimated
-traffic is discarded before emission. There is at most one attempt per
-plan. Changing from trace to region starts a new plan. Recoloring keeps
-the existing promotion count, and a due Cranelift promotion takes priority.
+Only plans with scratch traffic collect timing samples. At most eight
+native calls are timed to obtain two samples of at least 128 completed
+iterations. Use the faster time per iteration to limit the influence of
+scheduler delays. The timer surrounds native execution only. An incomplete
+profile keeps the linear allocation.
+
+Consider recoloring after 16,384 committed iterations, at least 65,536
+estimated scratch accesses and zero guard miss pressure. The decision
+uses the current plan's work, measured compilation time and execution
+samples, plus the structure map's instruction count for the loop.
+A region replacement resets these inputs. Promotion runs first.
+
+For a linear plan with M static scratch accesses, I bytecode instructions
+and measured iteration time T in picoseconds, use the following estimates.
+
+```text
+window = min(max(262144 - work, 0), 8 * work)
+saved_ps = floor(T / (8 * (I + M))) * removed_accesses
+payback = ceil(1000 * cost_ns / saved_ps)
+```
+
+Require positive savings and payback strictly below the window. The two
+factors of eight are independent heuristics. The first limits extrapolation
+from a young profile. The second discounts possible savings because memory
+operations overlap with other work. It is based on a small integer loop
+and needs calibration for other machines. SnakeDance-only builds use the
+same nominal deadline. A loop can stop early, and timing noise or a change
+of workload can invalidate the prediction.
+
+1. Before building an interference graph, check whether removing every
+   scratch access could repay the measured initial compilation cost. Defer
+   if the window can still grow, otherwise skip this plan permanently.
+2. Greedy coloring prioritizes slots with many references, breaking ties
+   by degree. Charge additional writes when a register gains a second
+   owner. For a region, compute the smallest access reduction across
+   complete paths by walking the forward edges in reverse order. For a
+   trace, use the reduction along its recorded path. Reject ties and
+   regressions. Charge elapsed analysis plus the initial compilation time
+   as a proxy for native emission and executable mapping.
+3. Emit only an affordable candidate. Before installing it, recalculate
+   payback with the larger of predicted cost and elapsed cost so far.
+   An overrun keeps the old executable. There is at most one graph per
+   plan. An upgrade preserves the promotion count.
+
+LoopStats exposes cumulative color_precheck_skips, color_attempts,
+color_emissions and color_upgrades. The latest plan's color_window and
+color_payback count iterations. color_estimate_ns is the pre-emission cost
+estimate. color_ns includes all graph attempts, including discarded ones.
 
 Spills and slots sharing a register write through to their private homes.
 The entry loads shared slots only when live at the header. Exclusive
@@ -137,12 +172,13 @@ trace and region counts. The compile_ns counters include executable memory
 setup, successful tier 1 plan construction and all coloring attempts.
 They exclude recording and static map construction.
 
-On supported native builds the pressure case also reports median timings
-over 101 fresh functions. It times identical 12,000-iteration calls before
-and after coloring. Untimed calls trigger compilation. The separate
-color_ns metric includes graph construction and any re-emission, and is
-already included in compile_ns[0]. Compare multiple processes on the same
-CPU. These small integer loops do not measure general JS speed.
+On supported native builds the pressure case reports decisions over 101
+fresh functions. For accepted plans only, it reports median timings for
+identical 12,000-iteration calls before and after coloring, plus predicted
+payback and window. Untimed calls trigger compilation. The separate
+color_ns metric is already included in compile_ns[0]. Compare multiple
+processes on the same CPU. These small integer loops do not measure general
+JS speed.
 
 ```sh
 cargo test --locked -p boa_engine --lib --features snakedance vm::jit

@@ -70,11 +70,15 @@ fn main() {
             assert_eq!(s.trace_compilations, 1);
             assert_eq!(s.region_compilations, u32::from(name == "alternating"));
             assert_eq!(s.bailouts, 0);
-            assert_eq!(s.color_attempts, u32::from(name == "pressure"));
             if name == "pressure" {
-                assert_eq!(s.color_upgrades, 1);
-                assert!(s.snakedance_memory_ops < s.linear_memory_ops);
+                assert!(s.linear_memory_ops > 0);
+                if s.color_upgrades > 0 {
+                    assert!(s.color_payback.unwrap() < s.color_window);
+                    assert!(s.snakedance_memory_ops < s.linear_memory_ops);
+                }
                 compare_allocation(src);
+            } else {
+                assert_eq!(s.color_attempts, 0);
             }
             #[cfg(feature = "jit-cranelift")]
             assert!(s.iterations[1] > 0);
@@ -93,7 +97,9 @@ fn main() {
 ))]
 fn compare_allocation(src: &str) {
     let ctx = &mut Context::default();
-    let mut samples = [Vec::new(), Vec::new(), Vec::new()];
+    let mut samples = [Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    let mut skipped = 0;
+    let mut rejected = 0;
     for _ in 0..101 {
         // Fresh code block per pair so both timed calls use the same loop,
         // on the same input, with compilation confined to untimed calls.
@@ -119,19 +125,39 @@ fn compare_allocation(src: &str) {
         };
         call(4096);
         assert!(stats().iterations[0] > 0);
-        samples[0].push(call(12000));
+        let linear = call(12000);
         assert_eq!(stats().color_attempts, 0);
         call(12000);
         call(12000);
         let colored = stats();
-        assert_eq!(colored.color_upgrades, 1);
+        if colored.color_upgrades == 0 {
+            if colored.color_attempts == 0 {
+                skipped += 1;
+            } else {
+                rejected += 1;
+            }
+            continue;
+        }
+        let payback = colored.color_payback.unwrap();
+        assert!(payback < colored.color_window);
+        samples[0].push(linear);
         samples[1].push(colored.color_ns);
         samples[2].push(call(12000));
+        samples[3].push(u128::from(payback));
+        samples[4].push(u128::from(colored.color_window));
         assert_eq!(stats().iterations[1], 0);
     }
-    let [linear, compile, colored] = samples.map(|mut v| {
+    let installed = samples[0].len();
+    println!("101 plans   skipped {skipped}   rejected {rejected}   installed {installed}");
+    if installed == 0 {
+        return;
+    }
+    let [linear, compile, colored, payback, window] = samples.map(|mut v| {
         v.sort_unstable();
-        v[50]
+        v[installed / 2]
     });
+    println!(
+        "accepted medians   forecast payback {payback} iterations   window {window} iterations"
+    );
     println!("12000 iterations   linear {linear} ns   recolor {compile} ns   colored {colored} ns");
 }

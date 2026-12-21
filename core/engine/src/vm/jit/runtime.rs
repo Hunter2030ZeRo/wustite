@@ -1,9 +1,12 @@
+mod payback;
+use super::structure_map::RegionSummary;
 use super::{
     compiler::Code,
     lowering::{Frame, LIMIT, MAX_OPS, Plan, SIDE_UNIT, SLOTS},
     recording::{Recording, has_branch},
 };
 use crate::Context;
+use payback::{Calibration, Forecast};
 use std::{
     cell::{Cell, OnceCell, RefCell},
     time::Instant,
@@ -13,6 +16,7 @@ const WARMUP: u32 = 32;
 const WIDEN_AFTER: u8 = 4;
 const SHORT_RUN: i32 = 128;
 // Avoid delaying tiny loops or compiling twice just before tier promotion.
+const CLIF_AFTER: u64 = 262_144;
 const COLOR_AFTER: u64 = 16_384;
 const COLOR_TRAFFIC: u64 = 65_536;
 
@@ -46,7 +50,8 @@ struct Active {
     stats: LoopStats,
     pressure: u8,
     tried_region: bool,
-    tried_color: bool,
+    calibration: Option<Calibration>,
+    linear_ns: u128,
     tier_work: u64,
     #[cfg(feature = "jit-cranelift")]
     frozen: bool,
@@ -70,6 +75,16 @@ pub struct LoopStats {
     pub color_upgrades: u32,
     /// Total coloring and re-emission time, also included in compile_ns[0].
     pub color_ns: u128,
+    /// Latest plan's forecast horizon, capped at the Cranelift boundary.
+    pub color_window: u64,
+    /// Estimated iterations to repay the latest candidate. None if no gain.
+    pub color_payback: Option<u64>,
+    /// Forecast cost including graph construction and re-emission, in ns.
+    pub color_estimate_ns: u128,
+    /// Cases where even removing every scratch access could not pay back.
+    pub color_precheck_skips: u32,
+    /// Times a candidate reached native emission, including discarded code.
+    pub color_emissions: u32,
     /// Failed type checks and discarded overflowing batches.
     pub bailouts: u64,
     /// Successful path-specialized compilations at tier 1.
@@ -103,38 +118,81 @@ impl crate::vm::CodeBlock {
 }
 
 impl Active {
-    fn maybe_recolor(&mut self) {
-        if self.tried_color || self.tier_work < COLOR_AFTER || self.pressure != 0 {
+    fn maybe_recolor(&mut self, summary: &RegionSummary) {
+        if self.tier_work < COLOR_AFTER || self.pressure != 0 {
             return;
         }
-        let cost = self.code.memory_ops();
-        if cost == 0 || self.tier_work.saturating_mul(u64::from(cost)) < COLOR_TRAFFIC {
+        let Some(profile) = self.calibration.as_ref() else {
+            return;
+        };
+        let old = self.code.memory_ops();
+        if !profile.ready() || self.tier_work.saturating_mul(u64::from(old)) < COLOR_TRAFFIC {
             return;
         }
-        self.tried_color = true;
-        self.stats.color_attempts += 1;
+        let Some(forecast) = profile.forecast(summary, self.tier_work, old) else {
+            return;
+        };
+        let stats = &mut self.stats;
+        stats.color_window = forecast.window;
+        stats.color_estimate_ns = self.linear_ns;
+        // Before paying for graph construction, try the optimistic case.
+        if !forecast.fits(forecast.payback(old, self.linear_ns)) {
+            // The profile-based cap can still grow up to the promotion cap.
+            if forecast.window >= CLIF_AFTER.saturating_sub(self.tier_work) {
+                stats.color_precheck_skips += 1;
+                self.calibration = None;
+            }
+            return;
+        }
         let start = Instant::now();
-        if let Some(code) = self.code.recolor(&self.plan) {
-            self.stats.snakedance_memory_ops = code.memory_ops();
-            self.stats.color_upgrades += 1;
-            self.code = code;
+        self.try_color(forecast, || start.elapsed().as_nanos());
+    }
+
+    fn try_color(&mut self, forecast: Forecast, mut elapsed_ns: impl FnMut() -> u128) {
+        self.calibration = None;
+        let stats = &mut self.stats;
+        stats.color_attempts += 1;
+        let mut gain = 0;
+        let candidate = self.code.recolor(&self.plan, |saved| {
+            gain = saved;
+            // Prior linear compilation proxies code generation and mapping.
+            // Charge the graph work already spent before allocating a page.
+            stats.color_estimate_ns = self.linear_ns.saturating_add(elapsed_ns());
+            stats.color_payback = forecast.payback(saved, stats.color_estimate_ns);
+            if !forecast.fits(stats.color_payback) {
+                return false;
+            }
+            stats.color_emissions += 1;
+            true
+        });
+        if let Some(code) = candidate {
+            // A slow mapping can overrun the estimate. Check again before
+            // replacing the executable. Never reset promotion progress.
+            let charged = elapsed_ns().max(stats.color_estimate_ns);
+            stats.color_payback = forecast.payback(gain, charged);
+            if forecast.fits(stats.color_payback) {
+                stats.snakedance_memory_ops = code.memory_ops();
+                stats.color_upgrades += 1;
+                self.code = code;
+            }
         }
-        let elapsed = start.elapsed().as_nanos();
-        self.stats.color_ns += elapsed;
-        self.stats.compile_ns[0] += elapsed;
+        let elapsed = elapsed_ns();
+        stats.color_ns += elapsed;
+        stats.compile_ns[0] += elapsed;
     }
 
     #[cfg(feature = "jit-cranelift")]
     fn promote(&mut self) {
         let tier = self.code.tier();
         let threshold = match tier {
-            1 => 262_144,
+            1 => CLIF_AFTER,
             2 if cfg!(feature = "jit-llvm") => 8_388_608,
             _ => return,
         };
         if self.frozen || self.tier_work < threshold {
             return;
         }
+        self.calibration = None;
         let start = Instant::now();
         if let Some(next) = self.code.promote(&self.plan) {
             self.stats.compile_ns[tier] += start.elapsed().as_nanos();
@@ -202,10 +260,14 @@ pub(in crate::vm) fn on_backedge(ctx: &mut Context, tail: u32, recorder: &mut Op
                 active.plan = plan;
                 active.stats.linear_memory_ops = code.memory_ops();
                 active.stats.snakedance_memory_ops = code.memory_ops();
-                active.tried_color = false;
+                active.calibration = (code.memory_ops() > 0).then(Calibration::default);
+                active.stats.color_window = 0;
+                active.stats.color_payback = None;
+                active.stats.color_estimate_ns = 0;
                 active.code = code;
                 active.stats.region_compilations += 1;
-                active.stats.compile_ns[0] += start.elapsed().as_nanos();
+                active.linear_ns = start.elapsed().as_nanos();
+                active.stats.compile_ns[0] += active.linear_ns;
                 active.tier_work = 0;
                 active.pressure = 0;
                 #[cfg(feature = "jit-cranelift")]
@@ -221,7 +283,7 @@ pub(in crate::vm) fn on_backedge(ctx: &mut Context, tail: u32, recorder: &mut Op
         }
         #[cfg(feature = "jit-cranelift")]
         active.promote();
-        active.maybe_recolor();
+        active.maybe_recolor(&site.summary);
         active
     } else {
         if recorded.is_none() && has_branch(map, id) {
@@ -260,13 +322,19 @@ pub(in crate::vm) fn on_backedge(ctx: &mut Context, tail: u32, recorder: &mut Op
             stats,
             pressure: 0,
             tried_region: !is_trace,
-            tried_color: false,
+            calibration: (stats.linear_memory_ops > 0).then(Calibration::default),
+            linear_ns: stats.compile_ns[0],
             tier_work: 0,
             #[cfg(feature = "jit-cranelift")]
             frozen: false,
         }))
     };
+    let probe = active
+        .calibration
+        .as_mut()
+        .and_then(|p| p.probe().then(Instant::now));
     let result = active.code.run(&mut scratch);
+    let elapsed = probe.map(|t| t.elapsed().as_nanos());
     let tag = result / SIDE_UNIT;
     let n = result % SIDE_UNIT;
     if result < 0
@@ -278,6 +346,9 @@ pub(in crate::vm) fn on_backedge(ctx: &mut Context, tail: u32, recorder: &mut Op
         active.stats.bailouts += 1;
         state.hits.set(u32::MAX);
         return;
+    }
+    if let (Some(profile), Some(ns)) = (active.calibration.as_mut(), elapsed) {
+        profile.record(n as u64, ns);
     }
     active.stats.iterations[active.code.tier() - 1] += n as u64;
     active.tier_work += n as u64;

@@ -80,17 +80,31 @@ impl Writer {
     }
 }
 
-pub(super) fn compile(plan: &Plan, improve_on: Option<u16>) -> Option<(Mmap, u16)> {
-    let a = match improve_on {
-        None => allocate::linear(plan),
-        Some(old) => {
-            let candidate = allocate::color(plan);
-            if candidate.memory_ops >= old {
-                return None;
-            }
-            candidate
-        }
+pub(super) fn compile(plan: &Plan) -> Option<(Mmap, u16)> {
+    emit(plan, allocate::linear(plan))
+}
+
+pub(super) fn recolor(
+    plan: &Plan,
+    old: u16,
+    approve: impl FnOnce(u16) -> bool,
+) -> Option<(Mmap, u16)> {
+    let candidate = allocate::color(plan);
+    let saved = old.saturating_sub(candidate.memory_ops);
+    // A region can visit only one arm on a given iteration. A trace visits
+    // all its operations on every completed iteration.
+    let saved = if saved > 0 && plan.ops.iter().any(|op| op.label().is_some()) {
+        allocate::minimum_savings(plan, &allocate::linear(plan), &candidate)
+    } else {
+        saved
     };
+    if !approve(saved) || saved == 0 {
+        return None;
+    }
+    emit(plan, candidate)
+}
+
+fn emit(plan: &Plan, a: Allocation) -> Option<(Mmap, u16)> {
     let mut w = Writer(Vec::with_capacity(80 + 16 * plan.ops.len()));
     let mut traps = Vec::new();
     let mut done = None;
@@ -210,8 +224,8 @@ mod tests {
 
     fn versions(plan: &Plan) -> [Code; 2] {
         // Force both emitters even when the runtime would reject a tie.
-        [None, Some(u16::MAX)].map(|old| {
-            let (page, cost) = compile(plan, old).unwrap();
+        [allocate::linear(plan), allocate::color(plan)].map(|a| {
+            let (page, cost) = emit(plan, a).unwrap();
             Code::SnakeDance(page, cost)
         })
     }
@@ -292,7 +306,7 @@ mod tests {
         assert!(colored.regs[5].is_some());
         assert_eq!(colored.regs[5], colored.regs[6]);
         assert!(colored.memory_ops < linear.memory_ops);
-        assert!(compile(&plan, Some(colored.memory_ops)).is_none());
+        assert!(recolor(&plan, colored.memory_ops, |_| true).is_none());
         for code in versions(&plan) {
             let mut frame = [0; SLOTS];
             frame[1] = 1;

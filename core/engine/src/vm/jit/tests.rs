@@ -370,7 +370,7 @@ fn repeated_region_joins_and_reverse_loop() {
 }
 
 #[test]
-fn pressure_drives_one_upgrade_before_tier_promotion() {
+fn pressure_respects_payback_and_tier_promotion() {
     let ctx = &mut Context::default();
     let f = function(
         ctx,
@@ -389,9 +389,14 @@ fn pressure_drives_one_upgrade_before_tier_promotion() {
         assert_eq!(call(ctx, &f, 20000), 199998.);
     }
     let s = stats(&f);
-    assert_eq!(s.color_attempts, 1, "{s:?}");
-    assert_eq!(s.color_upgrades, 1);
-    assert!(s.snakedance_memory_ops < first.linear_memory_ops);
+    assert_eq!(s.color_attempts + s.color_precheck_skips, 1, "{s:?}");
+    assert!(s.color_upgrades <= s.color_emissions && s.color_emissions <= s.color_attempts);
+    if s.color_upgrades > 0 {
+        assert!(s.color_payback.unwrap() < s.color_window);
+        assert!(s.snakedance_memory_ops < first.linear_memory_ops);
+    } else {
+        assert_eq!(s.snakedance_memory_ops, first.linear_memory_ops);
+    }
     assert_eq!(s.side_exits, 17);
     assert!(s.compile_ns[0] >= s.color_ns);
     #[cfg(feature = "jit-cranelift")]
@@ -427,7 +432,7 @@ fn wide_region_matches_interpreter_after_merging_and_promoting() {
     }
     let s = stats(&f);
     assert_eq!(s.region_compilations, 1, "{s:?}");
-    assert_eq!(s.color_attempts, 1, "{s:?}");
+    assert_eq!(s.color_attempts + s.color_precheck_skips, 1, "{s:?}");
     assert_eq!(s.side_exits, 4);
     #[cfg(feature = "jit-cranelift")]
     assert!(s.iterations[1] > 0);

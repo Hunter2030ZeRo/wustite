@@ -231,3 +231,71 @@ pub(super) fn color(plan: &Plan) -> Allocation {
     }
     a.finish(regs, n)
 }
+
+impl Allocation {
+    fn accesses(&self, op: Op) -> i16 {
+        let read = |s: usize| i16::from(self.regs[s].is_none());
+        let write = |s: usize| i16::from(self.regs[s].is_none() || self.shared & (1 << s) != 0);
+        match op {
+            Op::Set(d, _) => write(d),
+            Op::Mov(d, s) | Op::Step(d, s, _) => read(s) + write(d),
+            Op::Add(d, a, b) | Op::Sub(d, a, b) => read(a) + read(b) + write(d),
+            Op::Branch { a, b, .. } => read(a) + read(b),
+            Op::Jump(_) => 0,
+        }
+    }
+}
+
+/// Worst saving on a complete path to the backedge. All internal edges
+/// point forward, so one reverse pass includes shared tails exactly once.
+pub(super) fn minimum_savings(plan: &Plan, old: &Allocation, new: &Allocation) -> u16 {
+    let mut gain = [0i16; super::MAX_OPS + 1];
+    for (i, &op) in plan.ops.iter().enumerate().rev() {
+        let suffix = match op {
+            Op::Jump(t) => gain[t],
+            _ => op.label().map_or(gain[i + 1], |t| gain[i + 1].min(gain[t])),
+        };
+        gain[i] = suffix + old.accesses(op) - new.accesses(op);
+    }
+    gain[0].max(0) as u16
+}
+
+#[test]
+fn mutually_exclusive_savings_are_never_added_together() {
+    use super::Target;
+    let plan = Plan {
+        regs: (0..8).collect(),
+        exits: Box::default(),
+        ops: Box::new([
+            Op::Branch {
+                a: 0,
+                b: 1,
+                lt: false,
+                target: Target::Local(3),
+            },
+            Op::Step(6, 6, 1),
+            Op::Jump(4),
+            Op::Step(7, 7, 1),
+            Op::Step(0, 0, 1),
+        ]),
+    };
+    let mut old = Allocation {
+        regs: [None; SLOTS],
+        entry: 0,
+        shared: 0,
+        memory_ops: 4,
+    };
+    let mut new = Allocation {
+        regs: [None; SLOTS],
+        entry: 0,
+        shared: 0,
+        memory_ops: 0,
+    };
+    new.regs[6] = Some(R[0]);
+    assert_eq!(minimum_savings(&plan, &old, &new), 0);
+    new.regs[7] = Some(R[1]);
+    assert_eq!(minimum_savings(&plan, &old, &new), 2);
+    old.regs[7] = Some(R[1]);
+    new.regs[7] = None;
+    assert_eq!(minimum_savings(&plan, &old, &new), 0);
+}
