@@ -1,6 +1,8 @@
 //! Keep only loop boundaries until a consumer requests detailed facts.
 //! The code block owns the immutable index. Mutable profiles stay separate.
-use super::*;
+#[cfg(all(feature = "snakedance", target_arch = "x86_64", target_os = "linux"))]
+use super::RegionId;
+use super::{StructureMap, StructureMapBuilder};
 use crate::vm::{CodeBlock, Handler, opcode::Bytecode};
 use std::cell::OnceCell;
 
@@ -118,8 +120,12 @@ impl CodeBlock {
 
 #[cfg(all(feature = "snakedance", target_arch = "x86_64", target_os = "linux"))]
 mod decode {
-    use super::super::facts::Facts;
-    use super::*;
+    use super::super::{
+        Action, Input, InstructionFact, Operation, RegionId, RegionSummary, builder, facts::Facts,
+    };
+    #[cfg(feature = "jit-map-bench")]
+    use super::super::{OperationSite, ValueFact};
+    use super::CodeBlock;
     pub(crate) fn action(block: &CodeBlock, pc: u32) -> Action {
         let (i, _) = block.bytecode.next_instruction(pc as usize);
         Facts::default().record(pc, &i)

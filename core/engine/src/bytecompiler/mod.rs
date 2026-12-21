@@ -673,7 +673,7 @@ impl<'ctx> ByteCompiler<'ctx> {
             length: 0,
             bytecode: BytecodeEmitter::new(),
             #[cfg(feature = "structure-map")]
-            structure_map: Default::default(),
+            structure_map: crate::vm::jit::StructureMapBuilder::default(),
             source_map_builder: SourceMapBuilder::default(),
             constants: ThinVec::default(),
             bindings: Vec::default(),
@@ -2836,7 +2836,7 @@ impl<'ctx> ByteCompiler<'ctx> {
             #[cfg(feature = "structure-map")]
             structure_map,
             #[cfg(all(feature = "snakedance", target_arch = "x86_64", target_os = "linux"))]
-            jit_profile: Default::default(),
+            jit_profile: crate::vm::jit::Profile::default(),
             constants: self.constants,
             bindings: self.bindings.into_boxed_slice(),
             handlers: self.handlers,

@@ -1,8 +1,10 @@
 //! Exercise stable, alternating and register-intensive paths.
 use boa_engine::{Context, JsValue, Source, builtins::function::OrdinaryFunction};
+use std::io::{self, Write as _};
 use std::time::Instant;
 
-fn main() {
+fn main() -> io::Result<()> {
+    let mut out = io::stdout().lock();
     for (name, src, n, expected) in [
         (
             "biased",
@@ -24,7 +26,7 @@ fn main() {
                 if(i<19999)x++;else x--;
               }return a+b+c+d+e+x;})",
             20000,
-            199998,
+            199_998,
         ),
     ] {
         let ctx = &mut Context::default();
@@ -57,7 +59,11 @@ fn main() {
         }
         times.sort_unstable();
         let fun = f.downcast_ref::<OrdinaryFunction>().unwrap();
-        println!("{name}   median {} ns   p95 {} ns", times[49], times[94]);
+        writeln!(
+            out,
+            "{name}   median {} ns   p95 {} ns",
+            times[49], times[94]
+        )?;
         #[cfg(all(
             feature = "snakedance",
             target_arch = "x86_64",
@@ -66,7 +72,7 @@ fn main() {
         ))]
         {
             let s = fun.codeblock().jit_loop_stats().next().unwrap();
-            println!("{s:?}");
+            writeln!(out, "{s:?}")?;
             assert_eq!(s.trace_compilations, 1);
             assert_eq!(s.region_compilations, u32::from(name == "alternating"));
             assert_eq!(s.bailouts, 0);
@@ -76,7 +82,7 @@ fn main() {
                     assert!(s.color_payback.unwrap() < s.color_window);
                     assert!(s.snakedance_memory_ops < s.linear_memory_ops);
                 }
-                compare_allocation(src);
+                compare_allocation(src, &mut out)?;
             } else {
                 assert_eq!(s.color_attempts, 0);
             }
@@ -87,6 +93,7 @@ fn main() {
         }
         assert_eq!(fun.codeblock().structure_map().loop_regions().len(), 1);
     }
+    Ok(())
 }
 
 #[cfg(all(
@@ -95,7 +102,7 @@ fn main() {
     target_os = "linux",
     not(feature = "fuzz")
 ))]
-fn compare_allocation(src: &str) {
+fn compare_allocation(src: &str, out: &mut impl io::Write) -> io::Result<()> {
     let ctx = &mut Context::default();
     let mut samples = [Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()];
     let mut skipped = 0;
@@ -148,16 +155,24 @@ fn compare_allocation(src: &str) {
         assert_eq!(stats().iterations[1], 0);
     }
     let installed = samples[0].len();
-    println!("101 plans   skipped {skipped}   rejected {rejected}   installed {installed}");
+    writeln!(
+        out,
+        "101 plans   skipped {skipped}   rejected {rejected}   installed {installed}"
+    )?;
     if installed == 0 {
-        return;
+        return Ok(());
     }
     let [linear, compile, colored, payback, window] = samples.map(|mut v| {
         v.sort_unstable();
         v[installed / 2]
     });
-    println!(
+    writeln!(
+        out,
         "accepted medians   forecast payback {payback} iterations   window {window} iterations"
-    );
-    println!("12000 iterations   linear {linear} ns   recolor {compile} ns   colored {colored} ns");
+    )?;
+    writeln!(
+        out,
+        "12000 iterations   linear {linear} ns   recolor {compile} ns   colored {colored} ns"
+    )?;
+    Ok(())
 }

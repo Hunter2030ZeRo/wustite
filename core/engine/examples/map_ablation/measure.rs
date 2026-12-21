@@ -1,11 +1,13 @@
 //! Compare metadata and admission strategies using the same binary and JS inputs.
 use boa_engine::{Context, JsValue, Source, builtins::function::OrdinaryFunction, script::Script};
+use std::fmt::Write as _;
+use std::io::{self, Write as _};
 use std::time::Instant;
 
 pub(super) fn run() {
-    println!(
+    writeln!(io::stdout(),
         "case,sample,parse_ns,frontend_ns,setup_ns,first_ns,total_ns,prepare_ns,compile_ns,warm_ns,bytes,iterations,exits,bailouts,inlined,code,warm_code,warm_iterations,checksum,admitted_at,decodes,reuses,early,remaining,saving_ns,estimate_ns"
-    );
+    ).expect("write to stdout");
     super::workloads(measure);
     measure(
         "short",
@@ -65,15 +67,18 @@ pub(super) fn run() {
     );
     let mut src = String::from("(function(n){");
     for i in 0..64 {
-        src.push_str(&format!(
+        write!(
+            src,
             "function cold{i}(p){{let s=0;for(let j=0;j<p;j++)s+=j*{i};return s;}}"
-        ));
+        )
+        .expect("writing JavaScript to a string cannot fail");
     }
     src.push_str("let s=0;for(let i=0;i<n;i++)s+=i;return s;})");
     measure("cold64", &src, &["64"], 64, 31);
     let mut src = String::from("(function(n){let s=0;");
     for i in 0..12 {
-        src.push_str(&format!("for(let j=0;j<n;j++)s+=j*{i};"));
+        write!(src, "for(let j=0;j<n;j++)s+=j*{i};")
+            .expect("writing JavaScript to a string cannot fail");
     }
     src.push_str("return s;})");
     measure("loops12", &src, &["128"], 1536, 31);
@@ -161,11 +166,11 @@ fn measure(name: &str, src: &str, inputs: &[&str], n: usize, samples: usize) {
         } else {
             String::new()
         };
-        println!(
+        writeln!(io::stdout(),
             "{name},{sample},{parsed},{},{},{},{total},{prepare},{jit},{warm},{bytes},{iterations},{exits},{bailouts},{inlined},{hash:016x},{warm_hash:016x},{warm_iterations},{result:016x},{admitted},{decodes},{reuses},{early},{remaining},{saving},{estimate}",
             compiled - parsed,
             ready - compiled,
             total - ready
-        );
+        ).expect("write to stdout");
     }
 }

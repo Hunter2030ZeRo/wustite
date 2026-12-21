@@ -18,7 +18,7 @@ pub enum Fact<T> {
 pub enum SlotType {
     /// Exactly representable as signed i32, excluding negative zero.
     Int32,
-    /// ECMAScript Number, including NaN and infinities.
+    /// ECMAScript Number, including `NaN` and infinities.
     Number,
     /// Boolean primitive.
     Boolean,
@@ -86,9 +86,9 @@ pub enum Operation {
     Add,
     /// JavaScript subtraction.
     Sub,
-    /// Number or BigInt multiplication.
+    /// Number or `BigInt` multiplication.
     Mul,
-    /// Number or BigInt division.
+    /// Number or `BigInt` division.
     Div,
     /// JavaScript remainder. Integral specializations require guards.
     Rem,

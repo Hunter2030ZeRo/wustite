@@ -1,4 +1,4 @@
-//! Direct x86-64 SysV emitter. Spills live in private scratch, never on the VM stack.
+//! Direct x86-64 `SysV` emitter. Spills live in private scratch, never on the VM stack.
 mod allocate;
 pub(super) mod number;
 use super::super::lowering::{LIMIT, MAX_OPS, Op, Plan, SIDE_UNIT, SLOTS, Target};
@@ -82,7 +82,7 @@ impl Writer {
 }
 
 pub(super) fn compile(plan: &Plan) -> Option<(Mmap, u16)> {
-    emit(plan, allocate::linear(plan))
+    emit(plan, &allocate::linear(plan))
 }
 
 pub(super) fn recolor(
@@ -102,10 +102,10 @@ pub(super) fn recolor(
     if !approve(saved) || saved == 0 {
         return None;
     }
-    emit(plan, candidate)
+    emit(plan, &candidate)
 }
 
-fn emit(plan: &Plan, a: Allocation) -> Option<(Mmap, u16)> {
+fn emit(plan: &Plan, a: &Allocation) -> Option<(Mmap, u16)> {
     let mut w = Writer(Vec::with_capacity(80 + 16 * plan.ops.len()));
     let mut traps = Vec::new();
     let mut done = None;
@@ -129,20 +129,20 @@ fn emit(plan: &Plan, a: Allocation) -> Option<(Mmap, u16)> {
                 w.rex(0, out);
                 w.0.push(0xb8 + (out & 7));
                 w.0.extend(imm.to_le_bytes());
-                w.save(&a, d, out);
+                w.save(a, d, out);
             }
             Op::Mov(d, s) => {
                 let out = a.regs[d].unwrap_or(0);
-                w.load(&a, out, s);
-                w.save(&a, d, out);
+                w.load(a, out, s);
+                w.save(a, d, out);
             }
             Op::Step(d, s, step) => {
                 let out = a.regs[d].unwrap_or(0);
-                w.load(&a, out, s);
+                w.load(a, out, s);
                 w.rex(0, out);
                 w.0.extend([0x83, 0xc0 | (out & 7), step as u8]);
                 traps.push(w.jcc(0x80));
-                w.save(&a, d, out);
+                w.save(a, d, out);
             }
             Op::Add(d, lhs, rhs) | Op::Sub(d, lhs, rhs) => {
                 // EAX preserves an aliased RHS and also handles memory-to-memory operations.
@@ -151,9 +151,9 @@ fn emit(plan: &Plan, a: Allocation) -> Option<(Mmap, u16)> {
                 } else {
                     a.regs[d].unwrap_or(0)
                 };
-                w.load(&a, out, lhs);
+                w.load(a, out, lhs);
                 w.binary(
-                    &a,
+                    a,
                     if matches!(op, Op::Add(..)) {
                         0x01
                     } else {
@@ -163,7 +163,7 @@ fn emit(plan: &Plan, a: Allocation) -> Option<(Mmap, u16)> {
                     rhs,
                 );
                 traps.push(w.jcc(0x80));
-                w.save(&a, d, out);
+                w.save(a, d, out);
             }
             Op::Jump(target) => links.push((w.jump(), target)),
             Op::Branch {
@@ -173,8 +173,8 @@ fn emit(plan: &Plan, a: Allocation) -> Option<(Mmap, u16)> {
                 target,
             } => {
                 let x = a.regs[lhs].unwrap_or(0);
-                w.load(&a, x, lhs);
-                w.binary(&a, 0x39, x, b);
+                w.load(a, x, lhs);
+                w.binary(a, 0x39, x, b);
                 let at = w.jcc(if lt { 0x8c } else { 0x8d });
                 match target {
                     Target::Done => done = Some(at),
@@ -227,7 +227,7 @@ mod tests {
     fn versions(plan: &Plan) -> [Code; 2] {
         // Force both emitters even when the runtime would reject a tie.
         [allocate::linear(plan), allocate::color(plan)].map(|a| {
-            let (page, cost) = emit(plan, a).unwrap();
+            let (page, cost) = emit(plan, &a).unwrap();
             Code::SnakeDance(page, cost)
         })
     }

@@ -13,169 +13,175 @@ fn guard(b: &mut FunctionBuilder<'_>, ok: Value, fail: Block) {
     b.switch_to_block(next);
 }
 
-pub(super) fn lower(b: &mut FunctionBuilder<'_>, p: &Plan) -> Option<()> {
+pub(super) fn lower(builder: &mut FunctionBuilder<'_>, plan: &Plan) -> Option<()> {
     let mem = MemFlagsData::new();
-    let entry = b.create_block();
-    let done = b.create_block();
-    let fail = b.create_block();
-    let labels: Vec<_> = (0..=p.ops.len()).map(|_| b.create_block()).collect();
-    b.switch_to_block(entry);
-    b.append_block_params_for_function_params(entry);
-    let base = b.block_params(entry)[0];
-    let count = b.declare_var(I32);
-    let zero = b.ins().iconst(I32, 0);
-    b.def_var(count, zero);
+    let entry = builder.create_block();
+    let done = builder.create_block();
+    let fail = builder.create_block();
+    let labels: Vec<_> = (0..=plan.ops.len())
+        .map(|_| builder.create_block())
+        .collect();
+    builder.switch_to_block(entry);
+    builder.append_block_params_for_function_params(entry);
+    let base = builder.block_params(entry)[0];
+    let count = builder.declare_var(I32);
+    let zero = builder.ins().iconst(I32, 0);
+    builder.def_var(count, zero);
     let slot = |r: usize| (offset_of!(Frame, values) + 8 * r) as i32;
     let tag = |r: u8| offset_of!(Frame, tags) as i32 + i32::from(r);
-    let vars: Vec<_> = (0..p.width)
+    let vars: Vec<_> = (0..plan.width)
         .map(|r| {
-            let v = b.declare_var(F64);
-            let x = b.ins().load(F64, mem, base, slot(r));
-            b.def_var(v, x);
+            let v = builder.declare_var(F64);
+            let value = builder.ins().load(F64, mem, base, slot(r));
+            builder.def_var(v, value);
             v
         })
         .collect();
     let var = |r: u8| vars[r as usize];
-    b.ins().jump(labels[0], &[]);
-    for (i, &op) in p.ops.iter().enumerate() {
-        b.switch_to_block(labels[i]);
-        for r in p.checks[i].inputs.into_iter().flatten() {
-            let t = b.ins().load(I8, mem, base, tag(r));
-            let ok = b.ins().icmp_imm_u(IntCC::Equal, t, 0);
-            guard(b, ok, fail);
+    builder.ins().jump(labels[0], &[]);
+    for (index_in_plan, &op) in plan.ops.iter().enumerate() {
+        builder.switch_to_block(labels[index_in_plan]);
+        for r in plan.checks[index_in_plan].inputs.into_iter().flatten() {
+            let t = builder.ins().load(I8, mem, base, tag(r));
+            let ok = builder.ins().icmp_imm_u(IntCC::Equal, t, 0);
+            guard(builder, ok, fail);
         }
-        let (d, x) = match op {
+        let (dst, value) = match op {
             Inst::Nop => {
-                b.ins().jump(labels[i + 1], &[]);
+                builder.ins().jump(labels[index_in_plan + 1], &[]);
                 continue;
             }
             Inst::Jump(t) => {
-                b.ins().jump(labels[t], &[]);
+                builder.ins().jump(labels[t], &[]);
                 continue;
             }
             Inst::Unless(a, c, eq, t) => {
-                let x = b.use_var(var(a));
-                let y = b.use_var(var(c));
-                let ok = b.ins().fcmp(
+                let value = builder.use_var(var(a));
+                let rhs = builder.use_var(var(c));
+                let ok = builder.ins().fcmp(
                     if eq {
                         FloatCC::GreaterThanOrEqual
                     } else {
                         FloatCC::GreaterThan
                     },
-                    x,
-                    y,
+                    value,
+                    rhs,
                 );
                 let exit = if t == usize::MAX { done } else { labels[t] };
-                b.ins().brif(ok, labels[i + 1], &[], exit, &[]);
+                builder
+                    .ins()
+                    .brif(ok, labels[index_in_plan + 1], &[], exit, &[]);
                 continue;
             }
-            Inst::Set(d, v) => (d, b.ins().f64const(Ieee64::with_bits(v))),
-            Inst::Field(d, k) => (
-                d,
-                b.ins().load(
+            Inst::Set(dst, v) => (dst, builder.ins().f64const(Ieee64::with_bits(v))),
+            Inst::Field(dst, k) => (
+                dst,
+                builder.ins().load(
                     F64,
                     mem,
                     base,
                     offset_of!(Frame, fields) as i32 + 8 * i32::from(k),
                 ),
             ),
-            Inst::Move(d, s) | Inst::Project(d, s) => (d, b.use_var(var(s))),
-            Inst::Math(kind, d, a, c) => {
-                let x = b.use_var(var(a));
-                let y = if matches!(kind, O::Inc | O::Dec) {
-                    b.ins().f64const(1.0)
+            Inst::Move(dst, s) | Inst::Project(dst, s) => (dst, builder.use_var(var(s))),
+            Inst::Math(kind, dst, a, c) => {
+                let value = builder.use_var(var(a));
+                let rhs = if matches!(kind, O::Inc | O::Dec) {
+                    builder.ins().f64const(1.0)
                 } else {
-                    b.use_var(var(c))
+                    builder.use_var(var(c))
                 };
                 (
-                    d,
+                    dst,
                     match kind {
-                        O::Inc | O::Add => b.ins().fadd(x, y),
-                        O::Dec | O::Sub => b.ins().fsub(x, y),
-                        O::Mul => b.ins().fmul(x, y),
-                        O::Div => b.ins().fdiv(x, y),
+                        O::Inc | O::Add => builder.ins().fadd(value, rhs),
+                        O::Dec | O::Sub => builder.ins().fsub(value, rhs),
+                        O::Mul => builder.ins().fmul(value, rhs),
+                        O::Div => builder.ins().fdiv(value, rhs),
                         _ => return None,
                     },
                 )
             }
-            Inst::Rem(d, key, divisor) => {
-                let k = b.use_var(var(key));
-                let bits = b.ins().bitcast(I64, mem, k);
-                let positive = b.ins().icmp_imm_s(IntCC::SignedGreaterThanOrEqual, bits, 0);
-                guard(b, positive, fail);
-                let n = b.ins().fcvt_to_sint_sat(I32, k);
-                let back = b.ins().fcvt_from_sint(F64, n);
-                let exact = b.ins().fcmp(FloatCC::Equal, k, back);
-                guard(b, exact, fail);
-                let div = b.ins().iconst(I32, i64::from(divisor));
-                let rem = b.ins().urem(n, div);
-                (d, b.ins().fcvt_from_sint(F64, rem))
+            Inst::Rem(dst, key, divisor) => {
+                let k = builder.use_var(var(key));
+                let bits = builder.ins().bitcast(I64, mem, k);
+                let positive = builder
+                    .ins()
+                    .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, bits, 0);
+                guard(builder, positive, fail);
+                let n = builder.ins().fcvt_to_sint_sat(I32, k);
+                let back = builder.ins().fcvt_from_sint(F64, n);
+                let exact = builder.ins().fcmp(FloatCC::Equal, k, back);
+                guard(builder, exact, fail);
+                let div = builder.ins().iconst(I32, i64::from(divisor));
+                let rem = builder.ins().urem(n, div);
+                (dst, builder.ins().fcvt_from_sint(F64, rem))
             }
-            Inst::Index(d, v, key) => {
+            Inst::Index(dst, v, key) => {
                 let (data, len, last) = view_offsets(v);
-                let k = b.use_var(var(key));
-                let index = b.ins().fcvt_to_sint_sat(I32, k);
-                let back = b.ins().fcvt_from_sint(F64, index);
-                let exact = b.ins().fcmp(FloatCC::Equal, back, k);
-                guard(b, exact, fail);
-                let wide = b.ins().sextend(I64, index);
-                let length = b.ins().load(I64, mem, base, len);
+                let k = builder.use_var(var(key));
+                let index = builder.ins().fcvt_to_sint_sat(I32, k);
+                let back = builder.ins().fcvt_from_sint(F64, index);
+                let exact = builder.ins().fcmp(FloatCC::Equal, back, k);
+                guard(builder, exact, fail);
+                let wide = builder.ins().sextend(I64, index);
+                let length = builder.ins().load(I64, mem, base, len);
                 // Negative signed indices compare above every valid view length.
-                let inside = b.ins().icmp(IntCC::UnsignedLessThan, wide, length);
-                guard(b, inside, fail);
-                let kind = p.arrays[v as usize].1;
+                let inside = builder.ins().icmp(IntCC::UnsignedLessThan, wide, length);
+                guard(builder, inside, fail);
+                let kind = plan.arrays[v as usize].1;
                 let ty = match kind {
                     Kind::U8 => I8,
                     Kind::I32 => I32,
                     Kind::F32 => F32,
                     Kind::F64 | Kind::Records(_) | Kind::Column(_) => F64,
                 };
-                let off = b.ins().imul_imm_u(wide, i64::from(ty.bytes()));
-                let ptr = b.ins().load(I64, mem, base, data);
-                let addr = b.ins().iadd(ptr, off);
-                let raw = b.ins().load(ty, mem, addr, 0);
+                let off = builder.ins().imul_imm_u(wide, i64::from(ty.bytes()));
+                let ptr = builder.ins().load(I64, mem, base, data);
+                let addr = builder.ins().iadd(ptr, off);
+                let raw = builder.ins().load(ty, mem, addr, 0);
                 (
-                    d,
+                    dst,
                     match kind {
                         Kind::U8 => {
-                            let n = b.ins().uextend(I32, raw);
-                            b.ins().fcvt_from_sint(F64, n)
+                            let n = builder.ins().uextend(I32, raw);
+                            builder.ins().fcvt_from_sint(F64, n)
                         }
-                        Kind::I32 => b.ins().fcvt_from_sint(F64, raw),
-                        Kind::F32 => b.ins().fpromote(F64, raw),
+                        Kind::I32 => builder.ins().fcvt_from_sint(F64, raw),
+                        Kind::F32 => builder.ins().fpromote(F64, raw),
                         Kind::F64 | Kind::Column(_) => raw,
                         Kind::Records(_) => {
-                            b.ins().store(mem, index, base, last);
+                            builder.ins().store(mem, index, base, last);
                             raw
                         }
                     },
                 )
             }
         };
-        b.def_var(var(d), x);
-        if let Some(t) = p.checks[i].tag {
-            let val = b.ins().iconst(I8, i64::from(t));
-            b.ins().store(mem, val, base, tag(d));
+        builder.def_var(var(dst), value);
+        if let Some(t) = plan.checks[index_in_plan].tag {
+            let val = builder.ins().iconst(I8, i64::from(t));
+            builder.ins().store(mem, val, base, tag(dst));
         }
-        b.ins().jump(labels[i + 1], &[]);
+        builder.ins().jump(labels[index_in_plan + 1], &[]);
     }
-    b.switch_to_block(labels[p.ops.len()]);
-    let n = b.use_var(count);
-    let inc = b.ins().iadd_imm_u(n, 1);
-    b.def_var(count, inc);
-    let more = b
+    builder.switch_to_block(labels[plan.ops.len()]);
+    let n = builder.use_var(count);
+    let inc = builder.ins().iadd_imm_u(n, 1);
+    builder.def_var(count, inc);
+    let more = builder
         .ins()
         .icmp_imm_u(IntCC::UnsignedLessThan, inc, i64::from(LIMIT));
-    b.ins().brif(more, labels[0], &[], done, &[]);
-    b.switch_to_block(done);
-    for (i, v) in vars.into_iter().enumerate() {
-        let x = b.use_var(v);
-        b.ins().store(mem, x, base, slot(i));
+    builder.ins().brif(more, labels[0], &[], done, &[]);
+    builder.switch_to_block(done);
+    for (index_in_plan, v) in vars.into_iter().enumerate() {
+        let value = builder.use_var(v);
+        builder.ins().store(mem, value, base, slot(index_in_plan));
     }
-    let n = b.use_var(count);
-    b.ins().return_(&[n]);
-    b.switch_to_block(fail);
-    let bad = b.ins().iconst(I32, -1);
-    b.ins().return_(&[bad]);
+    let n = builder.use_var(count);
+    builder.ins().return_(&[n]);
+    builder.switch_to_block(fail);
+    let bad = builder.ins().iconst(I32, -1);
+    builder.ins().return_(&[bad]);
     Some(())
 }

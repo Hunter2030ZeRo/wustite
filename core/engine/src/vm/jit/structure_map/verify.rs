@@ -1,4 +1,6 @@
-use super::*;
+use super::{
+    Action, OperationSiteId, RegionKind, StructureMap, ValueId, ValueOrigin, ValueUse, span,
+};
 
 impl StructureMap {
     /// Verify a frozen map, including byte boundaries, bidirectional edges,

@@ -1,49 +1,49 @@
 use super::{Frame, Inst, Kind, LIMIT, O, Plan, offset_of, view_offsets};
 use std::fmt::Write as _;
 
-pub(super) fn lower(p: &Plan) -> Option<String> {
+pub(super) fn lower(plan: &Plan) -> Option<String> {
     // O2 promotes the local slots to SSA. Keep strict floating-point semantics.
-    let mut s = String::from(
+    let mut ir = String::from(
         "declare i32 @llvm.fptosi.sat.i32.f64(double)
 define i32 @run(ptr %base) {
 entry:
   %count = alloca i32
   store i32 0, ptr %count\n",
     );
-    for r in 0..p.width {
+    for r in 0..plan.width {
         let slot = offset_of!(Frame, values) + 8 * r;
         let tag = offset_of!(Frame, tags) + r;
         writeln!(
-            s,
+            ir,
             "  %p{r} = getelementptr i8, ptr %base, i64 {slot}
   %tag{r} = getelementptr i8, ptr %base, i64 {tag}
   %v{r} = alloca double
   %init{r} = load double, ptr %p{r}
   store double %init{r}, ptr %v{r}"
         )
-        .unwrap();
+        .ok()?;
     }
-    s.push_str("  br label %op0\n");
-    for (i, &op) in p.ops.iter().enumerate() {
+    ir.push_str("  br label %op0\n");
+    for (i, &op) in plan.ops.iter().enumerate() {
         let next = i + 1;
-        writeln!(s, "op{i}:").unwrap();
-        for r in p.checks[i].inputs.into_iter().flatten() {
+        writeln!(ir, "op{i}:").ok()?;
+        for r in plan.checks[i].inputs.into_iter().flatten() {
             writeln!(
-                s,
+                ir,
                 "  %t{i}_{r} = load i8, ptr %tag{r}
   %ok{i}_{r} = icmp eq i8 %t{i}_{r}, 0
   br i1 %ok{i}_{r}, label %safe{i}_{r}, label %fail
 safe{i}_{r}:"
             )
-            .unwrap();
+            .ok()?;
         }
-        let d = match op {
+        let dst = match op {
             Inst::Nop => {
-                writeln!(s, "  br label %op{next}").unwrap();
+                writeln!(ir, "  br label %op{next}").ok()?;
                 continue;
             }
             Inst::Jump(t) => {
-                writeln!(s, "  br label %op{t}").unwrap();
+                writeln!(ir, "  br label %op{t}").ok()?;
                 continue;
             }
             Inst::Unless(a, b, eq, t) => {
@@ -54,34 +54,34 @@ safe{i}_{r}:"
                     format!("op{t}")
                 };
                 writeln!(
-                    s,
+                    ir,
                     "  %x{i} = load double, ptr %v{a}
   %y{i} = load double, ptr %v{b}
   %cond{i} = fcmp {pred} double %x{i}, %y{i}
   br i1 %cond{i}, label %op{next}, label %{dest}"
                 )
-                .unwrap();
+                .ok()?;
                 continue;
             }
-            Inst::Set(d, bits) => {
-                writeln!(s, "  %out{i} = bitcast i64 {bits} to double").unwrap();
-                d
+            Inst::Set(dst, bits) => {
+                writeln!(ir, "  %out{i} = bitcast i64 {bits} to double").ok()?;
+                dst
             }
-            Inst::Move(d, r) | Inst::Project(d, r) => {
-                writeln!(s, "  %out{i} = load double, ptr %v{r}").unwrap();
-                d
+            Inst::Move(dst, r) | Inst::Project(dst, r) => {
+                writeln!(ir, "  %out{i} = load double, ptr %v{r}").ok()?;
+                dst
             }
-            Inst::Field(d, k) => {
+            Inst::Field(dst, k) => {
                 let off = offset_of!(Frame, fields) + 8 * k as usize;
                 writeln!(
-                    s,
+                    ir,
                     "  %field{i} = getelementptr i8, ptr %base, i64 {off}
   %out{i} = load double, ptr %field{i}"
                 )
-                .unwrap();
-                d
+                .ok()?;
+                dst
             }
-            Inst::Math(kind, d, a, b) => {
+            Inst::Math(kind, dst, a, b) => {
                 let opcode = match kind {
                     O::Inc | O::Add => "fadd",
                     O::Dec | O::Sub => "fsub",
@@ -92,20 +92,20 @@ safe{i}_{r}:"
                 let rhs = if matches!(kind, O::Inc | O::Dec) {
                     "1.0".into()
                 } else {
-                    writeln!(s, "  %y{i} = load double, ptr %v{b}").unwrap();
+                    writeln!(ir, "  %y{i} = load double, ptr %v{b}").ok()?;
                     format!("%y{i}")
                 };
                 writeln!(
-                    s,
+                    ir,
                     "  %x{i} = load double, ptr %v{a}
   %out{i} = {opcode} double %x{i}, {rhs}"
                 )
-                .unwrap();
-                d
+                .ok()?;
+                dst
             }
-            Inst::Rem(d, key, divisor) => {
+            Inst::Rem(dst, key, divisor) => {
                 writeln!(
-                    s,
+                    ir,
                     "  %k{i} = load double, ptr %v{key}
   %bits{i} = bitcast double %k{i} to i64
   %positive{i} = icmp sge i64 %bits{i}, 0
@@ -118,12 +118,12 @@ mod{i}:
   %rem{i} = urem i32 %n{i}, {divisor}
   %out{i} = sitofp i32 %rem{i} to double"
                 )
-                .unwrap();
-                d
+                .ok()?;
+                dst
             }
-            Inst::Index(d, v, key) => {
+            Inst::Index(dst, v, key) => {
                 let (data, len, last) = view_offsets(v);
-                let kind = p.arrays[v as usize].1;
+                let kind = plan.arrays[v as usize].1;
                 let ty = match kind {
                     Kind::U8 => "i8",
                     Kind::I32 => "i32",
@@ -132,7 +132,7 @@ mod{i}:
                 };
                 // Plain fptosi would yield poison for NaN or out-of-range values.
                 writeln!(
-                    s,
+                    ir,
                     "  %key{i} = load double, ptr %v{key}
   %index{i} = call i32 @llvm.fptosi.sat.i32.f64(double %key{i})
   %back{i} = sitofp i32 %index{i} to double
@@ -148,9 +148,9 @@ read{i}:
   %ptr{i} = load ptr, ptr %dp{i}
   %addr{i} = getelementptr {ty}, ptr %ptr{i}, i64 %wide{i}"
                 )
-                .unwrap();
+                .ok()?;
                 if ty == "double" {
-                    writeln!(s, "  %out{i} = load double, ptr %addr{i}, align 1").unwrap();
+                    writeln!(ir, "  %out{i} = load double, ptr %addr{i}, align 1").ok()?;
                 } else {
                     let cast = match kind {
                         Kind::U8 => "uitofp",
@@ -159,31 +159,31 @@ read{i}:
                         _ => return None,
                     };
                     writeln!(
-                        s,
+                        ir,
                         "  %raw{i} = load {ty}, ptr %addr{i}, align 1
   %out{i} = {cast} {ty} %raw{i} to double"
                     )
-                    .unwrap();
+                    .ok()?;
                 }
                 if matches!(kind, Kind::Records(_)) {
                     writeln!(
-                        s,
+                        ir,
                         "  %last{i} = getelementptr i8, ptr %base, i64 {last}
   store i32 %index{i}, ptr %last{i}"
                     )
-                    .unwrap();
+                    .ok()?;
                 }
-                d
+                dst
             }
         };
-        writeln!(s, "  store double %out{i}, ptr %v{d}").unwrap();
-        if let Some(t) = p.checks[i].tag {
-            writeln!(s, "  store i8 {t}, ptr %tag{d}").unwrap();
+        writeln!(ir, "  store double %out{i}, ptr %v{dst}").ok()?;
+        if let Some(t) = plan.checks[i].tag {
+            writeln!(ir, "  store i8 {t}, ptr %tag{dst}").ok()?;
         }
-        writeln!(s, "  br label %op{next}").unwrap();
+        writeln!(ir, "  br label %op{next}").ok()?;
     }
     writeln!(
-        s,
+        ir,
         "op{}:
   %n = load i32, ptr %count
   %inc = add i32 %n, 1
@@ -193,17 +193,17 @@ read{i}:
 fail:
   ret i32 -1
 done:",
-        p.ops.len()
+        plan.ops.len()
     )
-    .unwrap();
-    for r in 0..p.regs.len() {
+    .ok()?;
+    for r in 0..plan.regs.len() {
         writeln!(
-            s,
+            ir,
             "  %final{r} = load double, ptr %v{r}
   store double %final{r}, ptr %p{r}"
         )
-        .unwrap();
+        .ok()?;
     }
-    s.push_str("  %result = load i32, ptr %count\n  ret i32 %result\n}\n");
-    Some(s)
+    ir.push_str("  %result = load i32, ptr %count\n  ret i32 %result\n}\n");
+    Some(ir)
 }

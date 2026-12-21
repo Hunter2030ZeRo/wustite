@@ -146,7 +146,7 @@ impl Plan {
                                 test = true;
                                 Target::Done
                             } else if counted {
-                                let dest = destination(pc)?;
+                                let branch_index = destination(pc)?;
                                 if let Some(next) = observed {
                                     // The recorded arm falls through in native code.
                                     // Invert the comparison if Boa took the jump.
@@ -162,7 +162,7 @@ impl Plan {
                                     exits.push(alternate);
                                     Target::Side(exits.len() - 1)
                                 } else {
-                                    Target::Local(dest - 1)
+                                    Target::Local(branch_index - 1)
                                 }
                             } else {
                                 return None;
@@ -173,11 +173,11 @@ impl Plan {
                 }
                 Action::Count if test && !counted => counted = true,
                 Action::Jump(pc) if counted => {
-                    let dest = destination(pc)?;
+                    let branch_index = destination(pc)?;
                     if trace.is_some() {
                         successor = pc;
                     } else {
-                        ops.push(Op::Jump(dest - 1));
+                        ops.push(Op::Jump(branch_index - 1));
                     }
                 }
                 _ => return None,
@@ -228,11 +228,11 @@ impl Plan {
             }
         }
         Some(Self {
-            regs,
-            exits,
-            ops,
             joins,
             writes,
+            regs,
+            ops,
+            exits,
         })
     }
 }

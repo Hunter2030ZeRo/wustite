@@ -7,6 +7,7 @@ use crate::{
     property::PropertyKey,
     vm::jit::structure_map::{Input, InstructionFact, UnaryCall},
 };
+use boa_ast::scope::BindingLocatorScope;
 use {crate::vm::jit::structure_map::Maps, std::rc::Rc};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -21,7 +22,7 @@ impl Key {
                 &ctx.vm.frame().code_block.ic.get(i as usize)?.name
             }
             Self::Callee(i) => guard?.names.get(i as usize)?,
-            _ => return None,
+            Self::Caller(_) => return None,
         };
         Some(name.clone().into())
     }
@@ -81,7 +82,6 @@ impl Target {
                     .environments
                     .current_declarative_ref(frame.realm.environment())?;
                 let binding = frame.code_block.bindings.get(i as usize)?;
-                use boa_ast::scope::BindingLocatorScope;
                 if env.with() || env.poisoned() {
                     return None;
                 }
@@ -218,8 +218,8 @@ impl Expansion<'_> {
         Some((*self.width - 1) as u8)
     }
 
-    pub(super) fn expand(&mut self, c: UnaryCall) -> Option<Guard> {
-        let target = self.target(c)?;
+    pub(super) fn expand(&mut self, call: UnaryCall) -> Option<Guard> {
+        let target = self.target(call)?;
         let obj = target.load(self.ctx)?;
         let fun = obj.downcast_ref::<OrdinaryFunction>()?;
         let code = fun.codeblock();
@@ -241,16 +241,16 @@ impl Expansion<'_> {
             return None;
         }
         let (expr, result) = map.leaf_expression()?;
-        let arg = self.slot(c.argument)?;
-        let dst = self.slot(c.result)?;
+        let arg = self.slot(call.argument)?;
+        let dst = self.slot(call.result)?;
         let mut out = Vec::new();
         let mut slots = [None; 24];
         let mut projected = false;
         let mut numeric = false;
         let mut names = Vec::new();
-        let source = c.result_at.checked_sub(3)?;
+        let source = call.result_at.checked_sub(3)?;
         for fact in expr {
-            let (r, x) = match fact.action {
+            let (register, slot) = match fact.action {
                 Action::Define(id) => {
                     let def = map.value(id)?;
                     let value = match def.origin {
@@ -262,9 +262,9 @@ impl Expansion<'_> {
                                 V::NumberBits(b) => b,
                                 _ => unreachable!(),
                             };
-                            let t = self.scratch()?;
-                            out.push(Inst::Set(t, bits));
-                            t
+                            let output_slot = self.scratch()?;
+                            out.push(Inst::Set(output_slot, bits));
+                            output_slot
                         }
                         _ => return None,
                     };
@@ -276,11 +276,12 @@ impl Expansion<'_> {
                     // The call pop kills its old destination. Emit the final
                     // computation directly there when it cannot alias the argument.
                     let target = map.value(op.output?)?.register;
-                    let t = if target == result && dst != arg && expr.last()?.pc == fact.pc {
-                        dst
-                    } else {
-                        self.scratch()?
-                    };
+                    let output_slot =
+                        if target == result && dst != arg && expr.last()?.pc == fact.pc {
+                            dst
+                        } else {
+                            self.scratch()?
+                        };
                     match op.kind {
                         O::Named(ic) if a == arg => {
                             let key = names.len() as u32;
@@ -288,16 +289,20 @@ impl Expansion<'_> {
                             match self.ops[source] {
                                 Inst::Index(row, view, index) if row == arg && row != index => {
                                     let root = self.arrays[view as usize].0;
-                                    if !projected {
-                                        self.arrays[view as usize].1 =
-                                            Kind::Records(Key::Callee(key));
-                                        out.push(Inst::Project(t, arg));
-                                    } else {
+                                    if projected {
                                         if self.arrays.len() >= VIEWS {
                                             return None;
                                         }
-                                        out.push(Inst::Index(t, self.arrays.len() as u8, index));
+                                        out.push(Inst::Index(
+                                            output_slot,
+                                            self.arrays.len() as u8,
+                                            index,
+                                        ));
                                         self.arrays.push((root, Kind::Column(key)));
+                                    } else {
+                                        self.arrays[view as usize].1 =
+                                            Kind::Records(Key::Callee(key));
+                                        out.push(Inst::Project(output_slot, arg));
                                     }
                                 }
                                 _ => {
@@ -309,7 +314,7 @@ impl Expansion<'_> {
                                     if self.fields.len() >= FIELDS {
                                         return None;
                                     }
-                                    out.push(Inst::Field(t, self.fields.len() as u8));
+                                    out.push(Inst::Field(output_slot, self.fields.len() as u8));
                                     self.fields.push((root, Key::Callee(key)));
                                 }
                             }
@@ -318,15 +323,15 @@ impl Expansion<'_> {
                         O::Add | O::Sub | O::Mul | O::Div => {
                             let b = slots[op.rhs?.register as usize]?;
                             numeric |= a == arg || b == arg;
-                            out.push(Inst::Math(op.kind, t, a, b));
+                            out.push(Inst::Math(op.kind, output_slot, a, b));
                         }
                         _ => return None,
                     }
-                    (target, t)
+                    (target, output_slot)
                 }
                 _ => return None,
             };
-            slots[r as usize] = Some(x);
+            slots[register as usize] = Some(slot);
         }
         let value = slots[result as usize]?;
         if projected && (numeric || value == arg) {
@@ -335,7 +340,7 @@ impl Expansion<'_> {
         if value != dst {
             out.push(Inst::Move(dst, value));
         }
-        self.ops.splice(c.result_at..=c.result_at, out);
+        self.ops.splice(call.result_at..=call.result_at, out);
         Some(Guard {
             target,
             map: Rc::clone(&code.structure_map),

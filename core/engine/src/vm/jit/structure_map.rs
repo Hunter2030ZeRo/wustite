@@ -121,6 +121,7 @@ pub struct StructureMap {
 impl StructureMap {
     /// Bytes occupied by this map and its frozen slices. Excludes allocator
     /// overhead, Rc counters, temporary builder storage and runtime profiles.
+    #[must_use]
     pub fn storage_bytes(&self) -> usize {
         use std::mem::size_of_val;
         size_of_val(self)
@@ -133,59 +134,73 @@ impl StructureMap {
             + size_of_val(&*self.values)
     }
     /// Resolve a block identifier.
+    #[must_use]
     pub fn block(&self, id: BlockId) -> Option<&BasicBlock> {
         self.blocks.get(id.0 as usize)
     }
     /// Resolve a region identifier.
+    #[must_use]
     pub fn region(&self, id: RegionId) -> Option<&Region> {
         self.regions.get(id.0 as usize)
     }
     /// Resolve a semantic operation identifier.
+    #[must_use]
     pub fn operation_site(&self, id: OperationSiteId) -> Option<&OperationSite> {
         self.sites.get(id.0 as usize)
     }
     /// Resolve a register definition.
+    #[must_use]
     pub fn value(&self, id: ValueId) -> Option<&ValueFact> {
         self.values.get(id.0 as usize)
     }
     /// Contiguous block interval belonging to a region.
+    #[must_use]
     pub fn region_blocks(&self, id: RegionId) -> Option<&[BasicBlock]> {
         self.blocks.get(span(&self.region(id)?.blocks))
     }
     /// Basic blocks in bytecode order.
+    #[must_use]
     pub fn blocks(&self) -> &[BasicBlock] {
         &self.blocks
     }
     /// All outgoing edges grouped by source.
+    #[must_use]
     pub fn edges(&self) -> &[Edge] {
         &self.edges
     }
     /// Loop regions in backedge order, then branch regions in bytecode order.
+    #[must_use]
     pub fn regions(&self) -> &[Region] {
         &self.regions
     }
     /// Loop regions in the same order as the runtime profile.
+    #[must_use]
     pub fn loop_regions(&self) -> &[Region] {
         &self.regions[..self.loops]
     }
     /// Semantic operation sites in instruction order.
+    #[must_use]
     pub fn operation_sites(&self) -> &[OperationSite] {
         &self.sites
     }
     /// Register definitions tracked by the analysis.
+    #[must_use]
     pub fn values(&self) -> &[ValueFact] {
         &self.values
     }
     /// Facts in bytecode order, one per opcode rather than per byte.
+    #[must_use]
     pub fn instruction_facts(&self) -> &[InstructionFact] {
         &self.instructions
     }
     /// Exact instruction lookup. An operand offset returns None.
+    #[must_use]
     pub fn instruction_fact(&self, pc: u32) -> Option<&InstructionFact> {
         let i = self.instructions.binary_search_by_key(&pc, |f| f.pc).ok()?;
         self.instructions.get(i)
     }
     /// Lookup by any byte within a block.
+    #[must_use]
     pub fn block_by_pc(&self, pc: u32) -> Option<BlockId> {
         let i = self.blocks.partition_point(|b| b.end <= pc);
         self.blocks.get(i).map(|_| BlockId(i as u32))
@@ -199,6 +214,7 @@ impl StructureMap {
             .map(|(i, _)| RegionId(i as u32))
     }
     /// Lookup an emitted backedge without examining its bytecode.
+    #[must_use]
     pub fn loop_by_tail(&self, pc: u32) -> Option<RegionId> {
         self.loop_regions()
             .binary_search_by_key(&pc, |r| r.tail)
@@ -206,6 +222,7 @@ impl StructureMap {
             .map(|i| RegionId(i as u32))
     }
     /// Outgoing edges. Invalid IDs give an empty slice.
+    #[must_use]
     pub fn successors(&self, id: BlockId) -> &[Edge] {
         self.blocks
             .get(id.0 as usize)
@@ -220,6 +237,7 @@ impl StructureMap {
             .map(|&i| &self.edges[i as usize])
     }
     /// Instruction facts for a whole region.
+    #[must_use]
     pub fn region_instructions(&self, id: RegionId) -> Option<&[InstructionFact]> {
         let r = self.regions.get(id.0 as usize)?;
         self.instructions.get(span(&r.instructions))
@@ -259,7 +277,6 @@ impl crate::vm::CodeBlock {
         self.structure_map.inspect(self)
     }
     /// Return loop offsets without forcing a full inspection map.
-    #[must_use]
     pub fn loop_offsets(&self) -> impl ExactSizeIterator<Item = (u32, u32, u32)> + '_ {
         (0..self.structure_map.len()).map(|i| self.structure_map.bounds(i))
     }
@@ -284,6 +301,7 @@ pub struct UnaryCall {
 impl StructureMap {
     /// Recognize one balanced, unconditional call after the loop check. No
     /// incoming transfer may skip a push or enter the body of this sequence.
+    #[must_use]
     pub fn unary_call(&self, id: RegionId) -> Option<UnaryCall> {
         let site = self.region(id)?;
         if site.kind != RegionKind::Loop || site.summary.calls != 1 {
@@ -292,6 +310,7 @@ impl StructureMap {
         self.input(id)?.unary_call()
     }
     /// Return the expression and register feeding an ordinary return.
+    #[must_use]
     pub fn leaf_expression(&self) -> Option<(&[InstructionFact], u32)> {
         self.whole().leaf_expression()
     }

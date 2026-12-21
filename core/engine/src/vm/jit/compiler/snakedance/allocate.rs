@@ -168,13 +168,20 @@ pub(super) fn linear(plan: &Plan) -> Allocation {
         for s in slots(m & !seen) {
             let color = if let Some(k) = active.iter().position(Option::is_none) {
                 k
-            } else if let Some(k) = active.iter().position(|x| last[x.unwrap()] < i) {
+            } else if let Some(k) = active
+                .iter()
+                .position(|slot| slot.is_some_and(|old| last[old] < i))
+            {
                 k
             } else {
-                let k = (0..R.len())
-                    .max_by_key(|&k| last[active[k].unwrap()])
-                    .unwrap();
-                let old = active[k].unwrap();
+                let Some((k, old)) = active
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(color, slot)| slot.map(|old| (color, old)))
+                    .max_by_key(|&(_, old)| last[old])
+                else {
+                    continue;
+                };
                 if last[old] <= last[s] {
                     continue;
                 }

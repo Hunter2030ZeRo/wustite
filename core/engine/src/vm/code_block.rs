@@ -192,9 +192,9 @@ impl CodeBlock {
         Self {
             bytecode: Bytecode::default(),
             #[cfg(feature = "structure-map")]
-            structure_map: Default::default(),
+            structure_map: std::rc::Rc::default(),
             #[cfg(all(feature = "snakedance", target_arch = "x86_64", target_os = "linux"))]
-            jit_profile: Default::default(),
+            jit_profile: super::jit::Profile::default(),
             constants: ThinVec::default(),
             bindings: Box::default(),
             flags: Cell::new(flags),

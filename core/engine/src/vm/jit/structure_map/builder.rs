@@ -1,4 +1,8 @@
-use super::{facts::Facts, *};
+use super::{
+    Action, BasicBlock, BlockId, Edge, EdgeKind, InstructionFact, Operation, OperationSite, Region,
+    RegionKind, RegionSummary, StructureMap, StructureMapBuilder, ValueFact, ValueOrigin,
+    facts::Facts,
+};
 use crate::vm::{Handler, Instruction as I, InstructionIterator, opcode::Bytecode};
 
 #[derive(Default)]
@@ -197,14 +201,14 @@ impl StructureMap {
                 let stop = self.instructions.partition_point(|f| f.pc < end);
                 let first = self.blocks.partition_point(|b| b.start < head) as u32;
                 let last = self.blocks.partition_point(|b| b.start < end) as u32;
-                let [a, b, c] = counts[start];
-                let [x, y, z] = counts[stop];
+                let [ops_before, calls_before, barriers_before] = counts[start];
+                let [ops_after, calls_after, barriers_after] = counts[stop];
                 let summary = RegionSummary {
                     instructions: (stop - start) as u32,
                     blocks: last - first,
-                    operations: x - a,
-                    calls: y - b,
-                    barriers: z - c - u32::from(is_loop),
+                    operations: ops_after - ops_before,
+                    calls: calls_after - calls_before,
+                    barriers: barriers_after - barriers_before - u32::from(is_loop),
                 };
                 Region {
                     kind,
@@ -258,7 +262,7 @@ pub(super) fn tally(
                 ValueOrigin::Integer(_) | ValueOrigin::Move(_)
             ) =>
         {
-            total[2] += 1
+            total[2] += 1;
         }
         Action::Define(_) | Action::Count => {}
     }

@@ -1,6 +1,7 @@
 //! Reproducible Number, array, object, string and call workloads.
 //! See docs/snakedance.md for pinned Number backend comparisons.
 use boa_engine::{Context, JsValue, Source};
+use std::io::{self, Write as _};
 use std::time::Instant;
 
 const N: usize = 16384;
@@ -15,9 +16,9 @@ fn main() {
         measure::run();
         return;
     }
-    println!(
+    writeln!(io::stdout(),
         "case,cold_ns,median_ns,p95_ns,native_pct,compile_ns,bailouts,sd_iters,clif_iters,llvm_iters,checksum"
-    );
+    ).expect("write to stdout");
     workloads(bench);
 }
 
@@ -84,8 +85,8 @@ fn workloads(mut bench: impl FnMut(&str, &str, &[&str], usize, usize)) {
         bench(name, src, &inputs, N, 31);
     }
     for (name, n) in [
-        ("properties/access", 150000),
-        ("prototypes/chain", 300000),
+        ("properties/access", 150_000),
+        ("prototypes/chain", 300_000),
         ("strings/concat", 10000),
     ] {
         let src = std::fs::read_to_string(format!("benches/scripts/{name}.js")).unwrap();
@@ -112,15 +113,17 @@ fn bench(name: &str, src: &str, inputs: &[&str], n: usize, samples: usize) {
             .unwrap();
         if std::env::var_os("WUSTITE_MAP_STATS").is_some() {
             let map = fun.codeblock().structure_map();
-            eprintln!(
+            writeln!(
+                io::stderr(),
                 "{name},{},{},{}",
                 map.storage_bytes(),
                 map.instruction_facts().len(),
                 map.operation_sites().len()
-            );
+            )
+            .expect("write to stderr");
         }
         if std::env::var_os("WUSTITE_DUMP").is_some() {
-            eprintln!("{name}\n{}", fun.codeblock());
+            writeln!(io::stderr(), "{name}\n{}", fun.codeblock()).expect("write to stderr");
         }
         fun.codeblock()
             .jit_loop_stats()
@@ -177,12 +180,25 @@ fn bench(name: &str, src: &str, inputs: &[&str], n: usize, samples: usize) {
         assert_eq!(counts[tier], counts.iter().sum::<u64>(), "{backend} {name}");
         assert_eq!(ns, before.1, "compilation in timed samples: {name}");
     }
-    let pct = counts.iter().sum::<u64>() as f64 * 100.0 / (n * samples) as f64;
-    assert!(pct <= 100.0);
-    println!(
+    let pct = native_percentage(&counts, n, samples);
+    writeln!(
+        io::stdout(),
         "{name},{first},{},{},{pct:.4},{ns},{b},{sd},{clif},{llvm},{:016x}",
         times[samples / 2],
         times[(95 * samples).div_ceil(100) - 1],
         expected.to_bits()
-    );
+    )
+    .expect("write to stdout");
+}
+
+fn native_percentage(counts: &[u64; 3], n: usize, samples: usize) -> f64 {
+    let native = u32::try_from(counts.iter().sum::<u64>())
+        .expect("native iteration count exceeds benchmark range");
+    let total = n
+        .checked_mul(samples)
+        .and_then(|count| u32::try_from(count).ok())
+        .expect("workload iteration count exceeds benchmark range");
+    let pct = f64::from(native) * 100.0 / f64::from(total);
+    assert!(pct <= 100.0);
+    pct
 }

@@ -70,7 +70,7 @@ impl Drop for Compiled {
     }
 }
 
-fn ir(plan: &Plan) -> String {
+fn ir(plan: &Plan) -> Option<String> {
     let mut s = String::from(
         "declare {i32,i1} @llvm.sadd.with.overflow.i32(i32,i32)
 declare {i32,i1} @llvm.ssub.with.overflow.i32(i32,i32)
@@ -87,28 +87,28 @@ entry:
   %init{i} = load i32, ptr %p{i}
   store i32 %init{i}, ptr %v{i}"
         )
-        .unwrap();
+        .ok()?;
     }
     s.push_str("  br label %head\nhead:\n");
     let mut jumped = false;
     for (i, &op) in plan.ops.iter().enumerate() {
         if plan.joins & (1 << i) != 0 {
             if !jumped {
-                writeln!(s, "  br label %join{i}").unwrap();
+                writeln!(s, "  br label %join{i}").ok()?;
             }
-            writeln!(s, "join{i}:").unwrap();
+            writeln!(s, "join{i}:").ok()?;
         }
         jumped = false;
         match op {
-            Op::Set(d, x) => writeln!(s, "  store i32 {x}, ptr %v{d}").unwrap(),
+            Op::Set(d, x) => writeln!(s, "  store i32 {x}, ptr %v{d}").ok()?,
             Op::Mov(d, a) => writeln!(
                 s,
                 "  %x{i} = load i32, ptr %v{a}
   store i32 %x{i}, ptr %v{d}"
             )
-            .unwrap(),
+            .ok()?,
             Op::Jump(t) => {
-                writeln!(s, "  br label %join{t}").unwrap();
+                writeln!(s, "  br label %join{t}").ok()?;
                 jumped = true;
             }
             Op::Branch { a, b, lt, target } => {
@@ -125,7 +125,7 @@ entry:
   %stop{i} = icmp {pred} i32 %x{i}, %y{i}
   br i1 %stop{i}, label %{dest}, label %body{i}"
                 )
-                .unwrap();
+                .ok()?;
                 if let Target::Side(id) = target {
                     let tag = (id as i32 + 1) * SIDE_UNIT;
                     writeln!(
@@ -136,9 +136,9 @@ entry:
   store i32 %tagged{i}, ptr %count
   br label %done"
                     )
-                    .unwrap();
+                    .ok()?;
                 }
-                writeln!(s, "body{i}:").unwrap();
+                writeln!(s, "body{i}:").ok()?;
             }
             Op::Add(d, a, _) | Op::Sub(d, a, _) | Op::Step(d, a, _) => {
                 let kind = if matches!(op, Op::Sub(..)) {
@@ -148,7 +148,7 @@ entry:
                 };
                 let rhs = match op {
                     Op::Add(_, _, b) | Op::Sub(_, _, b) => {
-                        writeln!(s, "  %y{i} = load i32, ptr %v{b}").unwrap();
+                        writeln!(s, "  %y{i} = load i32, ptr %v{b}").ok()?;
                         format!("%y{i}")
                     }
                     Op::Step(_, _, n) => n.to_string(),
@@ -164,16 +164,16 @@ ok{i}:
   %value{i} = extractvalue {{i32,i1}} %pair{i}, 0
   store i32 %value{i}, ptr %v{d}"
                 )
-                .unwrap();
+                .ok()?;
             }
         }
     }
     let end = plan.ops.len();
     if plan.joins & (1 << end) != 0 {
         if !jumped {
-            writeln!(s, "  br label %join{end}").unwrap();
+            writeln!(s, "  br label %join{end}").ok()?;
         }
-        writeln!(s, "join{end}:").unwrap();
+        writeln!(s, "join{end}:").ok()?;
     }
     writeln!(
         s,
@@ -186,7 +186,7 @@ fail:
   ret i32 -1
 done:"
     )
-    .unwrap();
+    .ok()?;
     for i in 0..plan.regs.len() {
         if plan.writes & (1 << i) == 0 {
             continue;
@@ -196,14 +196,14 @@ done:"
             "  %out{i} = load i32, ptr %v{i}
   store i32 %out{i}, ptr %p{i}"
         )
-        .unwrap();
+        .ok()?;
     }
     s.push_str("  %result = load i32, ptr %count\n  ret i32 %result\n}\n");
-    s
+    Some(s)
 }
 
 pub(super) fn compile(plan: &Plan) -> Option<Compiled> {
-    compile_ir(&ir(plan))
+    compile_ir(&ir(plan)?)
 }
 
 pub(super) fn compile_ir(text: &str) -> Option<Compiled> {
@@ -230,7 +230,7 @@ pub(super) fn compile_ir(text: &str) -> Option<Compiled> {
         );
         let mut module = null_mut();
         let mut err = null_mut();
-        if LLVMParseIRInContext(c.ctx, buf, &mut module, &mut err) != 0 {
+        if LLVMParseIRInContext(c.ctx, buf, &raw mut module, &raw mut err) != 0 {
             LLVMDisposeMessage(err);
             return None;
         }
@@ -248,7 +248,7 @@ pub(super) fn compile_ir(text: &str) -> Option<Compiled> {
             return None;
         }
         // EngineBuilder takes ownership of the module, including on failure.
-        if LLVMCreateJITCompilerForModule(&mut c.engine, module, 2, &mut err) != 0 {
+        if LLVMCreateJITCompilerForModule(&raw mut c.engine, module, 2, &raw mut err) != 0 {
             LLVMDisposeMessage(err);
             return None;
         }

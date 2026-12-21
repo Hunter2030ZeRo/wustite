@@ -15,6 +15,7 @@ use crate::{
     },
 };
 use inline::{Guard, Key};
+use std::mem::{offset_of, size_of};
 
 const N: usize = 14; // XMM14 and XMM15 are scratch.
 const VIEWS: usize = 4;
@@ -113,6 +114,8 @@ struct Plan {
     roots: u16,
     tagged: u16,
 }
+
+type BatchResult = (u32, [(usize, JsValue); N], usize);
 
 pub(in crate::vm::jit) struct NumberCode {
     plan: Plan,
@@ -219,14 +222,14 @@ impl Plan {
                 }
                 Action::Compute(s) => {
                     let op = map.operation_site(s)?;
-                    let a = slot(op.lhs.register)?;
-                    let b = match op.rhs {
-                        Some(r) => Some(slot(r.register)?),
+                    let lhs = slot(op.lhs.register)?;
+                    let rhs = match op.rhs {
+                        Some(reg) => Some(slot(reg.register)?),
                         None => None,
                     };
                     if let Some(v) = op.output {
-                        let d = slot(map.value(v)?.register)?;
-                        writes |= 1 << d;
+                        let dst = slot(map.value(v)?.register)?;
+                        writes |= 1 << dst;
                         match op.kind {
                             O::Named(_) | O::Length(_) | O::Element => {
                                 special = true;
@@ -234,7 +237,7 @@ impl Plan {
                                 // basic block. No branch may enter the second op.
                                 if matches!(op.kind, O::Named(_))
                                     && let Some(Inst::Index(row, view, _)) = ops.last().copied()
-                                    && row == a
+                                    && row == lhs
                                     && op
                                         .lhs
                                         .value
@@ -242,7 +245,7 @@ impl Plan {
                                         .is_some_and(|v| v.pc == facts[ops.len() - 1].pc)
                                 {
                                     arrays[view as usize].1 = Kind::Records(Key::Caller(op.kind));
-                                    ops.push(Inst::Project(d, a));
+                                    ops.push(Inst::Project(dst, lhs));
                                     continue;
                                 }
                                 // A locally proven copy may alias an immutable
@@ -255,23 +258,23 @@ impl Plan {
                                     },
                                     _ => op.lhs.register,
                                 };
-                                let r = slot(root)?;
-                                roots |= 1 << r;
+                                let reg = slot(root)?;
+                                roots |= 1 << reg;
                                 let base = ctx.vm.get_register(root as usize);
                                 if op.kind == O::Element {
-                                    let k = kind(base)?;
-                                    let i = arrays.len();
-                                    arrays.push((r, k));
-                                    if i >= VIEWS {
+                                    let element_kind = kind(base)?;
+                                    let view_index = arrays.len();
+                                    arrays.push((reg, element_kind));
+                                    if view_index >= VIEWS {
                                         return None;
                                     }
-                                    Inst::Index(d, i as u8, b?)
+                                    Inst::Index(dst, view_index as u8, rhs?)
                                 } else {
                                     if fields.len() >= FIELDS {
                                         return None;
                                     }
-                                    fields.push((r, Key::Caller(op.kind)));
-                                    Inst::Field(d, (fields.len() - 1) as u8)
+                                    fields.push((reg, Key::Caller(op.kind)));
+                                    Inst::Field(dst, (fields.len() - 1) as u8)
                                 }
                             }
                             O::Rem => {
@@ -282,24 +285,24 @@ impl Plan {
                                     return None;
                                 }
                                 special = true;
-                                Inst::Rem(d, a, divisor)
+                                Inst::Rem(dst, lhs, divisor)
                             }
-                            O::Inc | O::Dec => Inst::Math(op.kind, d, a, a),
+                            O::Inc | O::Dec => Inst::Math(op.kind, dst, lhs, lhs),
                             O::Add | O::Sub | O::Mul | O::Div => {
                                 special |= matches!(op.kind, O::Mul | O::Div);
-                                Inst::Math(op.kind, d, a, b?)
+                                Inst::Math(op.kind, dst, lhs, rhs?)
                             }
                             _ => return None,
                         }
                     } else {
-                        let b = b?;
+                        let rhs = rhs?;
                         // UCOMISD signals unordered via CF and ZF. Compare
                         // greater-than or greater-or-equal, swapping as needed.
                         let (x, y, equal, pc) = match op.kind {
-                            O::JumpUnlessLess(pc) => (b, a, false, pc),
-                            O::JumpUnlessLessEqual(pc) => (b, a, true, pc),
-                            O::JumpUnlessGreater(pc) => (a, b, false, pc),
-                            O::JumpUnlessGreaterEqual(pc) => (a, b, true, pc),
+                            O::JumpUnlessLess(pc) => (rhs, lhs, false, pc),
+                            O::JumpUnlessLessEqual(pc) => (rhs, lhs, true, pc),
+                            O::JumpUnlessGreater(pc) => (lhs, rhs, false, pc),
+                            O::JumpUnlessGreaterEqual(pc) => (lhs, rhs, true, pc),
                             _ => return None,
                         };
                         let t = if !tested && pc == site.end {
@@ -368,10 +371,10 @@ impl Plan {
         Some(Self {
             checks,
             regs,
-            width,
-            guard,
             ops,
             fields,
+            guard,
+            width,
             arrays,
             bindings,
             roots,
@@ -486,8 +489,8 @@ impl NumberCode {
         })
     }
 
-    fn run_views(&self, ctx: &Context, f: &mut Frame, i: usize) -> Option<i32> {
-        let Some(&(r, k)) = self.plan.arrays.get(i) else {
+    fn run_views(&self, ctx: &Context, frame: &mut Frame, view_index: usize) -> Option<i32> {
+        let Some(&(slot, view_kind)) = self.plan.arrays.get(view_index) else {
             type Entry = unsafe extern "C" fn(*mut Frame) -> i32;
             let ptr = match &self.executable {
                 Executable::SnakeDance(page) => page.as_ptr(),
@@ -499,19 +502,19 @@ impl NumberCode {
             // SAFETY: All views have been checked for type, byte extent and
             // lifetime. Their read borrows are held in the enclosing calls.
             // The emitter bounds checks every index and makes no calls.
-            return Some(unsafe { std::mem::transmute::<*const u8, Entry>(ptr)(f) });
+            return Some(unsafe { std::mem::transmute::<*const u8, Entry>(ptr)(frame) });
         };
-        let base = ctx.vm.get_register(self.plan.regs[r as usize]);
+        let base = ctx.vm.get_register(self.plan.regs[slot as usize]);
         let obj = base.as_object()?;
         let mut run = |data: *const u8, len: usize| {
-            f.views[i] = View {
+            frame.views[view_index] = View {
                 data,
                 len: len as u64,
             };
-            self.run_views(ctx, f, i + 1)
+            self.run_views(ctx, frame, view_index + 1)
         };
-        if matches!(k, Kind::Records(_) | Kind::Column(_)) {
-            let key = match k {
+        if matches!(view_kind, Kind::Records(_) | Kind::Column(_)) {
+            let key = match view_kind {
                 Kind::Records(key) => key,
                 Kind::Column(ic) => Key::Callee(ic),
                 _ => unreachable!(),
@@ -530,7 +533,7 @@ impl NumberCode {
             let values = inline::project(rows, &key)?;
             return run(values.as_ptr().cast(), values.len());
         }
-        if kind(base)? != k {
+        if kind(base)? != view_kind {
             return None;
         }
         if obj.is_array() {
@@ -558,7 +561,7 @@ impl NumberCode {
         let start = ta.byte_offset() as usize;
         let length = ta.byte_length(bytes.len()) as usize;
         let view = bytes.get(start..start.checked_add(length)?)?;
-        let size = match k {
+        let size = match view_kind {
             Kind::F64 => 8,
             Kind::Records(_) | Kind::Column(_) => return None,
             Kind::F32 | Kind::I32 => 4,
@@ -567,10 +570,7 @@ impl NumberCode {
         run(view.as_ptr(), view.len() / size)
     }
 
-    pub(in crate::vm::jit) fn run(
-        &self,
-        ctx: &Context,
-    ) -> Option<(u32, [(usize, JsValue); N], usize)> {
+    pub(in crate::vm::jit) fn run(&self, ctx: &Context) -> Option<BatchResult> {
         let p = &self.plan;
         if let Some(guard) = &p.guard {
             guard.check(ctx)?;
@@ -628,12 +628,11 @@ impl NumberCode {
                 let view = f.tags[i] as usize - N - 1;
                 let (root, _) = *p.arrays.get(view)?;
                 let rows = ctx.vm.get_register(p.regs[root as usize]).as_object()?;
-                let row = rows
-                    .try_borrow()
+
+                rows.try_borrow()
                     .ok()?
                     .properties()
-                    .get_dense_property(f.last[view])?;
-                row
+                    .get_dense_property(f.last[view])?
             } else {
                 ctx.vm
                     .get_register(*p.regs.get(f.tags[i] as usize - 1)?)
@@ -680,38 +679,39 @@ impl Writer {
     }
 }
 
-fn emit(p: &Plan) -> Option<Mmap> {
-    debug_assert!(p.regs.len() <= p.width && p.width <= N);
-    use std::mem::{offset_of, size_of};
-    let mut w = Writer(Vec::with_capacity(256 + p.ops.len() * 24));
+fn emit(plan: &Plan) -> Option<Mmap> {
+    debug_assert!(plan.regs.len() <= plan.width && plan.width <= N);
+    let mut writer = Writer(Vec::with_capacity(256 + plan.ops.len() * 24));
     let mut labels = [0; MAX_OPS + 2];
     let mut links = Vec::new();
     let mut fail = Vec::new();
     let mut done = None;
-    w.0.extend([0xf3, 0x0f, 0x1e, 0xfa, 0x31, 0xc9]); // endbr64, xor ecx,ecx
-    for r in 0..p.regs.len() {
-        w.scalar(0x10, r as u8, offset_of!(Frame, values) + 8 * r);
+    writer.0.extend([0xf3, 0x0f, 0x1e, 0xfa, 0x31, 0xc9]); // endbr64, xor ecx,ecx
+    for r in 0..plan.regs.len() {
+        writer.scalar(0x10, r as u8, offset_of!(Frame, values) + 8 * r);
     }
-    w.literal(14, 1f64.to_bits());
-    let head = w.0.len();
-    for (i, &op) in p.ops.iter().enumerate() {
-        labels[i] = w.0.len();
-        let checks = p.checks[i];
+    writer.literal(14, 1f64.to_bits());
+    let head = writer.0.len();
+    for (i, &op) in plan.ops.iter().enumerate() {
+        labels[i] = writer.0.len();
+        let checks = plan.checks[i];
         for s in checks.inputs.into_iter().flatten() {
-            w.0.extend([0x80, 0xbf]);
-            w.0.extend(((offset_of!(Frame, tags) + s as usize) as u32).to_le_bytes());
-            w.0.push(0);
-            fail.push(w.jcc(0x85));
+            writer.0.extend([0x80, 0xbf]);
+            writer
+                .0
+                .extend(((offset_of!(Frame, tags) + s as usize) as u32).to_le_bytes());
+            writer.0.push(0);
+            fail.push(writer.jcc(0x85));
         }
-        let d = match op {
+        let dst = match op {
             Inst::Nop => continue,
             Inst::Jump(t) => {
-                links.push((w.jump(), t));
+                links.push((writer.jump(), t));
                 continue;
             }
             Inst::Unless(a, b, equal, t) => {
-                w.xmm(0x66, 0x2e, a, b); // unordered is neither above nor above/equal
-                let at = w.jcc(if equal { 0x82 } else { 0x86 });
+                writer.xmm(0x66, 0x2e, a, b); // unordered is neither above nor above/equal
+                let at = writer.jcc(if equal { 0x82 } else { 0x86 });
                 if t == usize::MAX {
                     done = Some(at);
                 } else {
@@ -719,37 +719,37 @@ fn emit(p: &Plan) -> Option<Mmap> {
                 }
                 continue;
             }
-            Inst::Set(d, bits) => {
-                w.literal(d, bits);
-                d
+            Inst::Set(dst, bits) => {
+                writer.literal(dst, bits);
+                dst
             }
-            Inst::Field(d, k) => {
-                w.scalar(0x10, d, offset_of!(Frame, fields) + 8 * k as usize);
-                d
+            Inst::Field(dst, k) => {
+                writer.scalar(0x10, dst, offset_of!(Frame, fields) + 8 * k as usize);
+                dst
             }
-            Inst::Project(d, s) => {
+            Inst::Project(dst, s) => {
                 // The preceding load placed the projected field in this XMM
                 // slot. The VM tag still denotes the original row object.
-                w.xmm(0xf2, 0x10, d, s);
-                d
+                writer.xmm(0xf2, 0x10, dst, s);
+                dst
             }
-            Inst::Move(d, s) => {
-                if p.roots & (1 << s) != 0 {
-                    w.number_tag(d, checks.tag?);
+            Inst::Move(dst, s) => {
+                if plan.roots & (1 << s) != 0 {
+                    writer.number_tag(dst, checks.tag?);
                     continue;
                 }
-                w.xmm(0xf2, 0x10, d, s);
-                d
+                writer.xmm(0xf2, 0x10, dst, s);
+                dst
             }
-            Inst::Math(kind, d, a, b) => {
+            Inst::Math(kind, dst, a, b) => {
                 let b = if matches!(kind, O::Inc | O::Dec) {
                     14
                 } else {
                     b
                 };
-                let out = if d == b && a != d { 15 } else { d };
+                let out = if dst == b && a != dst { 15 } else { dst };
                 if a != out {
-                    w.xmm(0xf2, 0x10, out, a);
+                    writer.xmm(0xf2, 0x10, out, a);
                 }
                 let opcode = match kind {
                     O::Add | O::Inc => 0x58,
@@ -758,54 +758,58 @@ fn emit(p: &Plan) -> Option<Mmap> {
                     O::Div => 0x5e,
                     _ => return None,
                 };
-                w.xmm(0xf2, opcode, out, b);
-                if out != d {
-                    w.xmm(0xf2, 0x10, d, out);
+                writer.xmm(0xf2, opcode, out, b);
+                if out != dst {
+                    writer.xmm(0xf2, 0x10, dst, out);
                 }
-                d
+                dst
             }
-            Inst::Rem(d, key, divisor) => {
+            Inst::Rem(dst, key, divisor) => {
                 // Only exact positive i32 and +0. Reject the sign bit including -0.
-                w.xmm(0x66, 0x50, 0, key); // movmskpd eax,key
-                w.0.extend([0xa8, 1]);
-                fail.push(w.jcc(0x85));
-                w.xmm(0xf2, 0x2c, 0, key);
-                w.xmm(0xf2, 0x2a, 15, 0);
-                w.xmm(0x66, 0x2e, 15, key);
-                fail.push(w.jcc(0x8a));
-                fail.push(w.jcc(0x85));
+                writer.xmm(0x66, 0x50, 0, key); // movmskpd eax,key
+                writer.0.extend([0xa8, 1]);
+                fail.push(writer.jcc(0x85));
+                writer.xmm(0xf2, 0x2c, 0, key);
+                writer.xmm(0xf2, 0x2a, 15, 0);
+                writer.xmm(0x66, 0x2e, 15, key);
+                fail.push(writer.jcc(0x8a));
+                fail.push(writer.jcc(0x85));
                 if (divisor as u32).is_power_of_two() {
-                    w.0.push(0x25);
-                    w.0.extend((divisor - 1).to_le_bytes());
-                    w.xmm(0xf2, 0x2a, d, 0);
+                    writer.0.push(0x25);
+                    writer.0.extend((divisor - 1).to_le_bytes());
+                    writer.xmm(0xf2, 0x2a, dst, 0);
                 } else {
-                    w.0.extend([0x31, 0xd2, 0x41, 0xb8]); // xor edx,edx; mov r8d, divisor
-                    w.0.extend(divisor.to_le_bytes());
-                    w.0.extend([0x41, 0xf7, 0xf0]); // div r8d
-                    w.xmm(0xf2, 0x2a, d, 2);
+                    writer.0.extend([0x31, 0xd2, 0x41, 0xb8]); // xor edx,edx; mov r8d, divisor
+                    writer.0.extend(divisor.to_le_bytes());
+                    writer.0.extend([0x41, 0xf7, 0xf0]); // div r8d
+                    writer.xmm(0xf2, 0x2a, dst, 2);
                 }
-                d
+                dst
             }
-            Inst::Index(d, view, key) => {
+            Inst::Index(dst, view, key) => {
                 // Round-trip to an exact signed index. Reject NaN, negative
                 // values, fractional and oversized keys before dereferencing.
-                w.xmm(0xf2, 0x2c, 0, key); // cvttsd2si eax, key
-                w.xmm(0xf2, 0x2a, 15, 0); // cvtsi2sd xmm15, eax
-                w.xmm(0x66, 0x2e, 15, key);
-                fail.push(w.jcc(0x8a)); // jp
-                fail.push(w.jcc(0x85)); // jne
-                w.0.extend([0x85, 0xc0]); // test eax,eax
-                fail.push(w.jcc(0x88)); // js
+                writer.xmm(0xf2, 0x2c, 0, key); // cvttsd2si eax, key
+                writer.xmm(0xf2, 0x2a, 15, 0); // cvtsi2sd xmm15, eax
+                writer.xmm(0x66, 0x2e, 15, key);
+                fail.push(writer.jcc(0x8a)); // jp
+                fail.push(writer.jcc(0x85)); // jne
+                writer.0.extend([0x85, 0xc0]); // test eax,eax
+                fail.push(writer.jcc(0x88)); // js
                 let base = offset_of!(Frame, views) + size_of::<View>() * view as usize;
-                w.0.extend([0x48, 0x3b, 0x87]); // cmp rax, [rdi+len]
-                w.0.extend(((base + offset_of!(View, len)) as u32).to_le_bytes());
-                fail.push(w.jcc(0x83)); // jae
-                w.0.extend([0x48, 0x8b, 0x97]); // mov rdx, [rdi+data]
-                w.0.extend(((base + offset_of!(View, data)) as u32).to_le_bytes());
-                let kind = p.arrays[view as usize].1;
+                writer.0.extend([0x48, 0x3b, 0x87]); // cmp rax, [rdi+len]
+                writer
+                    .0
+                    .extend(((base + offset_of!(View, len)) as u32).to_le_bytes());
+                fail.push(writer.jcc(0x83)); // jae
+                writer.0.extend([0x48, 0x8b, 0x97]); // mov rdx, [rdi+data]
+                writer
+                    .0
+                    .extend(((base + offset_of!(View, data)) as u32).to_le_bytes());
+                let kind = plan.arrays[view as usize].1;
                 if kind == Kind::U8 {
-                    w.0.extend([0x0f, 0xb6, 0x04, 0x02]); // movzx eax, byte [rdx+rax]
-                    w.xmm(0xf2, 0x2a, d, 0);
+                    writer.0.extend([0x0f, 0xb6, 0x04, 0x02]); // movzx eax, byte [rdx+rax]
+                    writer.xmm(0xf2, 0x2a, dst, 0);
                 } else {
                     let (prefix, opcode, scale) = match kind {
                         Kind::F64 | Kind::Records(_) | Kind::Column(_) => (0xf2, 0x10, 0xc2),
@@ -813,43 +817,45 @@ fn emit(p: &Plan) -> Option<Mmap> {
                         Kind::I32 => (0xf2, 0x2a, 0x82),
                         Kind::U8 => unreachable!(),
                     };
-                    w.0.push(prefix);
-                    w.rex(d, 2);
-                    w.0.extend([0x0f, opcode, 0x04 | ((d & 7) << 3), scale]);
+                    writer.0.push(prefix);
+                    writer.rex(dst, 2);
+                    writer
+                        .0
+                        .extend([0x0f, opcode, 0x04 | ((dst & 7) << 3), scale]);
                 }
                 if matches!(kind, Kind::Records(_)) {
-                    w.0.extend([0x89, 0x87]); // mov [rdi+last], eax
-                    w.0.extend(
+                    writer.0.extend([0x89, 0x87]); // mov [rdi+last], eax
+                    writer.0.extend(
                         ((offset_of!(Frame, last) + 4 * view as usize) as u32).to_le_bytes(),
                     );
-                    w.number_tag(d, checks.tag?);
+                    writer.number_tag(dst, checks.tag?);
                     continue;
                 }
-                d
+                dst
             }
         };
         if let Some(tag) = checks.tag {
-            w.number_tag(d, tag);
+            writer.number_tag(dst, tag);
         }
     }
-    labels[p.ops.len()] = w.0.len();
+    labels[plan.ops.len()] = writer.0.len();
     for (at, t) in links {
-        w.bind(at, labels[t]);
+        writer.bind(at, labels[t]);
     }
-    w.0.extend([0xff, 0xc1, 0x81, 0xf9]);
-    w.0.extend(LIMIT.to_le_bytes());
-    let again = w.jcc(0x82);
-    w.bind(again, head);
-    w.bind(done?, w.0.len());
-    for r in 0..p.regs.len() {
-        w.scalar(0x11, r as u8, offset_of!(Frame, values) + 8 * r);
+    writer.0.extend([0xff, 0xc1, 0x81, 0xf9]);
+    writer.0.extend(LIMIT.to_le_bytes());
+    let again = writer.jcc(0x82);
+    writer.bind(again, head);
+    writer.bind(done?, writer.0.len());
+    for r in 0..plan.regs.len() {
+        writer.scalar(0x11, r as u8, offset_of!(Frame, values) + 8 * r);
     }
-    w.0.extend([0x89, 0xc8, 0xc3]);
+    writer.0.extend([0x89, 0xc8, 0xc3]);
     for at in fail {
-        w.bind(at, w.0.len());
+        writer.bind(at, writer.0.len());
     }
-    w.0.extend([0xb8, 0xff, 0xff, 0xff, 0xff, 0xc3]);
-    let mut page = MmapMut::map_anon(w.0.len()).ok()?;
-    page.copy_from_slice(&w.0);
+    writer.0.extend([0xb8, 0xff, 0xff, 0xff, 0xff, 0xc3]);
+    let mut page = MmapMut::map_anon(writer.0.len()).ok()?;
+    page.copy_from_slice(&writer.0);
     page.make_exec().ok()
 }

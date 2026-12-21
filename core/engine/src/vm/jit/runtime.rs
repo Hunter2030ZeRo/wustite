@@ -95,7 +95,7 @@ struct Active {
 }
 
 /// Cumulative native work for one loop. Array indices 0, 1, 2 correspond to
-/// SnakeDance, Cranelift and LLVM. Times include executable memory setup.
+/// `SnakeDance`, Cranelift and LLVM. Times include executable memory setup.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LoopStats {
     /// Estimated (iterations remaining, ns saved per iteration, compilation cost in ns).
@@ -117,7 +117,7 @@ pub struct LoopStats {
     pub compile_ns: [u128; 3],
     /// Estimated static scratch accesses in the latest linear-scan loop body.
     pub linear_memory_ops: u16,
-    /// Same estimate for the last installed SnakeDance version of that plan.
+    /// Same estimate for the last installed `SnakeDance` version of that plan.
     pub snakedance_memory_ops: u16,
     /// Number regions compiled for this site.
     pub number_compilations: u32,
@@ -129,7 +129,7 @@ pub struct LoopStats {
     pub color_attempts: u32,
     /// Replacements that reduced the estimated loop-body scratch accesses.
     pub color_upgrades: u32,
-    /// Total coloring and re-emission time, also included in compile_ns[0].
+    /// Total coloring and re-emission time, also included in `compile_ns`[0].
     pub color_ns: u128,
     /// Latest plan's forecast horizon, capped at the Cranelift boundary.
     pub color_window: u64,
@@ -164,7 +164,7 @@ impl crate::vm::CodeBlock {
                 return LoopStats::default();
             };
             let state = &states[i];
-            let stats = if let Some(code) = state.number.borrow().as_ref() {
+            let counters = if let Some(code) = state.number.borrow().as_ref() {
                 code.stats
             } else {
                 state
@@ -180,11 +180,11 @@ impl crate::vm::CodeBlock {
                 admitted_at: state.admitted_at.get(),
                 #[cfg(feature = "jit-map-bench")]
                 prepare_ns: state.prepare_ns.get(),
-                ..stats
+                ..counters
             }
         })
     }
-    /// Fingerprint emitted SnakeDance bytes after timing. No executable
+    /// Fingerprint emitted `SnakeDance` bytes after timing. No executable
     /// address is included. A disabled site has no bytes.
     #[cfg(feature = "jit-map-bench")]
     pub fn jit_code_fingerprint(&self) -> u64 {
@@ -305,7 +305,7 @@ impl Active {
 
 /// Called only from synchronous dispatch, after the interpreter executed Jump.
 pub(in crate::vm) fn on_backedge(ctx: &mut Context, tail: u32, recorder: &mut Option<Recording>) {
-    let recorded = recorder.take();
+    let trace = recorder.take();
     if cfg!(feature = "fuzz") || ctx.vm.runtime_limits.loop_iteration_limit() != u64::MAX {
         return;
     }
@@ -332,7 +332,7 @@ pub(in crate::vm) fn on_backedge(ctx: &mut Context, tail: u32, recorder: &mut Op
     if hits == u32::MAX {
         return;
     }
-    if recorded.is_none()
+    if trace.is_none()
         && hits
             < WARMUP
                 .max(state.retry_after.get())
@@ -356,7 +356,7 @@ pub(in crate::vm) fn on_backedge(ctx: &mut Context, tail: u32, recorder: &mut Op
         state.probe.threshold.set(WARMUP);
         state.hits.set(WARMUP);
     }
-    run_ready(ctx, tail, id, exit, recorder, recorded);
+    run_ready(ctx, tail, id, exit, recorder, trace.as_ref());
 }
 
 // Unsupported loops still reach on_backedge on every iteration. Keep the
@@ -368,7 +368,7 @@ fn run_ready(
     id: RegionId,
     exit: u32,
     recorder: &mut Option<Recording>,
-    recorded: Option<Recording>,
+    trace: Option<&Recording>,
 ) {
     let block = &ctx.vm.frame().code_block;
 
@@ -428,7 +428,7 @@ fn run_ready(
     };
     let source = || input.expect("lowering requires loop input");
     let register_count = block.register_count;
-    if summary.barriers != 0 && recorded.is_none() {
+    if summary.barriers != 0 && trace.is_none() {
         let mut cache = state.number.borrow_mut();
         if !state.checked_number.replace(true) {
             let start = Instant::now();
@@ -512,7 +512,7 @@ fn run_ready(
         active.maybe_recolor(&summary);
         active
     } else {
-        if recorded.is_none() && has_branch(source()) {
+        if trace.is_none() && has_branch(source()) {
             // Normal interpreter dispatch records exactly one iteration. A
             // cancelled recording must warm up again instead of spinning.
             state.hits.set(0);
@@ -520,7 +520,7 @@ fn run_ready(
             return;
         }
         let start = Instant::now();
-        let Some(plan) = Plan::read(source(), register_count, recorded.as_ref()) else {
+        let Some(plan) = Plan::read(source(), register_count, trace) else {
             state.hits.set(u32::MAX);
             return;
         };
@@ -534,22 +534,22 @@ fn run_ready(
         };
         state.hits.set(WARMUP);
         let is_trace = !plan.exits.is_empty();
-        let mut stats = LoopStats {
+        let mut counters = LoopStats {
             linear_memory_ops: code.memory_ops(),
             snakedance_memory_ops: code.memory_ops(),
             trace_compilations: u32::from(is_trace),
             region_compilations: u32::from(!is_trace),
             ..Default::default()
         };
-        stats.compile_ns[0] = start.elapsed().as_nanos();
+        counters.compile_ns[0] = start.elapsed().as_nanos();
         cache.insert(Box::new(Active {
             plan,
             code,
-            stats,
+            stats: counters,
             pressure: 0,
             tried_region: !is_trace,
-            calibration: (stats.linear_memory_ops > 0).then(Calibration::default),
-            linear_ns: stats.compile_ns[0],
+            calibration: (counters.linear_memory_ops > 0).then(Calibration::default),
+            linear_ns: counters.compile_ns[0],
             tier_work: 0,
             #[cfg(feature = "jit-cranelift")]
             frozen: false,
