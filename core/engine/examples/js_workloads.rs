@@ -45,6 +45,24 @@ fn main() {
             vec!["'가나다🎶 Wustite'", "16384"],
         ),
         (
+            "callback",
+            "(function(f,n){let s=0;for(let i=0;i<n;i++)s+=f(i);return s;})",
+            vec!["(x=>x*1.25-2)", "16384"],
+        ),
+        (
+            "rows/callback",
+            "(function(f,a){let s=0;for(let i=0;i<a.length;i++)s+=f(a[i]);return s;})",
+            vec![
+                "(o=>o.x+o.y)",
+                "Array.from({length:16384},(_,i)=>i%2?{x:i,y:1.5}:{y:1,x:i/2})",
+            ],
+        ),
+        (
+            "remainder",
+            "(function(a,n){let s=0;for(let i=0;i<n;i++)s+=a[i%5];return s;})",
+            vec!["[1,3,5,7,9]", "16384"],
+        ),
+        (
             "records",
             "(function(rows){let s=0;for(let i=0;i<rows.length;i++)s+=rows[i].price;return s;})",
             vec!["Array.from({length:16384},(_,i)=>({price:i/4}))"],
@@ -79,6 +97,15 @@ fn bench(name: &str, src: &str, inputs: &[&str], n: usize, samples: usize) {
         let fun = f
             .downcast_ref::<boa_engine::builtins::function::OrdinaryFunction>()
             .unwrap();
+        if std::env::var_os("WUSTITE_MAP_STATS").is_some() {
+            let map = fun.codeblock().structure_map();
+            eprintln!(
+                "{name},{},{},{}",
+                map.storage_bytes(),
+                map.instruction_facts().len(),
+                map.operation_sites().len()
+            );
+        }
         if std::env::var_os("WUSTITE_DUMP").is_some() {
             eprintln!("{name}\n{}", fun.codeblock());
         }
@@ -130,7 +157,9 @@ fn bench(name: &str, src: &str, inputs: &[&str], n: usize, samples: usize) {
             .iter()
             .position(|s| *s == backend)
             .expect("invalid backend");
-        let supported = !matches!(name, "properties/access" | "strings/concat");
+        let calls = matches!(name, "properties/access" | "callback" | "rows/callback");
+        let supported =
+            name != "strings/concat" && !(calls && std::env::var_os("WUSTITE_NO_INLINE").is_some());
         assert_eq!(counts[tier] > 0, supported, "{backend} {name} {counts:?}");
         assert_eq!(counts[tier], counts.iter().sum::<u64>(), "{backend} {name}");
         assert_eq!(ns, before.1, "compilation in timed samples: {name}");

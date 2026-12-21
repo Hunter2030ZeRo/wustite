@@ -1,5 +1,6 @@
 //! Read-only Number regions. Each batch borrows its indexed inputs only
 //! during the native call. The executable never embeds GC addresses.
+mod inline;
 use super::{LIMIT, MAX_OPS, Mmap, MmapMut, Writer};
 use crate::{
     Context, JsValue,
@@ -13,6 +14,7 @@ use crate::{
         structure_map::{Action, Operation as O, RegionId, ValueOrigin as V},
     },
 };
+use inline::{Guard, Key};
 
 const N: usize = 14; // XMM14 and XMM15 are scratch.
 const VIEWS: usize = 4;
@@ -42,7 +44,8 @@ enum Kind {
     F32,
     I32,
     U8,
-    Records(O),
+    Records(Key),
+    Column(u32),
 }
 
 #[derive(Clone, Copy)]
@@ -52,6 +55,7 @@ enum Inst {
     Project(u8, u8),
     Field(u8, u8),
     Index(u8, u8, u8),
+    Rem(u8, u8, i32),
     Math(O, u8, u8, u8),
     Unless(u8, u8, bool, usize),
     Jump(usize),
@@ -61,7 +65,9 @@ enum Inst {
 struct Plan {
     regs: Vec<usize>,
     ops: Vec<Inst>,
-    fields: Vec<(u8, O)>,
+    fields: Vec<(u8, Key)>,
+    guard: Option<Guard>,
+    width: usize,
     arrays: Vec<(u8, Kind)>,
     bindings: Vec<(u8, u32)>,
     roots: u16,
@@ -84,6 +90,15 @@ impl Plan {
         if tail.action != Action::Jump(site.head) || body.len() > MAX_OPS + 1 {
             return None;
         }
+        #[cfg(feature = "jit-number-bench")]
+        if site.summary.calls > 0 && std::env::var_os("WUSTITE_NO_INLINE").is_some() {
+            return None;
+        }
+        let call = if site.summary.calls > 0 {
+            Some(map.unary_call(id)?)
+        } else {
+            None
+        };
         let mut regs = Vec::new();
         let mut slot = |r: u32| -> Option<u8> {
             if r >= block.register_count {
@@ -105,7 +120,7 @@ impl Plan {
         let mut bindings = Vec::new();
         let (mut roots, mut writes) = (0u16, 0u16);
         let (mut tested, mut counted, mut special) = (false, false, false);
-        for f in body {
+        for (pos, f) in body.iter().enumerate() {
             let forward = |pc: u32| {
                 if pc <= f.pc || pc > site.tail {
                     return None;
@@ -113,6 +128,15 @@ impl Plan {
                 facts.binary_search_by_key(&pc, |x| x.pc).ok()
             };
             let inst = match f.action {
+                Action::Push(_) | Action::CallOne if call.is_some() => Inst::Nop,
+                Action::Pop(r) if call.is_some_and(|c| c.result_at == pos) => {
+                    let c = call?;
+                    let d = slot(r)?;
+                    slot(c.argument)?;
+                    writes |= 1 << d;
+                    special = true;
+                    Inst::Nop
+                }
                 Action::Count if tested && !counted => {
                     counted = true;
                     Inst::Nop
@@ -120,6 +144,18 @@ impl Plan {
                 Action::Jump(pc) if counted => Inst::Jump(forward(pc)?),
                 Action::Define(v) => {
                     let v = map.value(v)?;
+                    if matches!(v.origin, V::Global(_))
+                        || (matches!(v.origin, V::Binding(_))
+                            && call
+                                .is_some_and(|c| c.callee_at == pos + 1 && c.callee == v.register))
+                    {
+                        let c = call?;
+                        if c.callee_at != pos + 1 || c.callee != v.register {
+                            return None;
+                        }
+                        ops.push(Inst::Nop);
+                        continue;
+                    }
                     let d = slot(v.register)?;
                     if let V::Binding(index) = v.origin {
                         // GetName can be elided only when the register already
@@ -164,7 +200,7 @@ impl Plan {
                                         .and_then(|v| map.value(v))
                                         .is_some_and(|v| v.pc == facts[ops.len() - 1].pc)
                                 {
-                                    arrays[view as usize].1 = Kind::Records(op.kind);
+                                    arrays[view as usize].1 = Kind::Records(Key::Caller(op.kind));
                                     ops.push(Inst::Project(d, a));
                                     continue;
                                 }
@@ -193,9 +229,19 @@ impl Plan {
                                     if fields.len() >= FIELDS {
                                         return None;
                                     }
-                                    fields.push((r, op.kind));
+                                    fields.push((r, Key::Caller(op.kind)));
                                     Inst::Field(d, (fields.len() - 1) as u8)
                                 }
+                            }
+                            O::Rem => {
+                                let V::Integer(divisor) = map.value(op.rhs?.value?)?.origin else {
+                                    return None;
+                                };
+                                if divisor <= 0 {
+                                    return None;
+                                }
+                                special = true;
+                                Inst::Rem(d, a, divisor)
                             }
                             O::Inc | O::Dec => Inst::Math(op.kind, d, a, a),
                             O::Add | O::Sub | O::Mul | O::Div => {
@@ -230,7 +276,24 @@ impl Plan {
             };
             ops.push(inst);
         }
-        if !counted || roots & writes != 0 || !special {
+        let mut width = regs.len();
+        let guard = if let Some(c) = call {
+            let mut expansion = inline::Expansion {
+                ctx,
+                body,
+                regs: &regs,
+                ops: &mut ops,
+                fields: &mut fields,
+                arrays: &mut arrays,
+                roots: &mut roots,
+                writes,
+                width: &mut width,
+            };
+            Some(expansion.expand(c)?)
+        } else {
+            None
+        };
+        if !counted || roots & writes != 0 || !special || ops.len() > MAX_OPS + 1 {
             return None;
         }
         // Never treat an object alias as an IEEE value. Numeric writes
@@ -258,6 +321,8 @@ impl Plan {
         }
         Some(Self {
             regs,
+            width,
+            guard,
             ops,
             fields,
             arrays,
@@ -268,34 +333,15 @@ impl Plan {
     }
 }
 
-fn field(ctx: &Context, base: &JsValue, op: O) -> Option<f64> {
-    let ic = match op {
-        O::Length(i) => {
-            if let Some(s) = base.as_string() {
-                return Some(s.len() as f64);
-            }
-            i
-        }
-        O::Named(i) => i,
-        _ => return None,
-    };
+fn field(base: &JsValue, key: &crate::property::PropertyKey) -> Option<f64> {
     let mut obj = base.as_object()?;
-    let key = ctx
-        .vm
-        .frame()
-        .code_block
-        .ic
-        .get(ic as usize)?
-        .name
-        .clone()
-        .into();
     for _ in 0..=16 {
         if !(obj.is_ordinary() || obj.is_array()) {
             return None;
         }
         let next = {
             let object = obj.try_borrow().ok()?;
-            if let Some(prop) = object.properties().get(&key) {
+            if let Some(prop) = object.properties().get(key) {
                 return prop.value()?.as_number();
             }
             object.prototype()?
@@ -354,6 +400,7 @@ impl NumberCode {
         let stats = LoopStats {
             region_compilations: 1,
             number_compilations: 1,
+            inlined_calls: u32::from(plan.guard.is_some()),
             ..Default::default()
         };
         Some(Self {
@@ -387,7 +434,13 @@ impl NumberCode {
             };
             self.run_views(ctx, f, i + 1)
         };
-        if let Kind::Records(op) = k {
+        if matches!(k, Kind::Records(_) | Kind::Column(_)) {
+            let key = match k {
+                Kind::Records(key) => key,
+                Kind::Column(ic) => Key::Callee(ic),
+                _ => unreachable!(),
+            }
+            .resolve(ctx, self.plan.guard.as_ref())?;
             if !obj.is_array() {
                 return None;
             }
@@ -398,10 +451,7 @@ impl NumberCode {
             if rows.len() > LIMIT as usize {
                 return None;
             }
-            let values: Vec<f64> = rows
-                .iter()
-                .map(|row| field(ctx, row, op))
-                .collect::<Option<_>>()?;
+            let values = inline::project(rows, &key)?;
             return run(values.as_ptr().cast(), values.len());
         }
         if kind(base)? != k {
@@ -434,7 +484,7 @@ impl NumberCode {
         let view = bytes.get(start..start.checked_add(length)?)?;
         let size = match k {
             Kind::F64 => 8,
-            Kind::Records(_) => return None,
+            Kind::Records(_) | Kind::Column(_) => return None,
             Kind::F32 | Kind::I32 => 4,
             Kind::U8 => 1,
         };
@@ -446,6 +496,9 @@ impl NumberCode {
         ctx: &Context,
     ) -> Option<(u32, [(usize, JsValue); N], usize)> {
         let p = &self.plan;
+        if let Some(guard) = &p.guard {
+            guard.check(ctx)?;
+        }
         if !p.bindings.is_empty() {
             let frame = ctx.vm.frame();
             let global = frame.realm.environment();
@@ -478,7 +531,14 @@ impl NumberCode {
             }
         }
         for (i, &(r, op)) in p.fields.iter().enumerate() {
-            f.fields[i] = field(ctx, ctx.vm.get_register(p.regs[r as usize]), op)?;
+            let base = ctx.vm.get_register(p.regs[r as usize]);
+            if let Key::Caller(O::Length(_)) = op
+                && let Some(text) = base.as_string()
+            {
+                f.fields[i] = text.len() as f64;
+            } else {
+                f.fields[i] = field(base, &op.resolve(ctx, p.guard.as_ref())?)?;
+            }
         }
         let n = self.run_views(ctx, &mut f, 0)?;
         if !(0..=LIMIT).contains(&n) {
@@ -545,6 +605,7 @@ impl Writer {
 }
 
 fn emit(p: &Plan) -> Option<Mmap> {
+    debug_assert!(p.regs.len() <= p.width && p.width <= N);
     use std::mem::{offset_of, size_of};
     let mut w = Writer(Vec::with_capacity(256 + p.ops.len() * 24));
     let mut labels = [0; MAX_OPS + 2];
@@ -633,6 +694,29 @@ fn emit(p: &Plan) -> Option<Mmap> {
                 }
                 d
             }
+            Inst::Rem(d, key, divisor) => {
+                check(&mut w, key);
+                // Only exact positive i32 and +0. Reject the sign bit including -0.
+                w.xmm(0x66, 0x50, 0, key); // movmskpd eax,key
+                w.0.extend([0xa8, 1]);
+                fail.push(w.jcc(0x85));
+                w.xmm(0xf2, 0x2c, 0, key);
+                w.xmm(0xf2, 0x2a, 15, 0);
+                w.xmm(0x66, 0x2e, 15, key);
+                fail.push(w.jcc(0x8a));
+                fail.push(w.jcc(0x85));
+                if (divisor as u32).is_power_of_two() {
+                    w.0.push(0x25);
+                    w.0.extend((divisor - 1).to_le_bytes());
+                    w.xmm(0xf2, 0x2a, d, 0);
+                } else {
+                    w.0.extend([0x31, 0xd2, 0x41, 0xb8]); // xor edx,edx; mov r8d, divisor
+                    w.0.extend(divisor.to_le_bytes());
+                    w.0.extend([0x41, 0xf7, 0xf0]); // div r8d
+                    w.xmm(0xf2, 0x2a, d, 2);
+                }
+                d
+            }
             Inst::Index(d, view, key) => {
                 check(&mut w, key);
                 // Round-trip to an exact signed index. Reject NaN, negative
@@ -656,7 +740,7 @@ fn emit(p: &Plan) -> Option<Mmap> {
                     w.xmm(0xf2, 0x2a, d, 0);
                 } else {
                     let (prefix, opcode, scale) = match kind {
-                        Kind::F64 | Kind::Records(_) => (0xf2, 0x10, 0xc2),
+                        Kind::F64 | Kind::Records(_) | Kind::Column(_) => (0xf2, 0x10, 0xc2),
                         Kind::F32 => (0xf3, 0x5a, 0x82),
                         Kind::I32 => (0xf2, 0x2a, 0x82),
                         Kind::U8 => unreachable!(),

@@ -165,3 +165,23 @@ fn immutable_facts_survive_execution_and_clone() {
         assert_eq!(copy.jit_loop_stats().next().unwrap().iterations, [0; 3]);
     }
 }
+
+#[test]
+fn resolve_leaf_and_call_without_crossing_control_edges() {
+    let m = compile("(function(f,n){let s=0;for(let i=0;i<n;i++)s+=f(i);return s;})");
+    let c = m.unary_call(RegionId(0)).unwrap();
+    let facts = m.region_instructions(RegionId(0)).unwrap();
+    assert_eq!(facts[c.callee_at].action, Action::Push(c.callee));
+    assert_eq!(facts[c.result_at - 1].action, Action::CallOne);
+    assert_eq!(facts[c.result_at].action, Action::Pop(c.result));
+    assert!(compile("(o=>o.x*1.2+o.y)").leaf_expression().is_some());
+    for src in ["(o=>o.x++)", "(x=>x?1:2)", "(x=>f(x))", "(x=>x+free)"] {
+        assert!(compile(src).leaf_expression().is_none(), "{src}");
+    }
+    for src in [
+        "(function(f,n){for(let i=0;i<n;i++){if(i<5)f(i);}})",
+        "(function(f,n){for(let i=0;i<n;i++){f(f(i));}})",
+    ] {
+        assert!(compile(src).unary_call(RegionId(0)).is_none());
+    }
+}

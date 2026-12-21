@@ -663,3 +663,134 @@ fn number_coercions_stay_in_the_interpreter() {
     );
     assert_eq!(stats(&f).number_iterations, 0);
 }
+
+#[test]
+fn inline_register_arithmetic_and_changed_target() {
+    let ctx = &mut Context::default();
+    let f = function(
+        ctx,
+        "(function(f){let s=0;for(let i=0;i<70001;i++)s+=f(i);return s;})",
+    );
+    let fast = function(ctx, "(x=>x*1.25-2)");
+    let expected = 70001.0 * (35000.0 * 1.25 - 2.0);
+    assert_eq!(call(ctx, &f, fast.clone()), expected);
+    let a = stats(&f);
+    assert_eq!(a.inlined_calls, 1, "{a:?}");
+    assert!(a.number_iterations > 69000);
+    let slow = function(ctx, "let hits=0; (x=>{hits++;return 1;})");
+    assert_eq!(call(ctx, &f, slow), 70001.);
+    assert_eq!(
+        ctx.eval(Source::from_bytes("hits")).unwrap().as_i32(),
+        Some(70001)
+    );
+    assert_eq!(stats(&f).number_iterations, a.number_iterations);
+    assert_eq!(call(ctx, &f, fast), expected);
+    assert!(stats(&f).number_iterations > a.number_iterations);
+}
+
+#[test]
+fn inline_polymorphic_records_and_remainder() {
+    let ctx = &mut Context::default();
+    let f = function(
+        ctx,
+        "function value(o){return o.x*2+o.y;} (function(a){let s=0;for(let i=0;i<1000;i++)s+=value(a[i%5]);return s;})",
+    );
+    let a=ctx.eval(Source::from_bytes("let rows=[{x:2,y:3},{y:1,x:4},{z:2,x:3,y:5},{x:0,k:2,y:5},Object.create({x:1,y:2})];rows")).unwrap();
+    assert_eq!(call(ctx, &f, a.clone()), 7200.);
+    let before = stats(&f);
+    assert!(before.number_iterations > 900, "{before:?}");
+    ctx.eval(Source::from_bytes("rows[0]={y:3,x:10};rows[1].z=9;"))
+        .unwrap();
+    assert_eq!(call(ctx, &f, a.clone()), 10400.);
+    assert!(stats(&f).number_iterations > before.number_iterations);
+    ctx.eval(Source::from_bytes(
+        "let gets=0; Object.defineProperty(rows[2],'x',{get(){gets++;return 3;}});",
+    ))
+    .unwrap();
+    assert_eq!(call(ctx, &f, a.clone()), 10400.);
+    assert_eq!(
+        ctx.eval(Source::from_bytes("gets")).unwrap().as_i32(),
+        Some(200)
+    );
+    ctx.eval(Source::from_bytes(
+        "let calls=0; value=function(o){calls++;return 2;};",
+    ))
+    .unwrap();
+    assert_eq!(call(ctx, &f, a), 2000.);
+    assert_eq!(
+        ctx.eval(Source::from_bytes("calls")).unwrap().as_i32(),
+        Some(1000)
+    );
+}
+
+#[test]
+fn inline_property_workload_enters_all_three_loops() {
+    let ctx = &mut Context::default();
+    let src = include_str!("../../../../../benches/scripts/properties/access.js");
+    let f = function(ctx, &format!("{src}\nmain;"));
+    let expected = 50000.0 * (6.0 + 27.5 + 959.5);
+    assert_eq!(call(ctx, &f, 0), expected);
+    let fun = f.downcast_ref::<OrdinaryFunction>().unwrap();
+    let sites = fun.codeblock().jit_loop_stats().collect::<Vec<_>>();
+    assert_eq!(sites.len(), 3);
+    for s in sites {
+        assert!(s.inlined_calls == 1 && s.number_iterations > 49000, "{s:?}");
+    }
+}
+
+#[test]
+fn remainder_falls_back_for_negative_zero_fraction_and_large_numbers() {
+    let src = "(function(x){let r=0;for(let i=0;i<200;i++)r=x%4;return r;})";
+    for key in ["-0", "-4", "-3", "3.25", "2147483648", "Infinity", "NaN"] {
+        let s = differential_number(src, key);
+        assert_eq!(s.number_iterations, 0, "{key} {s:?}");
+    }
+    for key in ["0", "2147483647", "17"] {
+        let s = differential_number(src, key);
+        assert!(s.number_iterations > 300, "{key} {s:?}");
+    }
+}
+
+#[test]
+fn inline_global_and_lexical_targets_require_plain_functions() {
+    for def in ["function twice(x){return x*2;}", "let twice=x=>x*2;"] {
+        let ctx = &mut Context::default();
+        let f = function(
+            ctx,
+            &format!("{def} (function(n){{let s=0;for(let i=0;i<n;i++)s+=twice(i);return s;}})"),
+        );
+        assert_eq!(call(ctx, &f, 500), 249500.);
+        assert!(stats(&f).number_iterations > 400, "{def} {:?}", stats(&f));
+        ctx.eval(Source::from_bytes(
+            "let calls=0;twice=new Proxy(twice,{apply(t,r,a){calls++;return 2;}})",
+        ))
+        .unwrap();
+        assert_eq!(call(ctx, &f, 500), 1000.);
+        assert_eq!(
+            ctx.eval(Source::from_bytes("calls")).unwrap().as_i32(),
+            Some(500)
+        );
+    }
+}
+
+#[test]
+fn inline_throw_and_recursion_limit() {
+    let ctx = &mut Context::default();
+    let f = function(
+        ctx,
+        "(function(f){let s=0;for(let i=0;i<500;i++)s+=f(i);return s;})",
+    );
+    let fast = function(ctx, "(x=>x+2)");
+    assert_eq!(call(ctx, &f, fast.clone()), 125750.);
+    let bad = function(
+        ctx,
+        "let invoked=0;(x=>{invoked++;if(x===57)throw Error('boom');return x;})",
+    );
+    assert!(f.call(&JsValue::undefined(), &[bad.into()], ctx).is_err());
+    assert_eq!(
+        ctx.eval(Source::from_bytes("invoked")).unwrap().as_i32(),
+        Some(58)
+    );
+    ctx.runtime_limits_mut().set_recursion_limit(1);
+    assert!(f.call(&JsValue::undefined(), &[fast.into()], ctx).is_err());
+}

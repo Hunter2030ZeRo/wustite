@@ -13,6 +13,13 @@ impl StructureMap {
         if !self.instructions.windows(2).all(|p| p[0].pc < p[1].pc) {
             return Err("instruction order");
         }
+        for fact in &self.instructions {
+            if let Action::Push(r) | Action::Pop(r) | Action::Result(r) = fact.action
+                && r >= self.register_count
+            {
+                return Err("invalid stack register");
+            }
+        }
         let (mut pc, mut out, mut incoming) = (0, 0, 0);
         let mut seen = vec![false; self.edges.len()];
         for (i, b) in self.blocks.iter().enumerate() {

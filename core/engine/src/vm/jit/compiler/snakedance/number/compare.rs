@@ -32,7 +32,7 @@ impl Plan {
         let pair = match op {
             Inst::Math(_, _, a, b) | Inst::Unless(a, b, _, _) => [Some(a), (a != b).then_some(b)],
             Inst::Move(_, s) if self.roots & (1 << s) == 0 => [Some(s), None],
-            Inst::Index(_, _, key) => [Some(key), None],
+            Inst::Rem(_, key, _) | Inst::Index(_, _, key) => [Some(key), None],
             _ => [None, None],
         };
         pair.into_iter()

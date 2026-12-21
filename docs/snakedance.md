@@ -81,6 +81,32 @@ registers and completed iteration count. By default Number regions remain in tie
 Their fixed XMM allocation is independent of integer register coloring.
 The trace recorder and upper tiers below apply to the integer path.
 
+### One-argument leaf calls and object arrays
+
+A Number region can inline one unconditional ordinary call per iteration.
+For example, a loop may accumulate `f(i)`, `f(rows[i])` or
+`f(rows[i % 4])`, where `f` returns `x * 1.25 - 2` or `o.x + o.y`.
+Remainder requires a positive constant i32 divisor and a nonnegative exact
+i32 dividend, excluding negative zero. Other inputs replay in the interpreter.
+All three Number emitters use the same expanded plan.
+
+The call target must be invariant in a register or available via a guarded
+global binding. A plain function must pass the structure map checks and
+fit 32 callee instructions, 24 callee registers and the existing expanded
+region limits. The planner substitutes argument values and allocates private
+temporaries within the 14 available slots. Only VM registers are committed.
+Class constructors, generators, async functions, handlers, captured variable
+reads in the callee, nested calls and unsupported side effects stay interpreted.
+Each batch checks call limits, target code identity and any required data
+properties again. `LoopStats.inlined_calls` counts static expanded sites.
+
+For row projections, a four-entry cache maps shared shapes to own numeric
+data slots within one scan. A miss performs shape lookup. Unique shapes
+bypass insertion. Missing own properties use the guarded prototype walk.
+Accessors and proxies cause fallback without invoking JavaScript in the scan.
+Separate temporary vectors still hold the projected columns. The cache
+expires before native execution and no shape address survives the batch.
+
 ## Trace and region selection
 
 The trace follows the observed arm of each internal comparison and guards
@@ -251,7 +277,7 @@ Each case uses a fresh context. Input setup and parsing are outside the
 timer. Cold time includes the first call and synchronous JIT compilation.
 A finite loop budget forces an interpreter reference call. The benchmark
 compares the Number bits on the cold call, three warmups and every timed
-call. The seven focused cases use 16,384 iterations per call and 31 timed
+call. The ten focused cases use 16,384 iterations per call and 31 timed
 calls. Three repository scripts use 11 timed calls each. The reported p95
 uses nearest rank. The percentage counts completed native iterations of
 the measured function's loops during timed calls. It is neither CPU time
@@ -274,8 +300,8 @@ commit. Cranelift uses speed optimization. LLVM uses the existing O2 and
 MCJIT pipeline. Each checks the exact index round trip and unsigned bounds
 before accessing a view. No fast math is requested. The three iteration
 columns count work committed by each backend during timed calls. Native
-coverage must come from the requested tier. The property-call and string
-concatenation scripts serve as interpreter controls.
+coverage must come from the requested tier. The property-call script exercises three
+inlined loops. String concatenation remains an interpreter control.
 
 Run from the workspace root with an available CPU selected for taskset.
 The following commands assume the default Cargo target directory.
@@ -300,3 +326,23 @@ selected tier. The first case (ema) also pays any lazy process initialization.
 The prototype case sums compilation across three loops. These are direct
 compilation costs. Automatic promotion could reuse a plan and has separate
 transition costs.
+
+### Isolating the effect of inlining
+
+Build the previous SnakeDance engine at e1d59647 with this version of
+`core/engine/examples/js_workloads.rs` copied into its examples directory.
+Build the current engine with `jit-number-bench` as above. Run from the
+current workspace with the paths to those two binaries.
+
+```sh
+taskset -c 2 python3 benches/compare_number.py --ablate "$PREVIOUS" "$CURRENT" > ablation.csv
+```
+
+Ten rounds rotate five configurations. The previous engine uses SnakeDance.
+The no_inline control uses the current SnakeDance emitter with
+`WUSTITE_NO_INLINE=1` (only honored by the comparison feature). This keeps
+remainder lowering and the shape cache while disabling call expansion.
+The other three runs pin the current Number emitters. Each case must match
+the interpreter and the expected native tier. Map bytes, instruction counts
+and operation sites cover only the measured function, excluding callees,
+profiles and executable memory. Map construction precedes the call timer.

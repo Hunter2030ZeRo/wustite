@@ -1,0 +1,335 @@
+//! Specialize a straight-line leaf from its structure map. Retain only
+//! immutable metadata and property names, never a GC object or row pointer.
+use super::{Action, Context, FIELDS, Inst, JsValue, Kind, N, O, V, VIEWS, field};
+use crate::{
+    JsObject, JsString,
+    builtins::function::OrdinaryFunction,
+    property::PropertyKey,
+    vm::jit::structure_map::{InstructionFact, StructureMap, UnaryCall},
+};
+use std::rc::Rc;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Key {
+    Caller(O),
+    Callee(u32),
+}
+impl Key {
+    pub(super) fn resolve(self, ctx: &Context, guard: Option<&Guard>) -> Option<PropertyKey> {
+        let name = match self {
+            Self::Caller(O::Named(i) | O::Length(i)) => {
+                &ctx.vm.frame().code_block.ic.get(i as usize)?.name
+            }
+            Self::Callee(i) => guard?.names.get(i as usize)?,
+            _ => return None,
+        };
+        Some(name.clone().into())
+    }
+}
+
+// Only shared shapes are immutable. The rows remain rooted by the borrowed
+// array, and no JS runs during this scan. Discard the cache after each view.
+pub(super) fn project(rows: &[JsValue], key: &PropertyKey) -> Option<Vec<f64>> {
+    let mut slots = [None; 4];
+    let mut replace = 0;
+    let mut values = Vec::with_capacity(rows.len());
+    for row in rows {
+        let o = row.as_object()?;
+        if o.is_ordinary() && matches!(key, PropertyKey::String(_)) {
+            let obj = o.try_borrow().ok()?;
+            let shape = obj.shape();
+            let id = shape.to_addr_usize();
+            let cached = slots
+                .iter()
+                .flatten()
+                .find_map(|&(shape, idx)| (shape == id).then_some(idx));
+            let index = if let Some(idx) = cached {
+                Some(idx)
+            } else if let Some(slot) = shape.lookup(key) {
+                if slot.attributes.is_accessor_descriptor() {
+                    return None;
+                }
+                if shape.is_shared() {
+                    slots[replace] = Some((id, slot.index));
+                    replace = (replace + 1) % slots.len();
+                }
+                Some(slot.index)
+            } else {
+                None
+            };
+            if let Some(idx) = index {
+                values.push(obj.properties().storage.get(idx as usize)?.as_number()?);
+                continue;
+            }
+        }
+        values.push(field(row, key)?);
+    }
+    Some(values)
+}
+
+enum Target {
+    Register(u32),
+    Binding(u32, Option<u32>),
+}
+impl Target {
+    fn load(&self, ctx: &Context) -> Option<JsObject> {
+        match *self {
+            Target::Register(r) => ctx.vm.get_register(r as usize).as_object(),
+            Target::Binding(i, live) => {
+                let frame = ctx.vm.frame();
+                let env = frame
+                    .environments
+                    .current_declarative_ref(frame.realm.environment())?;
+                let binding = frame.code_block.bindings.get(i as usize)?;
+                use boa_ast::scope::BindingLocatorScope;
+                if env.with() || env.poisoned() {
+                    return None;
+                }
+                let value = match binding.scope() {
+                    BindingLocatorScope::GlobalObject => {
+                        let obj = frame.realm.global_object();
+                        if !obj.is_ordinary() {
+                            return None;
+                        }
+                        let key = binding.name().clone().into();
+                        obj.try_borrow()
+                            .ok()?
+                            .properties()
+                            .get(&key)?
+                            .value()?
+                            .clone()
+                    }
+                    BindingLocatorScope::GlobalDeclarative => {
+                        frame.realm.environment().get(binding.binding_index())?
+                    }
+                    BindingLocatorScope::Stack(_) => return None,
+                };
+                if let Some(r) = live
+                    && !JsValue::same_value(&value, ctx.vm.get_register(r as usize))
+                {
+                    return None;
+                }
+                value.as_object()
+            }
+        }
+    }
+}
+
+pub(super) struct Guard {
+    target: Target,
+    map: Rc<StructureMap>,
+    names: Vec<JsString>,
+}
+
+impl Guard {
+    pub(super) fn check(&self, ctx: &Context) -> Option<()> {
+        // The interpreter checks limits with this, function and argument pushed.
+        ctx.check_runtime_limits().ok()?;
+        if ctx.vm.stack.stack.len().checked_add(3)? >= ctx.vm.runtime_limits.stack_size_limit() {
+            return None;
+        }
+        let object = self.target.load(ctx)?;
+        let function = object.downcast_ref::<OrdinaryFunction>()?;
+        let code = function.codeblock();
+        #[cfg(feature = "trace")]
+        if code.traceable() {
+            return None;
+        }
+        Rc::ptr_eq(&self.map, &code.structure_map).then_some(())
+    }
+}
+
+pub(super) struct Expansion<'a> {
+    pub ctx: &'a Context,
+    pub body: &'a [InstructionFact],
+    pub regs: &'a [usize],
+    pub ops: &'a mut Vec<Inst>,
+    pub fields: &'a mut Vec<(u8, Key)>,
+    pub arrays: &'a mut Vec<(u8, Kind)>,
+    pub roots: &'a mut u16,
+    pub writes: u16,
+    pub width: &'a mut usize,
+}
+
+impl Expansion<'_> {
+    fn slot(&self, r: u32) -> Option<u8> {
+        self.regs
+            .iter()
+            .position(|x| *x == r as usize)
+            .map(|x| x as u8)
+    }
+
+    fn target(&self, c: UnaryCall) -> Option<Target> {
+        let map = self.ctx.vm.frame().code_block.structure_map();
+        if let Action::Define(v) = self.body[c.callee_at - 1].action
+            && map.value(v)?.register == c.callee
+            && let V::Global(index) | V::Binding(index) = map.value(v)?.origin
+        {
+            // The loaded function is consumed by the push. Argument evaluation can
+            // overwrite the register before use. Otherwise guard its live value.
+            for f in &self.body[c.callee_at + 1..c.result_at - 2] {
+                let dst = match f.action {
+                    Action::Define(v) => {
+                        let def = map.value(v)?;
+                        if matches!(def.origin, V::Move(s) if s.register == c.callee) {
+                            return None;
+                        }
+                        def.register
+                    }
+                    Action::Compute(s) => {
+                        let op = map.operation_site(s)?;
+                        if op.lhs.register == c.callee
+                            || op.rhs.is_some_and(|v| v.register == c.callee)
+                        {
+                            return None;
+                        }
+                        map.value(op.output?)?.register
+                    }
+                    _ => return None,
+                };
+                if dst == c.callee {
+                    return Some(Target::Binding(index, None));
+                }
+            }
+            if self
+                .slot(c.callee)
+                .is_some_and(|r| self.writes & (1 << r) != 0)
+            {
+                return None;
+            }
+            return Some(Target::Binding(index, Some(c.callee)));
+        }
+        if self
+            .slot(c.callee)
+            .is_some_and(|r| self.writes & (1 << r) != 0)
+        {
+            return None;
+        }
+        Some(Target::Register(c.callee))
+    }
+
+    fn scratch(&mut self) -> Option<u8> {
+        if *self.width >= N {
+            return None;
+        }
+        *self.width += 1;
+        Some((*self.width - 1) as u8)
+    }
+
+    pub(super) fn expand(&mut self, c: UnaryCall) -> Option<Guard> {
+        let target = self.target(c)?;
+        let obj = target.load(self.ctx)?;
+        let fun = obj.downcast_ref::<OrdinaryFunction>()?;
+        let code = fun.codeblock();
+        if !fun.is_ordinary()
+            || code.is_class_constructor()
+            || !code.handlers.is_empty()
+            || code.register_count > 24
+            || code.structure_map().instruction_facts().len() > 32
+        {
+            return None;
+        }
+        let map = code.structure_map();
+        let (expr, result) = map.leaf_expression()?;
+        let arg = self.slot(c.argument)?;
+        let dst = self.slot(c.result)?;
+        let mut out = Vec::new();
+        let mut slots = [None; 24];
+        let mut projected = false;
+        let mut numeric = false;
+        let mut names = Vec::new();
+        let source = c.result_at.checked_sub(3)?;
+        for fact in expr {
+            let (r, x) = match fact.action {
+                Action::Define(id) => {
+                    let def = map.value(id)?;
+                    let value = match def.origin {
+                        V::Argument(0) => arg,
+                        V::Move(src) => slots[src.register as usize]?,
+                        V::Integer(_) | V::NumberBits(_) => {
+                            let bits = match def.origin {
+                                V::Integer(n) => f64::from(n).to_bits(),
+                                V::NumberBits(b) => b,
+                                _ => unreachable!(),
+                            };
+                            let t = self.scratch()?;
+                            out.push(Inst::Set(t, bits));
+                            t
+                        }
+                        _ => return None,
+                    };
+                    (def.register, value)
+                }
+                Action::Compute(id) => {
+                    let op = map.operation_site(id)?;
+                    let a = slots[op.lhs.register as usize]?;
+                    // The call pop kills its old destination. Emit the final
+                    // computation directly there when it cannot alias the argument.
+                    let target = map.value(op.output?)?.register;
+                    let t = if target == result && dst != arg && expr.last()?.pc == fact.pc {
+                        dst
+                    } else {
+                        self.scratch()?
+                    };
+                    match op.kind {
+                        O::Named(ic) if a == arg => {
+                            let key = names.len() as u32;
+                            names.push(code.ic.get(ic as usize)?.name.clone());
+                            match self.ops[source] {
+                                Inst::Index(row, view, index) if row == arg && row != index => {
+                                    let root = self.arrays[view as usize].0;
+                                    if !projected {
+                                        self.arrays[view as usize].1 =
+                                            Kind::Records(Key::Callee(key));
+                                        out.push(Inst::Project(t, arg));
+                                    } else {
+                                        if self.arrays.len() >= VIEWS {
+                                            return None;
+                                        }
+                                        out.push(Inst::Index(t, self.arrays.len() as u8, index));
+                                        self.arrays.push((root, Kind::Column(key)));
+                                    }
+                                }
+                                _ => {
+                                    let root = match self.ops[source] {
+                                        Inst::Move(d, s) if d == arg => s,
+                                        _ => arg,
+                                    };
+                                    *self.roots |= 1 << root;
+                                    if self.fields.len() >= FIELDS {
+                                        return None;
+                                    }
+                                    out.push(Inst::Field(t, self.fields.len() as u8));
+                                    self.fields.push((root, Key::Callee(key)));
+                                }
+                            }
+                            projected = true;
+                        }
+                        O::Add | O::Sub | O::Mul | O::Div => {
+                            let b = slots[op.rhs?.register as usize]?;
+                            numeric |= a == arg || b == arg;
+                            out.push(Inst::Math(op.kind, t, a, b));
+                        }
+                        _ => return None,
+                    }
+                    (target, t)
+                }
+                _ => return None,
+            };
+            slots[r as usize] = Some(x);
+        }
+        let value = slots[result as usize]?;
+        if projected && (numeric || value == arg) {
+            return None;
+        }
+        if value != dst {
+            out.push(Inst::Move(dst, value));
+        }
+        self.ops.splice(c.result_at..=c.result_at, out);
+        Some(Guard {
+            target,
+            map: Rc::clone(&code.structure_map),
+            names,
+        })
+    }
+}

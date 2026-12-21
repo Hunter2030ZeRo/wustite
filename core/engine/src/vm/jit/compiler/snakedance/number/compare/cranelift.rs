@@ -27,7 +27,7 @@ pub(super) fn lower(b: &mut FunctionBuilder<'_>, p: &Plan) -> Option<()> {
     b.def_var(count, zero);
     let slot = |r: usize| (offset_of!(Frame, values) + 8 * r) as i32;
     let tag = |r: u8| offset_of!(Frame, tags) as i32 + i32::from(r);
-    let vars: Vec<_> = (0..p.regs.len())
+    let vars: Vec<_> = (0..p.width)
         .map(|r| {
             let v = b.declare_var(F64);
             let x = b.ins().load(F64, mem, base, slot(r));
@@ -98,6 +98,19 @@ pub(super) fn lower(b: &mut FunctionBuilder<'_>, p: &Plan) -> Option<()> {
                     },
                 )
             }
+            Inst::Rem(d, key, divisor) => {
+                let k = b.use_var(var(key));
+                let bits = b.ins().bitcast(I64, mem, k);
+                let positive = b.ins().icmp_imm_s(IntCC::SignedGreaterThanOrEqual, bits, 0);
+                guard(b, positive, fail);
+                let n = b.ins().fcvt_to_sint_sat(I32, k);
+                let back = b.ins().fcvt_from_sint(F64, n);
+                let exact = b.ins().fcmp(FloatCC::Equal, k, back);
+                guard(b, exact, fail);
+                let div = b.ins().iconst(I32, i64::from(divisor));
+                let rem = b.ins().urem(n, div);
+                (d, b.ins().fcvt_from_sint(F64, rem))
+            }
             Inst::Index(d, v, key) => {
                 let (data, len, last) = view_offsets(v);
                 let k = b.use_var(var(key));
@@ -115,7 +128,7 @@ pub(super) fn lower(b: &mut FunctionBuilder<'_>, p: &Plan) -> Option<()> {
                     Kind::U8 => I8,
                     Kind::I32 => I32,
                     Kind::F32 => F32,
-                    Kind::F64 | Kind::Records(_) => F64,
+                    Kind::F64 | Kind::Records(_) | Kind::Column(_) => F64,
                 };
                 let off = b.ins().imul_imm_u(wide, i64::from(ty.bytes()));
                 let ptr = b.ins().load(I64, mem, base, data);
@@ -130,7 +143,7 @@ pub(super) fn lower(b: &mut FunctionBuilder<'_>, p: &Plan) -> Option<()> {
                         }
                         Kind::I32 => b.ins().fcvt_from_sint(F64, raw),
                         Kind::F32 => b.ins().fpromote(F64, raw),
-                        Kind::F64 => raw,
+                        Kind::F64 | Kind::Column(_) => raw,
                         Kind::Records(_) => {
                             b.ins().store(mem, index, base, last);
                             raw

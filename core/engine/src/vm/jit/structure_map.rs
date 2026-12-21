@@ -265,3 +265,125 @@ impl crate::vm::CodeBlock {
             .map(|l| (l.head, l.tail, l.end))
     }
 }
+
+/// One straight-line call with an explicit receiver, callee, argument and result.
+/// Positions index the enclosing region's instruction slice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnaryCall {
+    /// Position of the callee push.
+    pub callee_at: usize,
+    /// Callee register at the push.
+    pub callee: u32,
+    /// Argument register immediately before the call.
+    pub argument: u32,
+    /// Position of the result pop.
+    pub result_at: usize,
+    /// VM register receiving the result.
+    pub result: u32,
+}
+
+impl StructureMap {
+    /// Recognize one balanced, unconditional call after the loop check. No
+    /// incoming transfer may skip a push or enter the body of this sequence.
+    pub fn unary_call(&self, id: RegionId) -> Option<UnaryCall> {
+        let site = self.region(id)?;
+        if site.kind != RegionKind::Loop || site.summary.calls != 1 {
+            return None;
+        }
+        let code = self.region_instructions(id)?;
+        let mut pushes = [(0, 0); 3];
+        let mut depth = 0;
+        let mut call = None;
+        let mut counted = false;
+        for (i, f) in code.iter().enumerate() {
+            match f.action {
+                Action::Count if !counted => counted = true,
+                Action::Push(r) if counted && depth < 3 && call.is_none() => {
+                    pushes[depth] = (i, r);
+                    depth += 1;
+                }
+                Action::CallOne if depth == 3 && pushes[2].0 + 1 == i => {
+                    let Action::Pop(result) = code.get(i + 1)?.action else {
+                        return None;
+                    };
+                    call = Some(UnaryCall {
+                        callee_at: pushes[1].0,
+                        callee: pushes[1].1,
+                        argument: pushes[2].1,
+                        result_at: i + 1,
+                        result,
+                    });
+                }
+                Action::Pop(_) if call.is_some_and(|c| c.result_at == i) => {}
+                Action::Jump(_) if i + 1 == code.len() => {}
+                Action::Define(_) => {}
+                Action::Compute(op) if !counted || self.operation_site(op)?.output.is_some() => {}
+                _ => return None,
+            }
+        }
+        call
+    }
+
+    /// Return straight-line expression facts and the register feeding the
+    /// ordinary return sequence. The consumer must guard argument types,
+    /// property reads, function kind and call limits before specialization.
+    pub fn leaf_expression(&self) -> Option<(&[InstructionFact], u32)> {
+        let end = self
+            .instructions
+            .iter()
+            .position(|f| matches!(f.action, Action::Push(_)))?;
+        let (expr, tail) = self.instructions.split_at(end);
+        let [
+            InstructionFact {
+                action: Action::Push(src),
+                ..
+            },
+            InstructionFact {
+                action: Action::Pop(dst),
+                ..
+            },
+            InstructionFact {
+                action: Action::Result(result),
+                ..
+            },
+            InstructionFact {
+                action: Action::CheckReturn,
+                ..
+            },
+            InstructionFact {
+                action: Action::Return,
+                ..
+            },
+            ..,
+        ] = tail
+        else {
+            return None;
+        };
+        if dst != result {
+            return None;
+        }
+        for f in expr {
+            match f.action {
+                Action::Define(v)
+                    if matches!(
+                        self.value(v)?.origin,
+                        ValueOrigin::Argument(0)
+                            | ValueOrigin::Integer(_)
+                            | ValueOrigin::NumberBits(_)
+                            | ValueOrigin::Move(_)
+                    ) => {}
+                Action::Compute(s)
+                    if matches!(
+                        self.operation_site(s)?.kind,
+                        Operation::Named(_)
+                            | Operation::Add
+                            | Operation::Sub
+                            | Operation::Mul
+                            | Operation::Div
+                    ) => {}
+                _ => return None,
+            }
+        }
+        Some((expr, *src))
+    }
+}

@@ -10,7 +10,7 @@ entry:
   %count = alloca i32
   store i32 0, ptr %count\n",
     );
-    for r in 0..p.regs.len() {
+    for r in 0..p.width {
         let slot = offset_of!(Frame, values) + 8 * r;
         let tag = offset_of!(Frame, tags) + r;
         writeln!(
@@ -103,6 +103,24 @@ safe{i}_{r}:"
                 .unwrap();
                 d
             }
+            Inst::Rem(d, key, divisor) => {
+                writeln!(
+                    s,
+                    "  %k{i} = load double, ptr %v{key}
+  %bits{i} = bitcast double %k{i} to i64
+  %positive{i} = icmp sge i64 %bits{i}, 0
+  %n{i} = call i32 @llvm.fptosi.sat.i32.f64(double %k{i})
+  %back{i} = sitofp i32 %n{i} to double
+  %exact{i} = fcmp oeq double %back{i}, %k{i}
+  %valid{i} = and i1 %positive{i}, %exact{i}
+  br i1 %valid{i}, label %mod{i}, label %fail
+mod{i}:
+  %rem{i} = urem i32 %n{i}, {divisor}
+  %out{i} = sitofp i32 %rem{i} to double"
+                )
+                .unwrap();
+                d
+            }
             Inst::Index(d, v, key) => {
                 let (data, len, last) = view_offsets(v);
                 let kind = p.arrays[v as usize].1;
@@ -110,7 +128,7 @@ safe{i}_{r}:"
                     Kind::U8 => "i8",
                     Kind::I32 => "i32",
                     Kind::F32 => "float",
-                    Kind::F64 | Kind::Records(_) => "double",
+                    Kind::F64 | Kind::Records(_) | Kind::Column(_) => "double",
                 };
                 // Plain fptosi would yield poison for NaN or out-of-range values.
                 writeln!(

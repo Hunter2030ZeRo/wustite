@@ -45,6 +45,8 @@ Do not persist IDs across recompilation.
 | region_blocks / region_instructions | Borrowed slices with no copying |
 | exits(id) | Edges reaching an in-function block outside the selected region |
 | operation_site / value | Static operands and register definitions |
+| unary_call(id) | Callee push, argument and result of a single balanced call in a loop |
+| leaf_expression() | Straight-line expression and source of the first ordinary return |
 | storage_bytes() | Map header and retained table contents, excluding allocator and runtime overhead |
 
 A branch region is the decision block. Its arms can contain loops or other
@@ -75,6 +77,26 @@ arm containing property access. The interpreter executes that arm on a
 guard miss. Whole-loop compilation checks both arms and permits internal
 forward jumps to verified instruction boundaries. Recording and guard
 counters belong to the runtime and never change a static fact.
+
+## Calling convention and leaf expressions
+
+Push, pop, one-argument call, return accumulator, return check and return
+occupy existing instruction records. Global-object lookups retain the binding
+index. Remainder is a binary operation with a guarded Number candidate.
+The verifier checks stack operand registers. Integer recording still stops
+at stack operations and calls. All of these effects remain barriers to
+ordinary local propagation.
+
+The Number planner queries the caller and callee maps only for candidate
+calls. The caller query pairs three ordered pushes (receiver, function and
+argument) with one call and an immediate result pop. It rejects control
+transfers inside the body. The callee query accepts a restricted expression
+over argument zero, constants, moves, named reads and arithmetic followed
+by a balanced return. Neither query decodes bytecode again or adds a
+per-instruction side table. The compiler separately checks the code kind,
+limits, argument representation and field descriptors. A runtime guard
+keeps an Rc to the immutable callee map and rechecks its identity before
+every batch. No GC-managed function or object is retained by the plan.
 
 ## Cost and scope
 

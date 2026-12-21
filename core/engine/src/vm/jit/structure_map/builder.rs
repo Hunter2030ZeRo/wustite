@@ -187,17 +187,24 @@ impl StructureMap {
                         Operation::Element
                             | Operation::Named(_)
                             | Operation::Length(_)
+                            | Operation::Rem
                             | Operation::Mul
                             | Operation::Div
                     ) {
                         total[2] += 1;
                     }
                 }
-                Action::Call => {
+                Action::Call | Action::CallOne => {
                     total[1] += 1;
                     total[2] += 1;
                 }
-                Action::Jump(_) | Action::Opaque => total[2] += 1,
+                Action::Jump(_)
+                | Action::Opaque
+                | Action::Push(_)
+                | Action::Pop(_)
+                | Action::Result(_)
+                | Action::Return
+                | Action::CheckReturn => total[2] += 1,
                 Action::Define(id)
                     if !matches!(
                         self.values[id.0 as usize].origin,

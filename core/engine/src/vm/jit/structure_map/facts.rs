@@ -56,6 +56,8 @@ pub enum ValueOrigin {
     Primitive,
     /// Binding table index. Resolution can have observable effects.
     Binding(u32),
+    /// Global-object lookup. Must validate the environment and descriptor.
+    Global(u32),
     /// Positional argument index.
     Argument(u32),
     /// Copy of a register, possibly with a known reaching definition.
@@ -88,6 +90,8 @@ pub enum Operation {
     Mul,
     /// Number or BigInt division.
     Div,
+    /// JavaScript remainder. Integral specializations require guards.
+    Rem,
     /// Read a named property using the bytecode inline cache index.
     Named(u32),
     /// Specialized length lookup.
@@ -134,7 +138,19 @@ pub enum Action {
     Count,
     /// Unconditional jump.
     Jump(u32),
-    /// Explicit call or construction.
+    /// Push a VM register onto the operand stack.
+    Push(u32),
+    /// Pop the top operand into this register.
+    Pop(u32),
+    /// Call with one explicit positional argument.
+    CallOne,
+    /// Set the function return accumulator from this register.
+    Result(u32),
+    /// Check for a legal function return.
+    CheckReturn,
+    /// End the current function.
+    Return,
+    /// Other explicit call or construction.
     Call,
     /// Unmodeled effects, including property access and unsupported branches.
     Opaque,
@@ -191,7 +207,9 @@ impl Facts {
                     Operation::Named(_) | Operation::Length(_) | Operation::Element => {
                         Fact::Unknown
                     }
-                    Operation::Mul | Operation::Div => Fact::Guardable(SlotType::Number),
+                    Operation::Mul | Operation::Div | Operation::Rem => {
+                        Fact::Guardable(SlotType::Number)
+                    }
                     _ => Fact::Guardable(SlotType::Int32),
                 },
             )
@@ -244,6 +262,18 @@ impl Facts {
                 V::NumberBits(f64::NEG_INFINITY.to_bits()),
                 Fact::Proven(T::Number),
             ),
+            I::GetNameGlobal {
+                dst, binding_index, ..
+            } => (dst, V::Global(binding_index.into()), Fact::Unknown),
+            I::Mod { dst, lhs, rhs } => {
+                return self.compute(pc, O::Rem, lhs.into(), Some(rhs.into()), Some(dst.into()));
+            }
+            I::PushFromRegister { src } => return Action::Push(src.into()),
+            I::PopIntoRegister { dst } => return Action::Pop(dst.into()),
+            I::SetAccumulator { src } => return Action::Result(src.into()),
+            I::CheckReturn => return Action::CheckReturn,
+            I::Return => return Action::Return,
+            I::Call { argument_count } if u32::from(argument_count) == 1 => return Action::CallOne,
             I::Mul { dst, lhs, rhs } => {
                 return self.compute(pc, O::Mul, lhs.into(), Some(rhs.into()), Some(dst.into()));
             }
@@ -379,7 +409,10 @@ impl Facts {
                 |r: u32| defs[r as usize].filter(|id| self.values[id.0 as usize].pc >= floor);
             let write = match fact.action {
                 Action::Define(id) => {
-                    if matches!(self.values[id.0 as usize].origin, ValueOrigin::Binding(_)) {
+                    if matches!(
+                        self.values[id.0 as usize].origin,
+                        ValueOrigin::Binding(_) | ValueOrigin::Global(_)
+                    ) {
                         floor = fact.pc;
                     } else if let ValueOrigin::Move(mut src) = self.values[id.0 as usize].origin {
                         src.value = read(src.register);
@@ -411,7 +444,14 @@ impl Facts {
                     }
                     site.output
                 }
-                Action::Opaque | Action::Call => {
+                Action::Opaque
+                | Action::Call
+                | Action::CallOne
+                | Action::Return
+                | Action::Result(_)
+                | Action::CheckReturn
+                | Action::Push(_)
+                | Action::Pop(_) => {
                     floor = fact.pc + 1;
                     None
                 }

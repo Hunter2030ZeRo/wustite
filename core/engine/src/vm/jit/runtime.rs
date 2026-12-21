@@ -76,6 +76,8 @@ pub struct LoopStats {
     pub number_compilations: u32,
     /// Completed iterations in Number regions, also included in per-tier iterations.
     pub number_iterations: u64,
+    /// Straight-line calls folded into a Number plan at this site.
+    pub inlined_calls: u32,
     /// Number of interference graphs built, at most one per tier 1 plan.
     pub color_attempts: u32,
     /// Replacements that reduced the estimated loop-body scratch accesses.

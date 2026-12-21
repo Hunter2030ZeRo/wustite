@@ -48,7 +48,17 @@ impl Recording {
         let Some(f) = frame.code_block.structure_map().instruction_fact(pc) else {
             return false;
         };
-        if matches!(f.action, Action::Call | Action::Opaque) {
+        if matches!(
+            f.action,
+            Action::Call
+                | Action::CallOne
+                | Action::Opaque
+                | Action::Push(_)
+                | Action::Pop(_)
+                | Action::Result(_)
+                | Action::Return
+                | Action::CheckReturn
+        ) {
             return false;
         }
         self.path.push((pc, next));
