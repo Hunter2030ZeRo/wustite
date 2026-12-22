@@ -250,6 +250,10 @@ name = "trace_region"
 required-features = ["structure-map"]
 
 [[example]]
+name = "jit_library"
+required-features = ["snakedance"]
+
+[[example]]
 name = "inferno_aot"
 required-features = ["inferno-aot"]
 

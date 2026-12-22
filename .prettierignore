@@ -16,3 +16,4 @@ flake.lock
 
 # Assets that should not be checked.
 benches/scripts/v8-benches
+core/engine/tests/assets/simple-statistics/simple-statistics.min.js
