@@ -1147,6 +1147,10 @@ impl<'a> Kernel<'a> {
 const VIEW_BASE: [u8; VIEWS] = [9, 10, 11, 6];
 
 fn generate(kernel: &Kernel<'_>) -> Option<Image> {
+    generate_with_prefix(kernel, &[])
+}
+
+fn generate_with_prefix(kernel: &Kernel<'_>, prefix: &[u8]) -> Option<Image> {
     debug_assert!(kernel.slots <= kernel.width && kernel.width <= N);
     let mut writer = Writer(Vec::with_capacity(256 + kernel.ops.len() * 24));
     let mut labels = [0; MAX_OPS + 2];
@@ -1154,6 +1158,7 @@ fn generate(kernel: &Kernel<'_>) -> Option<Image> {
     let mut fail = Vec::new();
     let mut done = None;
     writer.0.extend([0xf3, 0x0f, 0x1e, 0xfa, 0x31, 0xc9]); // endbr64, xor ecx,ecx
+    writer.0.extend_from_slice(prefix);
     for r in 0..kernel.slots {
         writer.scalar(0x10, r as u8, offset_of!(Frame, values) + 8 * r);
     }

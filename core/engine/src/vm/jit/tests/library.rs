@@ -187,3 +187,35 @@ fn math_specialization_requires_original_methods_and_literal_two() {
     assert_eq!(call(ctx, &f, data), 7168.);
     assert_eq!(stats(&f).inlined_calls, 0);
 }
+
+#[cfg(feature = "jit-inferno")]
+#[test]
+fn reductions_cross_batch_boundaries() {
+    let ctx = &mut library();
+    for name in [
+        "sum",
+        "sumSimple",
+        "min",
+        "max",
+        "rootMeanSquare",
+        "product",
+    ] {
+        let f = function(ctx, &format!("ss.{name}"));
+        for src in [
+            "Float64Array.from({length:65539},(_,i)=>((i*71)%63-31)/9)",
+            "Float64Array.from({length:65537},(_,i)=>[1e16,1,-1e16,-0,0,9][i%6])",
+            "Float64Array.from({length:1025},(_,i)=>i===300?NaN:-0)",
+        ] {
+            let data = eval(ctx, src);
+            ctx.runtime_limits_mut().set_loop_iteration_limit(100_000);
+            let expected = call(ctx, &f, data.clone());
+            ctx.runtime_limits_mut().set_loop_iteration_limit(u64::MAX);
+            let got = call(ctx, &f, data);
+            assert!(
+                got.to_bits() == expected.to_bits() || got.is_nan() && expected.is_nan(),
+                "{name}: {src}"
+            );
+        }
+        assert!(stats(&f).number_iterations > 130_000, "{name}");
+    }
+}

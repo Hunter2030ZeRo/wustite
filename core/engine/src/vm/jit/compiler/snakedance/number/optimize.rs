@@ -2,6 +2,9 @@
 //! instructions, local tag proofs, and machine register placement change.
 use super::{Checks, Executable, Image, Inst, Kernel, N, NUMBER_NAME, Plan, generate};
 
+#[cfg(feature = "jit-inferno")]
+mod reduction;
+
 impl Executable {
     pub(super) fn upper(plan: &Plan, tier: usize) -> Option<Self> {
         let kernel = Kernel::baseline(plan);
@@ -138,6 +141,7 @@ fn hoist(width: usize, ops: &mut [Inst]) -> Vec<Inst> {
 
 #[cfg(feature = "jit-inferno")]
 pub(super) fn inferno(kernel: Kernel<'_>) -> Option<Image> {
+    let prefix = reduction::prefix(kernel).unwrap_or_default();
     let joins = joins(kernel.ops);
     let mut ops = kernel.ops.to_vec();
     let checks = reduce_checks(kernel, &mut ops, joins);
@@ -201,14 +205,17 @@ pub(super) fn inferno(kernel: Kernel<'_>) -> Option<Image> {
             _ => eax.filter(|s| *s != d),
         };
     }
-    generate(&Kernel {
-        ops: &ops,
-        checks: &checks,
-        prelude: &prelude,
-        cache_views: true,
-        reuse_index,
-        ..kernel
-    })
+    super::generate_with_prefix(
+        &Kernel {
+            ops: &ops,
+            checks: &checks,
+            prelude: &prelude,
+            cache_views: true,
+            reuse_index,
+            ..kernel
+        },
+        &prefix,
+    )
 }
 
 #[cfg(all(test, feature = "jit-inferno"))]
