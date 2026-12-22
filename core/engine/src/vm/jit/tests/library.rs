@@ -254,3 +254,26 @@ fn covariance_and_unequal_views() {
     );
     assert_eq!(eval(ctx, "dot(xs,ys)"), expected);
 }
+
+#[test]
+fn pair_projection_rechecks_shapes_and_accessors() {
+    let ctx = &mut Context::default();
+    eval(
+        ctx,
+        "let rows=Array.from({length:2048},(_,i)=>i%2 ? {price:2,count:3} : {count:4,price:3});
+        function total(a){let s=0;for(let i=0;i<a.length;i++)s+=a[i].price*a[i].count;return s}",
+    );
+    let f = function(ctx, "total");
+    assert_eq!(eval(ctx, "total(rows)").as_number(), Some(18432.));
+    assert!(stats(&f).number_iterations > 1900);
+    assert_eq!(
+        eval(
+            ctx,
+            "rows[1]=Object.create({count:7}); rows[1].price=1; total(rows)"
+        )
+        .as_number(),
+        Some(18433.)
+    );
+    assert_eq!(eval(ctx,"let hits=0; Object.defineProperty(rows[1301],'count',{get(){hits++;return 8}}); total(rows)").as_number(), Some(18443.));
+    assert_eq!(eval(ctx, "hits").as_number(), Some(1.));
+}

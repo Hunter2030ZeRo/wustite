@@ -899,6 +899,42 @@ impl NumberCode {
             return self.run_views(ctx, frame, view_index + 1);
         }
         let base = ctx.vm.get_register(self.plan.regs[slot as usize]);
+        let column = |kind| match kind {
+            Kind::Records(key) => Some(key),
+            Kind::Column(ic) => Some(Key::Callee(ic)),
+            _ => None,
+        };
+        if let Some(key) = column(view_kind) {
+            let obj = base.as_object()?;
+            let key = key.resolve(ctx, self.plan.guard.as_ref())?;
+            if !obj.is_array() {
+                return None;
+            }
+            let a = obj.try_borrow().ok()?;
+            let IndexedProperties::DenseElement(rows) = &a.properties().indexed_properties else {
+                return None;
+            };
+            if rows.len() > LIMIT as usize {
+                return None;
+            }
+            let mut run_columns = |columns: &[Vec<f64>]| {
+                for (view, values) in frame.views[view_index..].iter_mut().zip(columns) {
+                    *view = View {
+                        data: values.as_ptr().cast(),
+                        len: values.len() as u64,
+                    };
+                }
+                self.run_views(ctx, frame, view_index + columns.len())
+            };
+            if let Some(&(other, kind)) = self.plan.arrays.get(view_index + 1)
+                && other == slot
+                && let Some(second) = column(kind)
+            {
+                let second = second.resolve(ctx, self.plan.guard.as_ref())?;
+                return run_columns(&inline::project(rows, &[key, second])?);
+            }
+            return run_columns(&inline::project(rows, &[key])?);
+        }
         let mut run = |data: *const u8, len: usize| {
             frame.views[view_index] = View {
                 data,
@@ -919,26 +955,6 @@ impl NumberCode {
             };
         }
         let obj = base.as_object()?;
-        if matches!(view_kind, Kind::Records(_) | Kind::Column(_)) {
-            let key = match view_kind {
-                Kind::Records(key) => key,
-                Kind::Column(ic) => Key::Callee(ic),
-                _ => unreachable!(),
-            }
-            .resolve(ctx, self.plan.guard.as_ref())?;
-            if !obj.is_array() {
-                return None;
-            }
-            let a = obj.try_borrow().ok()?;
-            let IndexedProperties::DenseElement(rows) = &a.properties().indexed_properties else {
-                return None;
-            };
-            if rows.len() > LIMIT as usize {
-                return None;
-            }
-            let values = inline::project(rows, &key)?;
-            return run(values.as_ptr().cast(), values.len());
-        }
         if kind(base)? != view_kind {
             return None;
         }

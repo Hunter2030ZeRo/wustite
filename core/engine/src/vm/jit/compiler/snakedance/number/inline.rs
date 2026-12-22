@@ -28,43 +28,54 @@ impl Key {
     }
 }
 
-// Only shared shapes are immutable. The rows remain rooted by the borrowed
-// array, and no JS runs during this scan. Discard the cache after each view.
-pub(super) fn project(rows: &[JsValue], key: &PropertyKey) -> Option<Vec<f64>> {
-    let mut slots = [(0usize, 0u32); crate::vm::inline_cache::PIC_CAPACITY];
+// Resolve adjacent columns together while each row is borrowed. Only
+// shared shapes are immutable. Rows stay rooted by the array, no JS runs
+// here, and neither pointers nor shape identities survive the batch.
+pub(super) fn project<const C: usize>(
+    rows: &[JsValue],
+    keys: &[PropertyKey; C],
+) -> Option<[Vec<f64>; C]> {
+    let mut slots = [(0usize, [0u32; C]); crate::vm::inline_cache::PIC_CAPACITY];
     let mut used = 0;
     let mut replace = 0;
-    let mut values = Vec::with_capacity(rows.len());
+    let mut values = std::array::from_fn::<_, C, _>(|_| Vec::with_capacity(rows.len()));
+    let named = keys.iter().all(|k| matches!(k, PropertyKey::String(_)));
     for row in rows {
         let o = row.as_object()?;
-        if o.is_ordinary() && matches!(key, PropertyKey::String(_)) {
+        if named && o.is_ordinary() {
             let obj = o.try_borrow().ok()?;
             let shape = obj.shape();
             let id = shape.to_addr_usize();
             let cached = slots[..used]
                 .iter()
-                .find_map(|&(shape, index)| (id == shape).then_some(index));
-            let index = if let Some(idx) = cached {
-                Some(idx)
-            } else if let Some(slot) = shape.lookup(key) {
-                if slot.attributes.is_accessor_descriptor() {
-                    return None;
+                .find_map(|&(shape, indices)| (id == shape).then_some(indices));
+            let indices = cached.or_else(|| {
+                let mut indices = [0; C];
+                for (index, key) in indices.iter_mut().zip(keys) {
+                    let slot = shape.lookup(key)?;
+                    if slot.attributes.is_accessor_descriptor() {
+                        return None;
+                    }
+                    *index = slot.index;
                 }
                 if shape.is_shared() {
-                    slots[replace] = (id, slot.index);
+                    slots[replace] = (id, indices);
                     used = (used + 1).min(slots.len());
                     replace = (replace + 1) % slots.len();
                 }
-                Some(slot.index)
-            } else {
-                None
-            };
-            if let Some(idx) = index {
-                values.push(obj.properties().storage.get(idx as usize)?.as_number()?);
+                Some(indices)
+            });
+            if let Some(indices) = indices {
+                let storage = &obj.properties().storage;
+                for (column, index) in values.iter_mut().zip(indices) {
+                    column.push(storage.get(index as usize)?.as_number()?);
+                }
                 continue;
             }
         }
-        values.push(field(row, key)?);
+        for (column, key) in values.iter_mut().zip(keys) {
+            column.push(field(row, key)?);
+        }
     }
     Some(values)
 }

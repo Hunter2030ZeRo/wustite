@@ -25,6 +25,7 @@ struct Condition {
 #[derive(Clone, Copy)]
 enum Value {
     Number(Id),
+    Row(Id),
     Index,
     Name,
     Boolean(bool),
@@ -71,10 +72,12 @@ impl Reduction {
     fn read(kernel: Kernel<'_>) -> Option<Self> {
         if kernel.slots != kernel.width
             || kernel.arrays.len() > VIEW_BASE.len()
-            || kernel
-                .arrays
-                .iter()
-                .any(|&(_, kind)| !matches!(kind, Kind::F64 | Kind::I32 | Kind::F32))
+            || kernel.arrays.iter().any(|&(_, kind)| {
+                !matches!(
+                    kind,
+                    Kind::F64 | Kind::I32 | Kind::F32 | Kind::Records(_) | Kind::Column(_)
+                )
+            })
         {
             return None;
         }
@@ -151,7 +154,7 @@ impl Reduction {
         (!graph.phis.is_empty()).then_some(graph)
     }
 
-    fn define(&mut self, expr: Expr) -> Value {
+    fn define(&mut self, expr: Expr) -> Id {
         let id = self
             .nodes
             .iter()
@@ -160,7 +163,7 @@ impl Reduction {
                 self.nodes.push(expr);
                 self.nodes.len() - 1
             });
-        Value::Number(N + id)
+        N + id
     }
 
     fn number(&mut self, v: Value) -> Option<Id> {
@@ -194,8 +197,19 @@ impl Reduction {
                     v
                 }
                 Inst::Index(_, view, key) if matches!(get(key), Value::Index) => {
-                    k.arrays.get(view as usize)?;
-                    self.define(Expr::Element(view))
+                    let kind = k.arrays.get(view as usize)?.1;
+                    let id = self.define(Expr::Element(view));
+                    match kind {
+                        // The checked final iteration must refresh last[view]
+                        // for any row object visible to the VM at the poll.
+                        Kind::Records(_) if self.condition.is_some() => return None,
+                        Kind::Records(_) => Value::Row(id),
+                        _ => Value::Number(id),
+                    }
+                }
+                Inst::Project(_, s) => {
+                    let Value::Row(id) = get(s) else { return None };
+                    Value::Number(id)
                 }
                 Inst::Intrinsic(..) | Inst::Set(..) => Value::Opaque,
                 Inst::NumberLiteral(_) => Value::Name,
@@ -210,12 +224,12 @@ impl Reduction {
                 }
                 Inst::Abs(_, s) => {
                     let a = self.number(get(s))?;
-                    self.define(Expr::Abs(a))
+                    Value::Number(self.define(Expr::Abs(a)))
                 }
                 Inst::Math(kind @ (O::Add | O::Sub | O::Mul), _, a, b) => {
                     let lhs = self.number(get(a))?;
                     let rhs = self.number(get(b))?;
-                    self.define(Expr::Binary(kind, lhs, rhs))
+                    Value::Number(self.define(Expr::Binary(kind, lhs, rhs)))
                 }
                 Inst::Compare(kind, _, a, b) => {
                     let (a, b, equal) = match kind {
