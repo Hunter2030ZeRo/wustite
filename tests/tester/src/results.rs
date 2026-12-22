@@ -8,6 +8,7 @@ use std::{
     env, fs,
     io::{BufReader, BufWriter},
     path::Path,
+    process::Command,
 };
 
 /// Structure to store full result information.
@@ -158,13 +159,20 @@ pub(crate) fn write_json(
     Ok(())
 }
 
-/// Gets the commit OID of the test262 submodule.
+/// Record the revision actually tested, including detached and packed checkouts.
 fn get_test262_commit(test262_path: &Path) -> Result<Box<str>> {
-    let main_head_path = test262_path.join(".git/refs/heads/main");
-    let mut commit_id = fs::read_to_string(main_head_path)?;
-    // Remove newline.
-    commit_id.pop();
-    Ok(commit_id.into_boxed_str())
+    let output = Command::new("git")
+        .current_dir(test262_path)
+        .args(["--git-dir=.git", "rev-parse", "--verify", "HEAD"])
+        .output()
+        .wrap_err("could not run git in the Test262 checkout")?;
+    if !output.status.success() {
+        color_eyre::eyre::bail!(
+            "could not resolve Test262 HEAD: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(std::str::from_utf8(&output.stdout)?.trim().into())
 }
 
 /// Compares the results of two test suite runs.

@@ -20,12 +20,16 @@ jobs:
     name: Update Test262 Results
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    env:
+      # Forks keep results in Actions. Only Boa publishes to boa-dev/data.
+      PUBLISH_RESULTS: ${{ github.repository == 'boa-dev/boa' && secrets.DATA_PAT != '' }}
     steps:
       # Checkout the main repository
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: boa
+          persist-credentials: false
 
       # Install Rust toolchain
       - name: Install Rust toolchain
@@ -39,6 +43,7 @@ jobs:
 
       # Checkout the `data` repository
       - name: Checkout the data repo
+        if: env.PUBLISH_RESULTS == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: boa-dev/data
@@ -49,10 +54,21 @@ jobs:
       - name: Run the test262 test suite
         run: |
           cd boa
-          cargo run --release --bin boa_tester -- run -v -o ../data/test262
+          mkdir -p ../data/test262
+          cargo run --locked --release --bin boa_tester -- run -v -o ../data/test262
+
+      - name: Upload Test262 results
+        if: env.PUBLISH_RESULTS != 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test262-results
+          path: data/test262
+          if-no-files-found: error
+          retention-days: 7
 
       # Commit and push results back to the `data` repo
       - name: Commit results
+        if: env.PUBLISH_RESULTS == 'true'
         run: |
           cd data
           git config user.name "GitHub Actions"
@@ -60,6 +76,7 @@ jobs:
           git add test262
           git commit -m "Update Test262 results ( ${{ github.ref_name }} )"
       - name: Push changes
+        if: env.PUBLISH_RESULTS == 'true'
         uses: ad-m/github-push-action@881a6320fdb16eb5318c5054f31c218aec2b324c # master
         with:
             # cannot use secrets.GITHUB_TOKEN since it only gives you

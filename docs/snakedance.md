@@ -4,12 +4,12 @@ This experimental path targets Linux x86-64 with the SysV ABI. Other targets
 keep the interpreter. All tiers are opt-in. The default build keeps the
 original bytecode format and does not store loop metadata.
 
-| Cargo feature on boa_engine | Highest available tier |
-| --- | --- |
-| structure-map | Interpreter with static analysis and inspection APIs |
-| snakedance | Direct x86-64 emission |
-| jit or jit-cranelift | Cranelift |
-| jit-llvm | LLVM O2 and MCJIT via the system libLLVM.so |
+| Cargo feature on boa_engine | Highest available tier                               |
+| --------------------------- | ---------------------------------------------------- |
+| structure-map               | Interpreter with static analysis and inspection APIs |
+| snakedance                  | Direct x86-64 emission                               |
+| jit or jit-cranelift        | Cranelift                                            |
+| jit-llvm                    | LLVM O2 and MCJIT via the system libLLVM.so          |
 
 LLVM requires a linkable shared library with the LLVM C API. The prototype
 was exercised with LLVM 23.1.7. The SnakeDance-only build requires neither
@@ -51,23 +51,23 @@ one and XMM15 is scratch. Each region can reference up to four indexed
 views and eight invariant property loads. The loop must fit the same
 bytecode budget as the integer path.
 
-* Number constants retain their IEEE bits. Addition, subtraction, increment,
+- Number constants retain their IEEE bits. Addition, subtraction, increment,
   decrement, multiplication and division require numeric inputs. Relational
   branches check ordered comparisons, including the unordered NaN case.
   Unsupported conversions, string addition and BigInt stay interpreted.
-* For a stable receiver, resolve numeric data properties anew before each
+- For a stable receiver, resolve numeric data properties anew before each
   batch. Follow at most 16 prototype links through ordinary objects or
   arrays. Stop on accessors, exotic receivers or a missing property.
   String length counts UTF-16 code units. A global declarative lookup can
   be elided only if the register already holds the same value and the
   current environment rules out dynamic lookup.
-* Dense i32 and f64 arrays and private, attached Float32Array, Float64Array,
+- Dense i32 and f64 arrays and private, attached Float32Array, Float64Array,
   Int32Array, Uint8Array and Uint8ClampedArray views are borrowed through
   the native call. Typed arrays use an explicit loop bound in the examples.
   Every index must be an exact nonnegative signed i32 below the current
   view length. The emitter checks this before the load. Sparse arrays,
   shared buffers, out-of-range views and unsupported storage fall back.
-* A dense boxed array can be unpacked into a temporary number vector.
+- A dense boxed array can be unpacked into a temporary number vector.
   For an adjacent element lookup and named field lookup in the same basic
   block, project read-only numeric fields such as rows[i].price into
   this vector. Both paths cap the snapshot at 65,536 entries and may cost
@@ -209,11 +209,11 @@ The only native argument is a pointer to 32 private i32 slots. Native code
 cannot call JavaScript, allocate GC objects or hold VM pointers. The returned
 integer controls writeback.
 
-| Return value | VM action |
-| --- | --- |
-| -1 | Discard the batch, disable this site, resume at the entry |
-| 0 through 65535 | Commit values and iteration count, jump to fallthrough |
-| 65536 | Commit values and iteration count, resume at the entry |
+| Return value    | VM action                                                 |
+| --------------- | --------------------------------------------------------- |
+| -1              | Discard the batch, disable this site, resume at the entry |
+| 0 through 65535 | Commit values and iteration count, jump to fallthrough    |
+| 65536           | Commit values and iteration count, resume at the entry    |
 
 For a guard miss the low 17 bits encode completed iterations and the
 upper bits encode one plus the index in the plan's side exit table.
@@ -262,7 +262,6 @@ do
     cargo run --locked --release -p boa_engine --features "$features" --example trace_region
 done
 ```
-
 
 ## JavaScript workload benchmark
 

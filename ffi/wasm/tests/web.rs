@@ -4,15 +4,9 @@
     any(target_arch = "wasm32", target_arch = "wasm64"),
     target_os = "unknown"
 ))]
-#![cfg_attr(
-    all(
-        any(target_arch = "wasm32", target_arch = "wasm64"),
-        target_os = "unknown"
-    ),
-    expect(
-        unused_crate_dependencies,
-        reason = "https://github.com/rust-lang/rust/issues/95513"
-    )
+#![allow(
+    unused_crate_dependencies,
+    reason = "https://github.com/rust-lang/rust/issues/95513"
 )]
 #![allow(missing_docs)]
 

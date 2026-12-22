@@ -129,7 +129,7 @@ pub struct LoopStats {
     pub color_attempts: u32,
     /// Replacements that reduced the estimated loop-body scratch accesses.
     pub color_upgrades: u32,
-    /// Total coloring and re-emission time, also included in `compile_ns`[0].
+    /// Total coloring and re-emission time, also included in `compile_ns[0]`.
     pub color_ns: u128,
     /// Latest plan's forecast horizon, capped at the Cranelift boundary.
     pub color_window: u64,

@@ -40,19 +40,19 @@ All ranges are half-open. PC means byte offset, while an ID indexes a table.
 The same bytecode can produce a different map after a compiler change.
 Do not persist IDs across recompilation.
 
-| Query | Meaning |
-| --- | --- |
-| instruction_fact(pc) | Exact opcode boundary, with no entry for an operand byte |
-| block_by_pc(pc) | Block containing this byte |
-| successors / predecessors | Directed edges, retaining parallel table entries |
-| regions_by_entry_pc(pc) | Every loop or conditional block beginning here |
-| loop_by_tail(pc) | Binary search on the ordered backedges used by dispatch |
-| region_blocks / region_instructions | Borrowed slices with no copying |
-| exits(id) | Edges reaching an in-function block outside the selected region |
-| operation_site / value | Static operands and register definitions |
-| unary_call(id) | Callee push, argument and result of a single balanced call in a loop |
-| leaf_expression() | Straight-line expression and source of the first ordinary return |
-| storage_bytes() | Map header and retained table contents, excluding allocator and runtime overhead |
+| Query                               | Meaning                                                                          |
+| ----------------------------------- | -------------------------------------------------------------------------------- |
+| instruction_fact(pc)                | Exact opcode boundary, with no entry for an operand byte                         |
+| block_by_pc(pc)                     | Block containing this byte                                                       |
+| successors / predecessors           | Directed edges, retaining parallel table entries                                 |
+| regions_by_entry_pc(pc)             | Every loop or conditional block beginning here                                   |
+| loop_by_tail(pc)                    | Binary search on the ordered backedges used by dispatch                          |
+| region_blocks / region_instructions | Borrowed slices with no copying                                                  |
+| exits(id)                           | Edges reaching an in-function block outside the selected region                  |
+| operation_site / value              | Static operands and register definitions                                         |
+| unary_call(id)                      | Callee push, argument and result of a single balanced call in a loop             |
+| leaf_expression()                   | Straight-line expression and source of the first ordinary return                 |
+| storage_bytes()                     | Map header and retained table contents, excluding allocator and runtime overhead |
 
 A branch region is the decision block. Its arms can contain loops or other
 branches. A loop region spans the emitted byte range through the closing
@@ -155,12 +155,12 @@ used to elide runtime guards without a new proof.
 
 One Linux x86-64 release executable supports four modes with jit-map-bench.
 
-| WUSTITE_MAP | Analysis | Admission |
-| --- | --- | --- |
-| direct | Temporary local decoding on each request | Hit 33 |
-| eager | Full inspection map during byte compilation | Hit 33 |
-| selective | Lazy region facts with branch reuse | Hit 33 |
-| adaptive | Same selective analysis | Cost forecast with fallback |
+| WUSTITE_MAP | Analysis                                    | Admission                   |
+| ----------- | ------------------------------------------- | --------------------------- |
+| direct      | Temporary local decoding on each request    | Hit 33                      |
+| eager       | Full inspection map during byte compilation | Hit 33                      |
+| selective   | Lazy region facts with branch reuse         | Hit 33                      |
+| adaptive    | Same selective analysis                     | Cost forecast with fallback |
 
 All four share the new lowered plans. Comparing selective with adaptive
 isolates admission. Comparing eager with adaptive combines construction
