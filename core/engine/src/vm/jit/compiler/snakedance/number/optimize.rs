@@ -168,16 +168,25 @@ fn inferno(kernel: Kernel<'_>) -> Option<Image> {
             _ => None,
         };
         // EAX can carry a proven exact nonnegative key to the next view.
-        // Each view still has its own length check. U8 loads clobber EAX.
+        // Each view still has its own length check. Narrow and unsigned integer loads clobber EAX.
         eax = match *op {
             Inst::Index(_, view, key) => {
                 if eax == Some(key) {
                     reuse_index |= 1 << i;
                 }
-                (key != d && kernel.arrays[view as usize].1 != super::Kind::U8).then_some(key)
+                (key != d
+                    && matches!(
+                        kernel.arrays[view as usize].1,
+                        super::Kind::F64
+                            | super::Kind::F32
+                            | super::Kind::I32
+                            | super::Kind::Records(_)
+                            | super::Kind::Column(_)
+                    ))
+                .then_some(key)
             }
             Inst::Rem(_, _, k) => (k as u32).is_power_of_two().then_some(d),
-            Inst::Set(..) => None, // movabs
+            Inst::Set(..) | Inst::Math(super::O::Rem, ..) => None,
             Inst::Math(kind, ..) if kind.is_numeric_transform() => None,
             _ => eax.filter(|s| *s != d),
         };

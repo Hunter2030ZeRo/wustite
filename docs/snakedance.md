@@ -69,7 +69,8 @@ bytecode budget as the integer path.
   be elided only if the register already holds the same value and the
   current environment rules out dynamic lookup.
 - Dense i32 and f64 arrays and private, attached Float32Array, Float64Array,
-  Int32Array, Uint8Array and Uint8ClampedArray views are borrowed through
+  Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array,
+  Int32Array and Uint32Array views are borrowed through
   the native call. Typed arrays use an explicit loop bound in the examples.
   Every index must be an exact nonnegative signed i32 below the current
   view length. The emitter checks this before the load. Sparse arrays,
@@ -97,8 +98,11 @@ changes on promotion. The benchmark pin disables Number promotion.
 A Number region can inline one unconditional ordinary call per iteration.
 For example, a loop may accumulate `f(i)`, `f(rows[i])` or
 `f(rows[i % 4])`, where `f` returns `x * 1.25 - 2` or `o.x + o.y`.
-Remainder requires a positive constant i32 divisor and a nonnegative exact
-i32 dividend, excluding negative zero. Other inputs replay in the interpreter.
+A positive constant i32 divisor uses a fast remainder path with a nonnegative
+exact i32 dividend, excluding negative zero. For variable divisors and other
+constants the compiler accepts signed i32 values, rejects a zero divisor,
+uses wide division to avoid the signed overflow trap and restores the sign
+of a zero remainder. Other inputs replay in the interpreter.
 All three Number emitters use the same expanded plan.
 
 The call target must be invariant in a register or available via a guarded
@@ -233,7 +237,7 @@ use the general control-flow emitter.
 For Number loops Inferno reuses identical arithmetic without changing the
 order of operands. It keeps view addresses in volatile registers for one
 batch and can reuse an exact index across loads. Each load still checks
-the length of its own view. A byte load clobbers the converted index.
+the length of its own view. Narrow integer and Uint32 loads clobber the converted index.
 Neither optimizer reassociates floating-point expressions or assumes
 that signed zero and NaN are absent.
 

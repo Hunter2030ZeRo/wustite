@@ -981,3 +981,44 @@ fn number_bitwise_promotions_reuse_frozen_map() {
         ]
     );
 }
+
+#[test]
+fn signed_and_unsigned_views_preserve_offset_and_extension() {
+    for kind in [
+        "Int8Array",
+        "Uint8Array",
+        "Int16Array",
+        "Uint16Array",
+        "Uint32Array",
+    ] {
+        let source = "(function(a){let sum=0;for(let i=0;i<512;i++)sum+=a[i]+a[i]*2;return sum;})";
+        let arg = format!("{kind}.from({{length:520}},(_,i)=>i%2?-1:i*257).subarray(5,517)");
+        let stats = differential_number(source, &arg);
+        assert!(stats.number_iterations > 900, "{kind}: {stats:?}");
+        assert_eq!(stats.bailouts, 0);
+    }
+}
+
+#[test]
+fn dynamic_remainder_handles_sign_zero_and_division_traps() {
+    for (lhs, rhs) in [
+        ("-0", "7"),
+        ("-9", "3"),
+        ("-10", "3"),
+        ("-2147483648", "-1"),
+        ("23", "-5"),
+        ("17", "1"),
+        ("14", "6"),
+    ] {
+        let src = format!("(function(d){{let x=0;for(let i=0;i<200;i++)x={lhs}%d;return x;}})");
+        let s = differential_number(&src, rhs);
+        assert!(s.number_iterations > 300, "{lhs} % {rhs}: {s:?}");
+    }
+    for rhs in ["0", "-0", "0.125", "NaN", "Infinity", "4294967296"] {
+        let s = differential_number(
+            "(function(d){let x=0;for(let i=0;i<200;i++)x=i%d;return x;})",
+            rhs,
+        );
+        assert!(s.bailouts > 0, "{rhs}: {s:?}");
+    }
+}

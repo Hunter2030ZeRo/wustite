@@ -45,6 +45,10 @@ enum Kind {
     F64,
     F32,
     I32,
+    U32,
+    I16,
+    U16,
+    I8,
     U8,
     Records(Key),
     Column(u32),
@@ -279,14 +283,13 @@ impl Plan {
                                 }
                             }
                             O::Rem => {
-                                let V::Integer(divisor) = map.value(op.rhs?.value?)?.origin else {
-                                    return None;
-                                };
-                                if divisor <= 0 {
-                                    return None;
-                                }
                                 special = true;
-                                Inst::Rem(dst, lhs, divisor)
+                                match op.rhs?.value.and_then(|v| map.value(v)).map(|v| v.origin) {
+                                    Some(V::Integer(divisor)) if divisor > 0 => {
+                                        Inst::Rem(dst, lhs, divisor)
+                                    }
+                                    _ => Inst::Math(O::Rem, dst, lhs, rhs?),
+                                }
                             }
                             kind if kind.is_numeric_transform() => {
                                 special = true;
@@ -419,6 +422,10 @@ fn kind(base: &JsValue) -> Option<Kind> {
         TypedArrayKind::Float64 => Some(Kind::F64),
         TypedArrayKind::Float32 => Some(Kind::F32),
         TypedArrayKind::Int32 => Some(Kind::I32),
+        TypedArrayKind::Uint32 => Some(Kind::U32),
+        TypedArrayKind::Int16 => Some(Kind::I16),
+        TypedArrayKind::Uint16 => Some(Kind::U16),
+        TypedArrayKind::Int8 => Some(Kind::I8),
         TypedArrayKind::Uint8 | TypedArrayKind::Uint8Clamped => Some(Kind::U8),
         _ => None,
     }
@@ -569,8 +576,9 @@ impl NumberCode {
         let size = match view_kind {
             Kind::F64 => 8,
             Kind::Records(_) | Kind::Column(_) => return None,
-            Kind::F32 | Kind::I32 => 4,
-            Kind::U8 => 1,
+            Kind::F32 | Kind::I32 | Kind::U32 => 4,
+            Kind::I16 | Kind::U16 => 2,
+            Kind::I8 | Kind::U8 => 1,
         };
         run(view.as_ptr(), view.len() / size)
     }
@@ -799,6 +807,10 @@ fn generate(kernel: &Kernel<'_>) -> Option<Image> {
                 writer.xmm(0xf2, 0x10, dst, s);
                 dst
             }
+            Inst::Math(O::Rem, dst, a, b) => {
+                writer.remainder(dst, a, b, &mut fail);
+                dst
+            }
             Inst::Math(kind, dst, a, b) if kind.is_numeric_transform() => {
                 writer.transform(kind, dst, a, b, &mut fail)?;
                 dst
@@ -876,23 +888,7 @@ fn generate(kernel: &Kernel<'_>) -> Option<Image> {
                     2
                 };
                 let kind = kernel.arrays[view as usize].1;
-                if kind == Kind::U8 {
-                    writer.rex(0, data);
-                    writer.0.extend([0x0f, 0xb6, 0x04, data & 7]); // movzx eax, byte [data+rax]
-                    writer.xmm(0xf2, 0x2a, dst, 0);
-                } else {
-                    let (prefix, opcode, scale) = match kind {
-                        Kind::F64 | Kind::Records(_) | Kind::Column(_) => (0xf2, 0x10, 0xc0),
-                        Kind::F32 => (0xf3, 0x5a, 0x80),
-                        Kind::I32 => (0xf2, 0x2a, 0x80),
-                        Kind::U8 => unreachable!(),
-                    };
-                    writer.0.push(prefix);
-                    writer.rex(dst, data);
-                    writer
-                        .0
-                        .extend([0x0f, opcode, 0x04 | ((dst & 7) << 3), scale | (data & 7)]);
-                }
+                writer.load_element(kind, dst, data);
                 if matches!(kind, Kind::Records(_)) {
                     writer.0.extend([0x89, 0x87]); // mov [rdi+last], eax
                     writer.0.extend(
