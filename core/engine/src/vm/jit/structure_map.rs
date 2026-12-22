@@ -449,14 +449,15 @@ impl<'a> Input<'a> {
                             | ValueOrigin::Move(_)
                     ) => {}
                 Action::Compute(s)
-                    if matches!(
-                        self.operation_site(s)?.kind,
-                        Operation::Named(_)
-                            | Operation::Add
-                            | Operation::Sub
-                            | Operation::Mul
-                            | Operation::Div
-                    ) => {}
+                    if self.operation_site(s)?.kind.is_numeric_transform()
+                        || matches!(
+                            self.operation_site(s)?.kind,
+                            Operation::Named(_)
+                                | Operation::Add
+                                | Operation::Sub
+                                | Operation::Mul
+                                | Operation::Div
+                        ) => {}
                 _ => return None,
             }
         }

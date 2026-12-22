@@ -320,8 +320,14 @@ impl Expansion<'_> {
                             }
                             projected = true;
                         }
-                        O::Add | O::Sub | O::Mul | O::Div => {
-                            let b = slots[op.rhs?.register as usize]?;
+                        kind if kind.is_numeric_transform()
+                            || matches!(kind, O::Add | O::Sub | O::Mul | O::Div) =>
+                        {
+                            let b = if let Some(rhs) = op.rhs {
+                                slots[rhs.register as usize]?
+                            } else {
+                                a
+                            };
                             numeric |= a == arg || b == arg;
                             out.push(Inst::Math(op.kind, output_slot, a, b));
                         }

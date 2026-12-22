@@ -233,15 +233,18 @@ pub(super) fn tally(
     match f.action {
         Action::Compute(id) => {
             total[0] += 1;
-            if matches!(
-                sites[id.0 as usize].kind,
-                Operation::Element
-                    | Operation::Named(_)
-                    | Operation::Length(_)
-                    | Operation::Rem
-                    | Operation::Mul
-                    | Operation::Div
-            ) {
+            let kind = sites[id.0 as usize].kind;
+            if kind.is_numeric_transform()
+                || matches!(
+                    kind,
+                    Operation::Element
+                        | Operation::Named(_)
+                        | Operation::Length(_)
+                        | Operation::Rem
+                        | Operation::Mul
+                        | Operation::Div
+                )
+            {
                 total[2] += 1;
             }
         }

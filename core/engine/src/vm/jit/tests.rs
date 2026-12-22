@@ -927,3 +927,57 @@ fn number_reused_index_checks_each_view() {
     assert!(run(ctx, &args).is_nan());
     assert!(stats(&f).bailouts > before.bailouts);
 }
+
+#[test]
+fn number_bitwise_and_unary_match_interpreter() {
+    for expr in [
+        "x & i", "x | i", "x ^ i", "x << i", "x >> i", "x >>> i", "x | 0", "~x", "-x", "+x",
+    ] {
+        for input in ["-1.75", "4294967297.25", "-0", "2147483648"] {
+            let source =
+                format!("(function(x){{let r=0;for(let i=0;i<225;i++)r={expr};return r;}})");
+            let s = differential_number(&source, input);
+            assert!(s.number_iterations > 300, "{expr}, {input}: {s:?}");
+        }
+    }
+    for input in [
+        "NaN",
+        "Infinity",
+        "-Infinity",
+        "1e90",
+        "-9223372036854775808",
+    ] {
+        let stats = differential_number(
+            "(function(x){let r=0;for(let i=0;i<100;i++)r=x>>>i;return r;})",
+            input,
+        );
+        assert!(stats.bailouts > 0);
+    }
+}
+
+#[test]
+fn number_bitwise_promotions_reuse_frozen_map() {
+    let ctx = &mut Context::default();
+    let f = function(
+        ctx,
+        "(function(n){let r=0;for(let i=0;i<n;i++)r=(r+i)&65535;return r;})",
+    );
+    let n = 9_000_000;
+    let expected = (i64::from(n) * i64::from(n - 1) / 2) & 65_535;
+    assert_eq!(
+        call(ctx, &f, n),
+        f64::from(u16::try_from(expected).unwrap())
+    );
+    let s = stats(&f);
+    assert!(s.number_iterations > 8_999_500, "{s:?}");
+    assert_eq!(s.number_compilations, 1);
+    assert!(s.region_decodes <= 1);
+    #[cfg(not(feature = "jit-number-bench"))]
+    assert_eq!(
+        s.tier_reuses,
+        [
+            u32::from(cfg!(feature = "jit-graviton")),
+            u32::from(cfg!(feature = "jit-inferno"))
+        ]
+    );
+}

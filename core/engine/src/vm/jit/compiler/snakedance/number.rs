@@ -1,6 +1,7 @@
 //! Read-only Number regions. Each batch borrows its indexed inputs only
 //! during the native call. The executable never embeds GC addresses.
 mod inline;
+mod numeric;
 use super::{Image, LIMIT, MAX_OPS, Mmap, Writer};
 use crate::{
     Context, JsValue,
@@ -286,6 +287,10 @@ impl Plan {
                                 }
                                 special = true;
                                 Inst::Rem(dst, lhs, divisor)
+                            }
+                            kind if kind.is_numeric_transform() => {
+                                special = true;
+                                Inst::Math(kind, dst, lhs, rhs.unwrap_or(lhs))
                             }
                             O::Inc | O::Dec => Inst::Math(op.kind, dst, lhs, lhs),
                             O::Add | O::Sub | O::Mul | O::Div => {
@@ -792,6 +797,10 @@ fn generate(kernel: &Kernel<'_>) -> Option<Image> {
                     continue;
                 }
                 writer.xmm(0xf2, 0x10, dst, s);
+                dst
+            }
+            Inst::Math(kind, dst, a, b) if kind.is_numeric_transform() => {
+                writer.transform(kind, dst, a, b, &mut fail)?;
                 dst
             }
             Inst::Math(kind, dst, a, b) => {

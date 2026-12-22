@@ -90,6 +90,26 @@ pub enum Operation {
     Mul,
     /// Number or `BigInt` division.
     Div,
+    /// Bitwise AND.
+    BitAnd,
+    /// Bitwise OR.
+    BitOr,
+    /// Bitwise XOR.
+    BitXor,
+    /// Signed left shift.
+    ShiftLeft,
+    /// Sign-extending right shift.
+    ShiftRight,
+    /// Zero-filling right shift.
+    UnsignedShiftRight,
+    /// Bitwise complement.
+    BitNot,
+    /// Convert to a signed 32-bit integer.
+    ToInt32,
+    /// Unary plus.
+    Pos,
+    /// Unary minus.
+    Neg,
     /// JavaScript remainder. Integral specializations require guards.
     Rem,
     /// Read a named property using the bytecode inline cache index.
@@ -110,6 +130,24 @@ pub enum Operation {
     JumpUnlessGreater(u32),
     /// Branch unless lhs >= rhs.
     JumpUnlessGreaterEqual(u32),
+}
+
+impl Operation {
+    pub(in crate::vm::jit) fn is_numeric_transform(self) -> bool {
+        matches!(
+            self,
+            Self::BitAnd
+                | Self::BitOr
+                | Self::BitXor
+                | Self::ShiftLeft
+                | Self::ShiftRight
+                | Self::UnsignedShiftRight
+                | Self::BitNot
+                | Self::ToInt32
+                | Self::Pos
+                | Self::Neg
+        )
+    }
 }
 
 /// Operands and optional definition at one semantic operation.
@@ -207,9 +245,12 @@ impl Facts {
                     Operation::Named(_) | Operation::Length(_) | Operation::Element => {
                         Fact::Unknown
                     }
-                    Operation::Mul | Operation::Div | Operation::Rem => {
-                        Fact::Guardable(SlotType::Number)
-                    }
+                    Operation::Mul
+                    | Operation::Div
+                    | Operation::Rem
+                    | Operation::UnsignedShiftRight
+                    | Operation::Pos
+                    | Operation::Neg => Fact::Guardable(SlotType::Number),
                     _ => Fact::Guardable(SlotType::Int32),
                 },
             )
@@ -265,6 +306,66 @@ impl Facts {
             I::GetNameGlobal {
                 dst, binding_index, ..
             } => (dst, V::Global(binding_index.into()), Fact::Unknown),
+            I::BitAnd { dst, lhs, rhs } => {
+                return self.compute(
+                    pc,
+                    O::BitAnd,
+                    lhs.into(),
+                    Some(rhs.into()),
+                    Some(dst.into()),
+                );
+            }
+            I::BitOr { dst, lhs, rhs } => {
+                return self.compute(pc, O::BitOr, lhs.into(), Some(rhs.into()), Some(dst.into()));
+            }
+            I::BitXor { dst, lhs, rhs } => {
+                return self.compute(
+                    pc,
+                    O::BitXor,
+                    lhs.into(),
+                    Some(rhs.into()),
+                    Some(dst.into()),
+                );
+            }
+            I::ShiftLeft { dst, lhs, rhs } => {
+                return self.compute(
+                    pc,
+                    O::ShiftLeft,
+                    lhs.into(),
+                    Some(rhs.into()),
+                    Some(dst.into()),
+                );
+            }
+            I::ShiftRight { dst, lhs, rhs } => {
+                return self.compute(
+                    pc,
+                    O::ShiftRight,
+                    lhs.into(),
+                    Some(rhs.into()),
+                    Some(dst.into()),
+                );
+            }
+            I::UnsignedShiftRight { dst, lhs, rhs } => {
+                return self.compute(
+                    pc,
+                    O::UnsignedShiftRight,
+                    lhs.into(),
+                    Some(rhs.into()),
+                    Some(dst.into()),
+                );
+            }
+            I::BitNot { value } => {
+                return self.compute(pc, O::BitNot, value.into(), None, Some(value.into()));
+            }
+            I::ToInt32 { dst, src } => {
+                return self.compute(pc, O::ToInt32, src.into(), None, Some(dst.into()));
+            }
+            I::Pos { value } => {
+                return self.compute(pc, O::Pos, value.into(), None, Some(value.into()));
+            }
+            I::Neg { value } => {
+                return self.compute(pc, O::Neg, value.into(), None, Some(value.into()));
+            }
             I::Mod { dst, lhs, rhs } => {
                 return self.compute(pc, O::Rem, lhs.into(), Some(rhs.into()), Some(dst.into()));
             }

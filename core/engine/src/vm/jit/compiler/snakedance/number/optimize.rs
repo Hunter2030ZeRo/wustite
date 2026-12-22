@@ -178,6 +178,7 @@ fn inferno(kernel: Kernel<'_>) -> Option<Image> {
             }
             Inst::Rem(_, _, k) => (k as u32).is_power_of_two().then_some(d),
             Inst::Set(..) => None, // movabs
+            Inst::Math(kind, ..) if kind.is_numeric_transform() => None,
             _ => eax.filter(|s| *s != d),
         };
     }

@@ -55,6 +55,13 @@ bytecode budget as the integer path.
   decrement, multiplication and division require numeric inputs. Relational
   branches check ordered comparisons, including the unordered NaN case.
   Unsupported conversions, string addition and BigInt stay interpreted.
+- Unary plus and minus, bitwise complement, AND, OR, XOR, signed and
+  unsigned shifts and the bytecode's `ToInt32` conversion share the same
+  Number plan, including in eligible inlined leaves. The bitwise path
+  truncates to a signed 64-bit integer and uses the low 32 bits. Nonfinite
+  operands, out-of-range conversions and the sentinel value −2⁶³ cause
+  replay. Shift counts use the low five bits. Unsigned shifts can return
+  values up to 4,294,967,295.
 - For a stable receiver, resolve numeric data properties anew before each
   batch. Follow at most 16 prototype links through ordinary objects or
   arrays. Stop on accessors, exotic receivers or a missing property.
