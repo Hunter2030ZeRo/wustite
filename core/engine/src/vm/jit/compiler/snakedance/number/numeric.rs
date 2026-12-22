@@ -1,5 +1,5 @@
 //! Number-only specializations. The VM handles coercions and `BigInt` on replay.
-use super::{Kind, O, Writer};
+use super::{Kind, O, TypedArrayKind, Writer};
 
 impl Writer {
     // Truncating to i64 then taking the low word implements ToUint32 for
@@ -119,12 +119,8 @@ impl Writer {
                     self.xmm(0xf2, 0x2a, dst, 0);
                 }
             }
-            Kind::Scratch
-            | Kind::F64
-            | Kind::Records(_)
-            | Kind::Column(_)
-            | Kind::F32
-            | Kind::I32 => {
+            Kind::Scratch(_) => unreachable!("scratch format resolved before emission"),
+            Kind::F64 | Kind::Records(_) | Kind::Column(_) | Kind::F32 | Kind::I32 => {
                 let (prefix, opcode, scale) = match kind {
                     Kind::F32 => (0xf3, 0x5a, 0x80),
                     Kind::I32 => (0xf2, 0x2a, 0x80),
@@ -136,6 +132,64 @@ impl Writer {
                     .extend([0x0f, opcode, 0x04 | ((dst & 7) << 3), scale | base]);
             }
         }
+    }
+
+    // The bounds-checked index stays in RAX. R8 holds integer conversions
+    // so neither the index nor the cached view bases are clobbered.
+    pub(super) fn store_element(
+        &mut self,
+        format: TypedArrayKind,
+        src: u8,
+        data: u8,
+        fail: &mut Vec<usize>,
+    ) -> Option<()> {
+        use TypedArrayKind as T;
+        let base = data & 7;
+        match format {
+            T::Float32 | T::Float64 => {
+                let (prefix, reg, scale) = if format == T::Float32 {
+                    self.xmm(0xf2, 0x5a, 15, src); // cvtsd2ss
+                    (0xf3, 15, 0x80)
+                } else {
+                    (0xf2, src, 0xc0)
+                };
+                self.0.push(prefix);
+                self.rex(reg, data);
+                self.0
+                    .extend([0x0f, 0x11, 0x04 | ((reg & 7) << 3), scale | base]);
+            }
+            T::Int8 | T::Uint8 | T::Uint8Clamped | T::Int16 | T::Uint16 | T::Int32 | T::Uint32 => {
+                if format == T::Uint8Clamped {
+                    // Clamp NaN and negative values to zero before rounding.
+                    self.0.extend([0x45, 0x31, 0xc0]); // xor r8d,r8d
+                    self.xmm(0x66, 0x57, 15, 15);
+                    self.xmm(0x66, 0x2e, src, 15);
+                    let zero = self.jcc(0x86); // unordered or <= 0
+                    self.0.extend([0x41, 0xb8, 0xff, 0, 0, 0]);
+                    self.xmm(0xf2, 0x2a, 15, 8);
+                    self.xmm(0x66, 0x2e, src, 15);
+                    let max = self.jcc(0x83);
+                    self.xmm(0xf2, 0x2d, 8, src); // cvtsd2si, ties to even
+                    self.bind(zero, self.0.len());
+                    self.bind(max, self.0.len());
+                } else {
+                    self.truncate_word(8, src, fail);
+                }
+                let (opcode, scale) = match format.element_size() {
+                    1 => (0x88, 0),
+                    2 => {
+                        self.0.push(0x66);
+                        (0x89, 0x40)
+                    }
+                    4 => (0x89, 0x80),
+                    _ => return None,
+                };
+                self.rex(8, data);
+                self.0.extend([opcode, 0x04, scale | base]);
+            }
+            _ => return None,
+        }
+        Some(())
     }
 
     // Exact i32 inputs only. Use 64-bit IDIV so MIN % -1 cannot trap.

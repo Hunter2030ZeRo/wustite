@@ -59,7 +59,7 @@ enum Kind {
     U16,
     I8,
     U8,
-    Scratch,
+    Scratch(TypedArrayKind),
     Latin1,
     Utf16,
     Records(Key),
@@ -283,7 +283,7 @@ impl Plan {
                         }
                         Action::StoreElement { key, .. } if arrays.len() < VIEWS => {
                             sink = Some(Sink::Array(root as usize));
-                            arrays.push((root, Kind::Scratch));
+                            arrays.push((root, Kind::Scratch(TypedArrayKind::Float64)));
                             Inst::StoreIndex(src, (arrays.len() - 1) as u8, slot(key)?)
                         }
                         _ => return None,
@@ -480,7 +480,7 @@ impl Plan {
             return None;
         }
         if let Some(target) = sink {
-            target.bind(ctx?, &mut ops, &fields, &mut arrays)?;
+            target.bind(ctx?, &regs, &mut ops, &fields, &mut arrays)?;
         }
         // Never treat an object alias as an IEEE value. Numeric writes
         // clear the tag and every numeric use of a mixed slot checks it.
@@ -584,7 +584,11 @@ fn kind(base: &JsValue) -> Option<Kind> {
             _ => None,
         };
     }
-    match obj.downcast_ref::<TypedArray>()?.kind() {
+    typed_kind(obj.downcast_ref::<TypedArray>()?.kind())
+}
+
+fn typed_kind(format: TypedArrayKind) -> Option<Kind> {
+    match format {
         TypedArrayKind::Float64 => Some(Kind::F64),
         TypedArrayKind::Float32 => Some(Kind::F32),
         TypedArrayKind::Int32 => Some(Kind::I32),
@@ -698,7 +702,7 @@ impl NumberCode {
             // The emitter bounds checks every index and makes no calls.
             return Some(unsafe { std::mem::transmute::<*const u8, Entry>(ptr)(frame) });
         };
-        if view_kind == Kind::Scratch {
+        if matches!(view_kind, Kind::Scratch(_)) {
             frame.views[view_index] = frame.scratch;
             return self.run_views(ctx, frame, view_index + 1);
         }
@@ -771,15 +775,7 @@ impl NumberCode {
         let start = ta.byte_offset() as usize;
         let length = ta.byte_length(bytes.len()) as usize;
         let view = bytes.get(start..start.checked_add(length)?)?;
-        let size = match view_kind {
-            Kind::F64 => 8,
-            Kind::Scratch | Kind::Records(_) | Kind::Column(_) | Kind::Latin1 | Kind::Utf16 => {
-                return None;
-            }
-            Kind::F32 | Kind::I32 | Kind::U32 => 4,
-            Kind::I16 | Kind::U16 => 2,
-            Kind::I8 | Kind::U8 => 1,
-        };
+        let size = ta.kind().element_size() as usize;
         run(view.as_ptr(), view.len() / size)
     }
 
@@ -1178,17 +1174,16 @@ fn generate(kernel: &Kernel<'_>) -> Option<Image> {
                 };
                 let kind = kernel.arrays[view as usize].1;
                 if matches!(op, Inst::StoreIndex(..)) {
-                    if kind != Kind::Scratch {
+                    let Kind::Scratch(format) = kind else {
                         return None;
-                    }
-                    // movsd [data + rax*8], xmm. Only the private copy is writable.
-                    writer.0.push(0xf2);
-                    writer.rex(dst, data);
-                    writer
-                        .0
-                        .extend([0x0f, 0x11, 0x04 | ((dst & 7) << 3), 0xc0 | (data & 7)]);
+                    };
+                    writer.store_element(format, dst, data, &mut fail)?;
                     continue;
                 }
+                let kind = match kind {
+                    Kind::Scratch(format) => typed_kind(format)?,
+                    other => other,
+                };
                 writer.load_element(kind, dst, data);
                 if matches!(kind, Kind::Records(_)) {
                     writer.0.extend([0x89, 0x87]); // mov [rdi+last], eax

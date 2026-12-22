@@ -1328,3 +1328,113 @@ fn update_object_accumulator_from_numeric_view() {
     assert_eq!(result.as_number(), Some(251.));
     assert!(stats(&f).number_iterations > 400, "{:?}", stats(&f));
 }
+
+#[test]
+fn typed_view_stores_round_before_readback_and_preserve_guards() {
+    for kind in [
+        "Int8",
+        "Uint8",
+        "Uint8Clamped",
+        "Int16",
+        "Uint16",
+        "Int32",
+        "Uint32",
+        "Float32",
+        "Float64",
+    ] {
+        let ctx = &mut Context::default();
+        let f = function(
+            ctx,
+            "(function(a){let sum=0;for(let i=0;i<512;i++){a[i]=i*257.125-30000.1;sum+=a[i];}return sum;})",
+        );
+        let a = ctx
+            .eval(Source::from_bytes(&format!(
+                "let backing=new {kind}Array(516).fill(17);backing.subarray(2,514)"
+            )))
+            .unwrap();
+        ctx.runtime_limits_mut().set_loop_iteration_limit(1000);
+        let want = call(ctx, &f, a.clone());
+        ctx.eval(Source::from_bytes(
+            "let expected=backing.slice();backing.fill(17);",
+        ))
+        .unwrap();
+        ctx.runtime_limits_mut().set_loop_iteration_limit(u64::MAX);
+        assert_eq!(call(ctx, &f, a).to_bits(), want.to_bits(), "{kind}");
+        assert!(stats(&f).number_iterations > 400, "{kind} {:?}", stats(&f));
+        assert_eq!(
+            ctx.eval(Source::from_bytes(
+                "backing.every((v,i)=>Object.is(v,expected[i]))"
+            ))
+            .unwrap()
+            .as_boolean(),
+            Some(true),
+            "{kind}"
+        );
+    }
+}
+
+#[test]
+fn typed_clamping_and_parallel_input_buffers() {
+    let ctx = &mut Context::default();
+    let f = function(
+        ctx,
+        "(function(dst,src){for(let i=0;i<512;i++)dst[i]=src[i];return dst[511];})",
+    );
+    let dst = ctx
+        .eval(Source::from_bytes("let dst=new Uint8ClampedArray(512);dst"))
+        .unwrap();
+    let src=ctx.eval(Source::from_bytes("Float64Array.from({length:512},(_,i)=>[0.5,1.5,2.5,NaN,-Infinity,Infinity,254.5,255.5][i%8])")).unwrap();
+    assert_eq!(
+        f.call(&JsValue::undefined(), &[dst, src], ctx)
+            .unwrap()
+            .as_i32(),
+        Some(255)
+    );
+    assert!(stats(&f).number_iterations > 400);
+    assert_eq!(
+        ctx.eval(Source::from_bytes(
+            "dst.every((v,i)=>v===[0,2,2,0,0,255,254,255][i%8])"
+        ))
+        .unwrap()
+        .as_boolean(),
+        Some(true)
+    );
+    let f = function(
+        ctx,
+        "(function(dst,src){for(let i=0;i<512;i++)dst[i]=src[i]+1;return dst[511];})",
+    );
+    let args = |ctx: &mut Context| {
+        [
+            ctx.eval(Source::from_bytes("buf.subarray(1)")).unwrap(),
+            ctx.eval(Source::from_bytes("buf.subarray(0,512)")).unwrap(),
+        ]
+    };
+    ctx.eval(Source::from_bytes("let buf=new Float64Array(513);"))
+        .unwrap();
+    let value = f.call(&JsValue::undefined(), &args(ctx), ctx).unwrap();
+    assert_eq!(value.as_i32(), Some(512));
+    assert_eq!(stats(&f).number_iterations, 0);
+    assert!(stats(&f).bailouts > 0);
+}
+
+#[test]
+fn typed_store_checks_destination_layout_and_bails_out_on_nonfinite_integer_conversion() {
+    let ctx = &mut Context::default();
+    let f = function(
+        ctx,
+        "(function(a){for(let i=0;i<512;i++)a[i]=i*2+1;return a[511];})",
+    );
+    let a = ctx
+        .eval(Source::from_bytes("new Float64Array(512)"))
+        .unwrap();
+    assert_eq!(call(ctx, &f, a), 1023.);
+    assert!(stats(&f).number_iterations > 400);
+    let b = ctx.eval(Source::from_bytes("new Int8Array(512)")).unwrap();
+    assert_eq!(call(ctx, &f, b), -1.);
+    assert!(stats(&f).bailouts > 0);
+    let s = differential_number(
+        "(function(a){for(let i=0;i<512;i++)a[i]=1/(i-450);return a[450];})",
+        "new Uint32Array(512)",
+    );
+    assert!(s.recovered_iterations > 300 && s.bailouts > 0, "{s:?}");
+}
