@@ -51,7 +51,9 @@ through the existing snakedance feature. It emits scalar SSE2 instructions
 on Linux x86-64 and uses XMM0 through XMM13 for VM values. XMM14 holds
 one and XMM15 is scratch. Each region can reference up to four indexed
 views and eight invariant property loads. The loop must fit the same
-bytecode budget as the integer path.
+bytecode budget as the integer path. Repeated numeric reads from the same
+register and layout can share a view. Record projections retain separate
+views. See the [simple-statistics workload](jit-library.md) for examples.
 
 - Number constants retain their IEEE bits. Addition, subtraction, increment,
   decrement, multiplication and division require numeric inputs. Relational
@@ -60,10 +62,16 @@ bytecode budget as the integer path.
 - Numeric comparisons can produce JavaScript Boolean results for
   `==`, `!=`, `===`, `!==`, `<`, `<=`, `>` and `>=`. Both numeric equality
   forms reject NaN and treat signed zeros as equal. Conditions and
-  logical negation (`!`, `!!`) accept Numbers and Booleans. NaN and
+  logical operators (`!`, `!!`, `&&`, `||`) accept Numbers and Booleans.
+  Short-circuit branches preserve the selected operand. NaN and
   both zeros are falsy. A separate frame
   tag preserves Boolean results on moves, branches, polls and return
   to the interpreter. A mixed comparison that needs coercion replays.
+- A guarded `typeof` can produce the string `"number"`. A dedicated tag
+  represents that string and guards both operands of equality tests.
+  A nonnumeric input exits the batch. A conditional arm ending with an
+  early return and a jump to the join point can also exit on entry.
+  The VM resumes at the iteration header and evaluates the return expression.
 - Unary plus and minus, bitwise complement, AND, OR, XOR, signed and
   unsigned shifts and the bytecode's `ToInt32` conversion share the same
   Number plan, including in eligible inlined leaves. The bitwise path
@@ -131,6 +139,20 @@ Trace recording remains specific to integers. Number tiers share the
 expanded operations, array and field layout, call target guard, and
 per-operation input checks and output tags. Only executable ownership
 changes on promotion. The benchmark pin disables Number promotion.
+
+### Global Math methods
+
+A Number loop may contain several direct calls to `Math.abs(x)` and
+`Math.pow(x, 2)`. Each batch verifies call limits, the global binding,
+the realm's Math object and its own data properties against the original
+functions. Shadowed names, accessors and replacements use the VM.
+The calls require straight-line argument evaluation with no jumps into
+the call sequence. Numeric absolute value clears the IEEE sign bit.
+Squaring uses one multiplication in both the VM and generated code.
+The VM still performs both JavaScript conversions before this fast path.
+The JIT requires the literal integer exponent 2. It excludes ordinary
+leaf calls and stores in the same region. These guards need a live frame
+and are unavailable for offline compilation.
 
 ### One- and two-argument leaf calls and object arrays
 
