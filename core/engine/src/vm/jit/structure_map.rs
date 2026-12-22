@@ -310,8 +310,12 @@ pub struct LeafCall {
     pub first_at: usize,
     /// First argument register at that push.
     pub argument: u32,
-    /// Optional second argument register immediately before the call.
+    /// Optional second argument register at its push.
     pub second: Option<u32>,
+    /// Position of the second argument push, if present.
+    pub second_at: Option<usize>,
+    /// Third argument register immediately before the call, if present.
+    pub third: Option<u32>,
     /// Position of the result pop.
     pub result_at: usize,
     /// VM register receiving the result.
@@ -319,7 +323,7 @@ pub struct LeafCall {
 }
 
 impl StructureMap {
-    /// Recognize a single unconditional unary or binary call after the loop check.
+    /// Recognize a single unconditional call with one to three arguments after the loop check.
     /// No incoming transfer may skip a push or enter the argument sequence.
     #[must_use]
     pub fn leaf_call(&self, id: RegionId) -> Option<LeafCall> {
@@ -400,7 +404,7 @@ impl<'a> Input<'a> {
         debug_assert_eq!(code.first().map(|f| f.pc), Some(self.head));
         debug_assert_eq!(code.last().map(|f| f.pc), Some(self.tail));
         debug_assert!(self.tail < self.end);
-        let mut pushes = [(0, 0); 4];
+        let mut pushes = [(0, 0); 5];
         let mut depth = 0;
         let mut call = None;
         let mut counted = false;
@@ -411,16 +415,22 @@ impl<'a> Input<'a> {
                     pushes[depth] = (i, r);
                     depth += 1;
                 }
-                Action::CallOne | Action::CallTwo
-                    if depth == (if f.action == Action::CallOne { 3 } else { 4 })
-                        && pushes[depth - 1].0 + 1 == i =>
-                {
+                Action::CallOne | Action::CallTwo | Action::CallThree => {
+                    if !matches!(
+                        (f.action, depth),
+                        (Action::CallOne, 3) | (Action::CallTwo, 4) | (Action::CallThree, 5)
+                    ) || pushes[depth - 1].0 + 1 != i
+                    {
+                        return None;
+                    }
                     let Action::Pop(result) = code.get(i + 1)?.action else {
                         return None;
                     };
                     call = Some(LeafCall {
                         first_at: pushes[2].0,
-                        second: (depth == 4).then_some(pushes[3].1),
+                        second: (depth >= 4).then_some(pushes[3].1),
+                        second_at: (depth >= 4).then_some(pushes[3].0),
+                        third: (depth == 5).then_some(pushes[4].1),
                         callee_at: pushes[1].0,
                         callee: pushes[1].1,
                         argument: pushes[2].1,
@@ -491,7 +501,7 @@ impl<'a> Input<'a> {
                 Action::Define(v)
                     if matches!(
                         self.value(v)?.origin,
-                        ValueOrigin::Argument(0 | 1)
+                        ValueOrigin::Argument(0..=2)
                             | ValueOrigin::Integer(_)
                             | ValueOrigin::NumberBits(_)
                             | ValueOrigin::Move(_)

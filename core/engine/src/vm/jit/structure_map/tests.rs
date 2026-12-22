@@ -199,3 +199,23 @@ fn binary_calls_retain_both_argument_pushes() {
     );
     assert_eq!(facts[c.result_at - 1].action, Action::CallTwo);
 }
+
+#[test]
+fn ternary_calls_preserve_push_sites() {
+    let m = compile("(function(f,n){let s=0;for(let i=0;i<n;i++)s+=f(i+1,i*2,i-5);return s;})");
+    let c = m.leaf_call(RegionId(0)).unwrap();
+    let facts = m.region_instructions(RegionId(0)).unwrap();
+    assert!(m.unary_call(RegionId(0)).is_none());
+    assert_eq!(facts[c.first_at].action, Action::Push(c.argument));
+    assert_eq!(
+        facts[c.second_at.unwrap()].action,
+        Action::Push(c.second.unwrap())
+    );
+    assert_eq!(
+        facts[c.result_at - 2].action,
+        Action::Push(c.third.unwrap())
+    );
+    assert_eq!(facts[c.result_at - 1].action, Action::CallThree);
+    let m = compile("(function(f,n){let s=0;for(let i=0;i<n;i++)s+=f(i,i,i,i);return s;})");
+    assert!(m.leaf_call(RegionId(0)).is_none());
+}

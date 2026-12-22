@@ -72,7 +72,8 @@ fn copy(op: Inst) -> Option<(u8, u8)> {
 
 impl Reduction {
     fn read(kernel: Kernel<'_>) -> Option<Self> {
-        if kernel.slots != kernel.width
+        if kernel.slots > kernel.width
+            || kernel.width > N
             || kernel.arrays.len() > VIEW_BASE.len()
             || kernel.arrays.iter().any(|&(_, kind)| {
                 !matches!(
@@ -113,7 +114,15 @@ impl Reduction {
             return None;
         }
         let mut state = State {
-            slots: std::array::from_fn(Value::Number),
+            // Inliner scratch has no incoming VM value. Require an explicit
+            // definition on every path before it can feed the SSA graph.
+            slots: std::array::from_fn(|i| {
+                if i < kernel.slots {
+                    Value::Number(i)
+                } else {
+                    Value::Opaque
+                }
+            }),
             written: 0,
         };
         for r in [tmp, inc, alias, len] {
@@ -141,7 +150,8 @@ impl Reduction {
         }
         // A temporary written on only one path can survive the last iteration.
         // Carry it explicitly or decline the specialization.
-        if (yes.written ^ no.written) & !graph.inputs != 0
+        let visible = (1u16 << kernel.slots) - 1;
+        if (yes.written ^ no.written) & visible & !graph.inputs != 0
             || graph.inputs & kernel.roots != 0
             || !graph.nodes.iter().any(|n| matches!(n, Expr::Element(_)))
             || !matches!(yes.slots[index as usize], Value::Index)
@@ -250,6 +260,7 @@ impl Reduction {
                     let a = self.number(get(s))?;
                     Value::Number(self.define(Expr::Abs(a)))
                 }
+                Inst::Math(O::Pos, _, src, _) => Value::Number(self.number(get(src))?),
                 Inst::Math(kind @ (O::Inc | O::Dec), _, src, _) => {
                     let lhs = self.number(get(src))?;
                     let one = self.define(Expr::Constant(1f64.to_bits()));

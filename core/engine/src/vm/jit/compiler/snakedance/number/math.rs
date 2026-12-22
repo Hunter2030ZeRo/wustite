@@ -80,7 +80,9 @@ impl Calls {
             let tag = match f.action {
                 Action::CallOne if counted => ABS,
                 Action::CallTwo if counted => POW,
-                Action::Call | Action::CallOne | Action::CallTwo => return None,
+                Action::Call | Action::CallOne | Action::CallTwo | Action::CallThree => {
+                    return None;
+                }
                 Action::Count => {
                     counted = true;
                     continue;

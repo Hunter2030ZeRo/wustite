@@ -295,13 +295,17 @@ impl Plan {
                 facts.binary_search_by_key(&pc, |x| x.pc).ok()
             };
             let inst = match f.action {
-                Action::Push(_) | Action::CallOne | Action::CallTwo if call.is_some() => Inst::Nop,
+                Action::Push(_) | Action::CallOne | Action::CallTwo | Action::CallThree
+                    if call.is_some() =>
+                {
+                    Inst::Nop
+                }
                 Action::Pop(r) if call.is_some_and(|c| c.result_at == pos) => {
                     let c = call?;
                     let d = slot(r)?;
                     slot(c.argument)?;
-                    if let Some(second) = c.second {
-                        slot(second)?;
+                    for arg in [c.second, c.third].into_iter().flatten() {
+                        slot(arg)?;
                     }
                     writes |= 1 << d;
                     special = true;

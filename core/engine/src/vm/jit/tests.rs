@@ -1561,3 +1561,26 @@ fn inline_predicates_before_forward_branches() {
 }
 
 mod library;
+
+#[test]
+fn inline_ternary_callbacks_preserve_order_and_target() {
+    let src = "(function(f){let s=0;for(let i=0;i<500;i++)s+=f(i+1,i*2,i-5);return s;})";
+    for callee in ["((x,y,z)=>x*y-z)", "(function(x,y,z){return z-x+y;})"] {
+        let stats = differential_number(src, callee);
+        assert!(
+            stats.number_iterations > 800 && stats.inlined_calls == 1,
+            "{callee} {stats:?}"
+        );
+    }
+    let ctx = &mut Context::default();
+    let f = function(ctx, src);
+    let fast = function(ctx, "((a,b,c)=>a-c)");
+    assert_eq!(call(ctx, &f, fast), 3000.);
+    let changed = function(ctx, "let calls=0;((a,b,c)=>{calls++;return c-a;})");
+    assert_eq!(call(ctx, &f, changed), -3000.);
+    assert_eq!(
+        ctx.eval(Source::from_bytes("calls")).unwrap().as_i32(),
+        Some(500)
+    );
+    assert!(stats(&f).bailouts > 0);
+}

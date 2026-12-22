@@ -257,21 +257,33 @@ impl Expansion<'_> {
             return None;
         }
         let (expr, result) = map.leaf_expression()?;
-        let mut arg = self.slot(call.argument)?;
-        // The second expression may overwrite the register used by the first
-        // push. Preserve its numeric value at exactly that push, before any
-        // reuse. The final argument is immediately followed by Call and Pop.
-        let second = if let Some(reg) = call.second {
-            if *self.roots & (1 << arg) != 0 {
-                return None;
-            }
-            let saved = self.scratch()?;
-            self.ops[call.first_at] = Inst::Math(O::Pos, saved, arg, arg);
-            arg = saved;
-            Some(self.slot(reg)?)
-        } else {
-            None
-        };
+        // A later argument may reuse any earlier register. Capture each
+        // non-final numeric argument exactly where its push occurred.
+        let mut args = [None; 3];
+        let arity = 1 + usize::from(call.second.is_some()) + usize::from(call.third.is_some());
+        for (i, reg) in [Some(call.argument), call.second, call.third]
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            let src = self.slot(reg)?;
+            args[i] = Some(if i + 1 == arity {
+                src
+            } else {
+                if *self.roots & (1 << src) != 0 {
+                    return None;
+                }
+                let push = if i == 0 {
+                    call.first_at
+                } else {
+                    call.second_at?
+                };
+                let saved = self.scratch()?;
+                self.ops[push] = Inst::Math(O::Pos, saved, src, src);
+                saved
+            });
+        }
+        let arg = args[0]?;
         let dst = self.slot(call.result)?;
         let mut out = Vec::new();
         let mut slots = [None; 24];
@@ -284,8 +296,7 @@ impl Expansion<'_> {
                 Action::Define(id) => {
                     let def = map.value(id)?;
                     let value = match def.origin {
-                        V::Argument(0) => arg,
-                        V::Argument(1) => second?,
+                        V::Argument(i) => (*args.get(i as usize)?)?,
                         V::Move(src) => slots[src.register as usize]?,
                         V::Integer(_) | V::NumberBits(_) => {
                             let bits = match def.origin {
@@ -308,8 +319,7 @@ impl Expansion<'_> {
                     // computation directly there when it cannot alias the argument.
                     let target = map.value(op.output?)?.register;
                     let output_slot = if target == result
-                        && dst != arg
-                        && Some(dst) != second
+                        && !args.contains(&Some(dst))
                         && expr.last()?.pc == fact.pc
                     {
                         dst
@@ -317,7 +327,7 @@ impl Expansion<'_> {
                         self.scratch()?
                     };
                     match op.kind {
-                        O::Named(ic) if a == arg && second.is_none() => {
+                        O::Named(ic) if a == arg && arity == 1 => {
                             let key = names.len() as u32;
                             names.push(code.ic.get(ic as usize)?.name.clone());
                             match self.ops[source] {
@@ -412,7 +422,7 @@ impl Expansion<'_> {
             target,
             map: Rc::clone(&code.structure_map),
             names,
-            arity: 1 + usize::from(second.is_some()),
+            arity,
         })
     }
 }
