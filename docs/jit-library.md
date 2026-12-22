@@ -6,6 +6,9 @@ in a fresh realm. It invokes six public functions with ordinary JavaScript
 arrays and reads the first loop's counters from each exported function's
 own code block. Input creation and library loading are outside the timer.
 
+The [cross-engine benchmark](jit-engines.md) uses the same exports and inputs
+with a shared JavaScript driver for Wustite, V8, JavaScriptCore and SpiderMonkey.
+
 ## Coverage
 
 | Export | Compiled work |
