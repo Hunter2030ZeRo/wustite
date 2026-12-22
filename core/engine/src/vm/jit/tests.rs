@@ -1551,3 +1551,5 @@ fn inline_predicates_before_forward_branches() {
         );
     }
 }
+
+mod library;

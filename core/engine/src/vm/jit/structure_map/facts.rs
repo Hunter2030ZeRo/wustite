@@ -490,7 +490,7 @@ impl Facts {
                     Some(dst.into()),
                 );
             }
-            I::JumpIfFalse { address, value } => {
+            I::JumpIfFalse { address, value } | I::LogicalAnd { address, value } => {
                 return self.compute(
                     pc,
                     O::JumpIf(address.as_u32(), false),
@@ -499,7 +499,7 @@ impl Facts {
                     None,
                 );
             }
-            I::JumpIfTrue { address, value } => {
+            I::JumpIfTrue { address, value } | I::LogicalOr { address, value } => {
                 return self.compute(
                     pc,
                     O::JumpIf(address.as_u32(), true),
