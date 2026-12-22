@@ -23,7 +23,18 @@ EXPECTED = {
 }
 
 
-def run(mode, command):
+# Captured with jit_library --peers --coverage --reference (finite VM budget).
+COVERAGE = {
+    "covariance": "3fb3b43e50f943e5",
+    "dot": "40b5018000000000",
+    "rows": "40b5018000000000",
+    "latin": "40c0000000000000",
+    "utf16": "40b0000000000000",
+    "callback": "41655ecde0000000",
+}
+
+
+def run(mode, command, expected):
     env = os.environ.copy()
     for key in ("WUSTITE_NUMBER_BACKEND", "WUSTITE_NO_INLINE", "NODE_OPTIONS"):
         env.pop(key, None)
@@ -32,7 +43,7 @@ def run(mode, command):
     text = subprocess.check_output(command, env=env, text=True, timeout=120)
     output, *counters = text.splitlines()
     results = json.loads(output)
-    if [r["name"] for r in results] != list(EXPECTED):
+    if [r["name"] for r in results] != list(expected):
         raise ValueError(f"{mode}: missing or reordered exports")
     native = mode in TIERS or mode in ("adaptive", "previous")
     if len(counters) != (len(results) if native else 0):
@@ -41,7 +52,7 @@ def run(mode, command):
     for i, result in enumerate(results):
         name = result["name"]
         checksum = result["checksum"]
-        if checksum != EXPECTED[name]:
+        if checksum != expected[name]:
             raise ValueError(f"{mode} {name}: unexpected result bits {checksum}")
         samples = result["batches"]
         calls = result["calls"]
@@ -71,11 +82,14 @@ def main():
     parser.add_argument("adaptive", help="jit_library built with jit-inferno")
     parser.add_argument("--previous", help="also run a previous adaptive jit_library binary")
     parser.add_argument("--pinned", help="also run jit_library built with jit-number-bench")
+    parser.add_argument("--coverage", action="store_true", help="run covariance and five focused cases")
     parser.add_argument("--node", default="node")
     parser.add_argument("--jsc", default="jsc")
     parser.add_argument("--js", default="js140", help="SpiderMonkey shell")
     parser.add_argument("--raw", type=Path, help="new CSV for all batch times and counters")
     args = parser.parse_args()
+    expected = COVERAGE if args.coverage else EXPECTED
+    flags = ["--peers", "--coverage"] if args.coverage else ["--peers"]
     if args.raw and args.raw.exists():
         parser.error(f"output already exists: {args.raw}")
     rows = []
@@ -83,21 +97,22 @@ def main():
         script = Path(directory) / "simple-statistics.cjs"
         bundle = ENGINE / "tests/assets/simple-statistics/simple-statistics.min.js"
         driver = ENGINE / "examples/jit_library.js"
-        script.write_bytes(bundle.read_bytes() + b"\n" + driver.read_bytes())
+        extra = (ENGINE / "examples/jit_coverage.js").read_bytes() if args.coverage else b""
+        script.write_bytes(b"\n".join([bundle.read_bytes(), extra, driver.read_bytes()]))
         commands = {
-            "adaptive": [args.adaptive, "--peers"],
+            "adaptive": [args.adaptive, *flags],
             "v8": [args.node, script],
             "jsc": [args.jsc, script],
             "spidermonkey": [args.js, script],
         }
         if args.pinned:
-            commands.update({tier: [args.pinned, "--peers"] for tier in TIERS})
+            commands.update({tier: [args.pinned, *flags] for tier in TIERS})
         if args.previous:
-            commands["previous"] = [args.previous, "--peers"]
+            commands["previous"] = [args.previous, *flags]
         modes = list(commands)
         for i in range(len(modes)):
             for mode in modes[i:] + modes[:i]:
-                rows.extend([[i + 1, *row] for row in run(mode, commands[mode])])
+                rows.extend([[i + 1, *row] for row in run(mode, commands[mode], expected)])
             print(f"Verified round {i + 1}/{len(modes)}", file=sys.stderr)
 
     if args.raw:
@@ -113,7 +128,7 @@ def main():
     writer.writerow(["metric", "function", *modes])
     for col, label in [(3, "first_us"), (4, "warm_us")]:
         totals = [0.0] * len(modes)
-        for name in EXPECTED:
+        for name in expected:
             times = [
                 statistics.median(r[col] for r in rows if r[1:3] == [mode, name]) / 1000
                 for mode in modes

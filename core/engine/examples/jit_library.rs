@@ -102,7 +102,18 @@ fn compare_peers(ctx: &mut boa_engine::Context) -> Result<(), Box<dyn std::error
         time::Instant,
     };
 
-    ctx.runtime_limits_mut().set_loop_iteration_limit(u64::MAX);
+    let extra = std::env::args().any(|a| a == "--coverage");
+    let cases = if extra {
+        ctx.eval(Source::from_bytes(include_str!("jit_coverage.js")))?;
+        ["covariance", "dot", "rows", "latin", "utf16", "callback"]
+    } else {
+        EXPORTS
+    };
+    if std::env::args().any(|a| a == "--reference") {
+        ctx.eval(Source::from_bytes("globalThis.referenceOnly=true"))?;
+    } else {
+        ctx.runtime_limits_mut().set_loop_iteration_limit(u64::MAX);
+    }
     let epoch = Instant::now();
     ctx.register_global_builtin_callable(
         js_string!("monotonicMillis"),
@@ -120,14 +131,22 @@ fn compare_peers(ctx: &mut boa_engine::Context) -> Result<(), Box<dyn std::error
             .ok_or("missing benchmark results")?
             .to_std_string_escaped()
     )?;
-    for name in EXPORTS {
+    for name in cases {
+        let path = if extra {
+            format!("coverageCases.{name}.fn")
+        } else {
+            format!("ss.{name}")
+        };
         let f = ctx
-            .eval(Source::from_bytes(&format!("ss.{name}")))?
+            .eval(Source::from_bytes(&path))?
             .as_object()
             .ok_or("missing export")?;
         let fun = f
             .downcast_ref::<OrdinaryFunction>()
             .ok_or("not an ordinary function")?;
+        if std::env::args().any(|a| a == "--dump") {
+            writeln!(io::stderr(), "{name}\n{}", fun.codeblock())?;
+        }
         let stats = fun
             .codeblock()
             .jit_loop_stats()
