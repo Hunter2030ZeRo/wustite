@@ -154,11 +154,12 @@ The JIT requires the literal integer exponent 2. It excludes ordinary
 leaf calls and stores in the same region. These guards need a live frame
 and are unavailable for offline compilation.
 
-### One- and two-argument leaf calls and object arrays
+### Leaf calls with one to three arguments and object arrays
 
 A Number region can inline one unconditional ordinary call per iteration.
-For a binary call such as `combine(i + 1, i * 2)`, the first numeric
-argument is saved at the push before evaluating the second expression.
+For calls such as `combine(i + 1, i * 2, i - 5)`, the shared structure map
+identifies each argument push. The planner saves each non-final numeric
+argument at its push because later expressions may reuse its register.
 Object field projection is limited to unary calls. A leaf may also return
 a numeric comparison or logical negation. Forward branches after the
 result pop are relocated when the leaf expands, allowing loops such as
@@ -187,7 +188,9 @@ site and rotates victims when full. Hits verify the live shape and any
 prototype shape. A megamorphic phase can therefore cool down again.
 
 For row projections, a 16-entry cache maps shared shapes to own numeric
-data slots within one scan. A miss performs shape lookup. Unique shapes
+data slots within one scan. Adjacent projections from the same root are
+processed in pairs. The scan borrows each row once and looks up both slot
+indices together. A miss performs shape lookup. Unique shapes
 bypass insertion. Missing own properties use the guarded prototype walk.
 Accessors and proxies cause fallback without invoking JavaScript in the scan.
 Separate temporary vectors still hold the projected columns. The cache
@@ -321,21 +324,28 @@ copies can use a register move, and two proven `"number"` tags let the
 compiler fold the comparison. A branch target clears that evidence.
 
 Inferno can also build [a local SSA graph](../core/engine/src/vm/jit/compiler/snakedance/number/optimize/reduction.rs)
-for a pure forward loop with `i++`, a strict upper bound, one read-only
-F64, F32 or I32 view and at most one data-dependent branch. The graph
-shares repeated loads of the same element. Phi inputs describe the next
+for a pure forward loop with `i++`, a strict upper bound, up to four
+read-only views and at most one data-dependent branch. An in-place
+increment and a copy/increment/copy sequence are both supported. The
+graph shares loads within a view and tracks each view separately.
+Numeric inputs include F64, F32, I32 and guarded numeric row projections.
+Latin-1 and UTF-16 loads produce code units for single-unit comparisons.
+Constants stay live across iterations. An inline temporary must have a
+definition on every path that reads it. Phi inputs describe the next
 accumulator values on each path. Only expressions needed by the comparison
 or backedge are emitted. XMM registers are recycled at last use. Excess
 register pressure, unsupported operations, unsafe copies and ambiguous
 temporary lifetimes leave the general kernel in charge.
 
 The fast path checks incoming numeric tags and the index once per batch.
-It requires an exact nonnegative signed 32-bit index and an upper bound
-equal to the borrowed view length, itself at most 2³¹ − 1. It uses the
+Both the index and bound must be exact integers in [0, 2³¹ − 1]. Each
+borrowed view must cover the bound. A shorter view takes the checked
+path even if the other views are long enough. The fast path uses the
 smaller of the remaining iterations and the poll budget, reserving one
 iteration for the general kernel. This restores all VM temporaries and
 tags at a poll or loop exit. Failed entry checks leave the private frame
-unchanged. See the [engine comparison](jit-reductions.md) for measurements.
+unchanged. See the [numeric](jit-reductions.md) and [mixed workload](jit-coverage.md)
+comparisons for measurements.
 
 ### Code generation and AOT use
 

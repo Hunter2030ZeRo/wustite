@@ -1,5 +1,8 @@
 # Inferno numeric reductions compared with three JavaScript engines
 
+See the [mixed workload comparison](jit-coverage.md) for the follow-up
+with covariance, object arrays, strings, callbacks and a rerun of this suite.
+
 The shared [simple-statistics driver](../core/engine/examples/jit_library.js)
 ran unchanged on the previous adaptive Wustite build (`6858c2c2`), the new
 build (`9a837def`), its three pinned Number tiers and three external
