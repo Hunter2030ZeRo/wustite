@@ -219,3 +219,38 @@ fn reductions_cross_batch_boundaries() {
         assert!(stats(&f).number_iterations > 130_000, "{name}");
     }
 }
+
+#[test]
+fn covariance_and_unequal_views() {
+    let ctx = &mut library();
+    eval(
+        ctx,
+        "var xs = Array.from({length:2048}, (_,i)=>i%19), ys = xs.map(x=>3-x*2)",
+    );
+    let f = function(ctx, "ss.sampleCovariance");
+    ctx.runtime_limits_mut().set_loop_iteration_limit(100_000);
+    let expected = eval(ctx, "ss.sampleCovariance(xs,ys)");
+    ctx.runtime_limits_mut().set_loop_iteration_limit(u64::MAX);
+    assert_eq!(eval(ctx, "ss.sampleCovariance(xs,ys)"), expected);
+    assert!(stats(&f).number_iterations > 1900);
+    assert!(
+        ctx.eval(Source::from_bytes("ss.sampleCovariance(xs,ys.slice(1))"))
+            .is_err()
+    );
+
+    eval(
+        ctx,
+        "function dot(a,b){let s=0;for(let i=0;i<a.length;i++)s+=a[i]*b[i];return s}",
+    );
+    let dot = function(ctx, "dot");
+    let expected = eval(ctx, "dot(xs,ys)");
+    assert!(stats(&dot).number_iterations > 1900);
+    assert_eq!(eval(ctx, "dot(xs,ys.concat(99))"), expected);
+    assert!(
+        eval(ctx, "dot(xs,ys.slice(1))")
+            .as_number()
+            .unwrap()
+            .is_nan()
+    );
+    assert_eq!(eval(ctx, "dot(xs,ys)"), expected);
+}

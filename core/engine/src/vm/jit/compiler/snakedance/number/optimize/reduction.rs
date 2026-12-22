@@ -1,7 +1,7 @@
-//! Single-view numeric reductions. Build SSA for a pure iteration, following
+//! Multi-view numeric reductions. Build SSA for a pure iteration, following
 //! at most one data-dependent diamond. The checked kernel runs the last
 //! iteration so every VM temporary and tag is materialized at the poll.
-use super::super::{Frame, Inst, Kernel, Kind, N, O, View, Writer};
+use super::super::{Frame, Inst, Kernel, Kind, N, O, VIEW_BASE, View, Writer};
 use std::mem::offset_of;
 
 type Id = usize;
@@ -10,7 +10,7 @@ type Id = usize;
 // expressions, including repeated reads from the immutable view at i.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Expr {
-    Element,
+    Element(u8),
     Abs(Id),
     Binary(O, Id, Id),
 }
@@ -70,7 +70,11 @@ fn copy(op: Inst) -> Option<(u8, u8)> {
 impl Reduction {
     fn read(kernel: Kernel<'_>) -> Option<Self> {
         if kernel.slots != kernel.width
-            || !matches!(kernel.arrays, [(_, Kind::F64 | Kind::I32 | Kind::F32)])
+            || kernel.arrays.len() > VIEW_BASE.len()
+            || kernel
+                .arrays
+                .iter()
+                .any(|&(_, kind)| !matches!(kind, Kind::F64 | Kind::I32 | Kind::F32))
         {
             return None;
         }
@@ -128,7 +132,7 @@ impl Reduction {
         // Carry it explicitly or decline the specialization.
         if (yes.written ^ no.written) & !graph.inputs != 0
             || graph.inputs & kernel.roots != 0
-            || !graph.nodes.contains(&Expr::Element)
+            || !graph.nodes.iter().any(|n| matches!(n, Expr::Element(_)))
             || !matches!(yes.slots[index as usize], Value::Index)
             || !matches!(no.slots[index as usize], Value::Index)
         {
@@ -189,8 +193,9 @@ impl Reduction {
                     }
                     v
                 }
-                Inst::Index(_, 0, key) if matches!(get(key), Value::Index) => {
-                    self.define(Expr::Element)
+                Inst::Index(_, view, key) if matches!(get(key), Value::Index) => {
+                    k.arrays.get(view as usize)?;
+                    self.define(Expr::Element(view))
                 }
                 Inst::Intrinsic(..) | Inst::Set(..) => Value::Opaque,
                 Inst::NumberLiteral(_) => Value::Name,
@@ -257,7 +262,7 @@ impl Reduction {
 // Entry and backedge values keep their XMM homes. Allocate only values
 // reachable from a phi or the branch, recycling temporaries at last use.
 impl Reduction {
-    fn body(&self, w: &mut Writer, kind: Kind) -> Option<()> {
+    fn body(&self, w: &mut Writer, arrays: &[(u8, Kind)]) -> Option<()> {
         let end = N + self.nodes.len();
         let mut last = vec![0; end];
         for &(_, a, b) in &self.phis {
@@ -274,7 +279,7 @@ impl Reduction {
                 continue;
             }
             match *node {
-                Expr::Element => {}
+                Expr::Element(_) => {}
                 Expr::Abs(a) => last[a] = last[a].max(id),
                 Expr::Binary(_, a, b) => {
                     last[a] = last[a].max(id);
@@ -303,7 +308,7 @@ impl Reduction {
             })?;
             free_at[d as usize] = last[id];
             match *node {
-                Expr::Element => w.load_element(kind, d, 9),
+                Expr::Element(v) => w.load_element(arrays[v as usize].1, d, VIEW_BASE[v as usize]),
                 Expr::Abs(src) => {
                     w.copy_number(d, 14);
                     w.xmm(0x66, 0x55, d, regs[src]);
@@ -351,7 +356,7 @@ impl Reduction {
         Some(())
     }
 
-    fn emit(&self, kind: Kind) -> Option<Vec<u8>> {
+    fn emit(&self, arrays: &[(u8, Kind)]) -> Option<Vec<u8>> {
         let mut w = Writer::default();
         let mut skip = Vec::new();
         let value = |slot: u8| offset_of!(Frame, values) + 8 * slot as usize;
@@ -376,22 +381,28 @@ impl Reduction {
         w.xmm(0x66, 0x2e, 15, self.index);
         skip.push(w.jcc(0x8a));
         skip.push(w.jcc(0x85));
-        // The JavaScript bound must equal the physical view length.
-        let view = offset_of!(Frame, views);
-        w.0.extend([0x48, 0x8b, 0x97]);
-        w.0.extend(((view + offset_of!(View, len)) as u32).to_le_bytes());
-        w.0.extend([0x48, 0x81, 0xfa]);
-        w.0.extend(i32::MAX.to_le_bytes());
-        skip.push(w.jcc(0x87));
-        w.xmm(0xf2, 0x2a, 15, 2);
+        // EDX = exact, nonnegative JS bound. It may come from another
+        // array or an ordinary property. Guard every live view separately.
         w.scalar(
             0x10,
             self.index,
             offset_of!(Frame, fields) + 8 * self.bound as usize,
         );
+        w.xmm(0xf2, 0x2c, 2, self.index);
+        w.0.extend([0x85, 0xd2]);
+        skip.push(w.jcc(0x88));
+        w.xmm(0xf2, 0x2a, 15, 2);
         w.xmm(0x66, 0x2e, 15, self.index);
         skip.push(w.jcc(0x8a));
         skip.push(w.jcc(0x85));
+        for (v, &base) in VIEW_BASE[..arrays.len()].iter().enumerate() {
+            let view = offset_of!(Frame, views) + size_of::<View>() * v;
+            w.0.extend([0x48, 0x3b, 0x97]); // cmp rdx, [view.len]
+            w.0.extend(((view + offset_of!(View, len)) as u32).to_le_bytes());
+            skip.push(w.jcc(0x87));
+            w.0.extend([0x48 | ((base >> 3) << 2), 0x8b, 0x87 | ((base & 7) << 3)]);
+            w.0.extend(((view + offset_of!(View, data)) as u32).to_le_bytes());
+        }
         // prefix = min(len - i - 1, limit) - 1. Use signed comparisons
         // until a positive prefix is proven. No arithmetic can wrap here.
         w.0.extend([0x29, 0xc2, 0xff, 0xca]); // sub edx,eax; dec edx
@@ -404,10 +415,8 @@ impl Reduction {
         skip.push(w.jcc(0x8e));
         w.0.extend([0xff, 0xca, 0x89, 0xd1]); // dec edx; mov ecx,edx
         w.0.extend([0xff, 0xc0, 0x01, 0xc2]); // inc eax; add edx,eax
-        w.0.extend([0x4c, 0x8b, 0x8f]);
-        w.0.extend(((view + offset_of!(View, data)) as u32).to_le_bytes());
         let head = w.0.len();
-        self.body(&mut w, kind)?;
+        self.body(&mut w, arrays)?;
         w.0.extend([0xff, 0xc0, 0x39, 0xd0]); // inc eax; cmp eax,edx
         let more = w.jcc(0x82);
         w.bind(more, head);
@@ -425,13 +434,18 @@ impl Reduction {
 }
 
 pub(super) fn prefix(kernel: Kernel<'_>) -> Option<Vec<u8>> {
-    Reduction::read(kernel)?.emit(kernel.arrays.first()?.1)
+    Reduction::read(kernel)?.emit(kernel.arrays)
 }
 
 #[test]
 fn reduction_prefix_matches_checked_frame_at_exits_and_polls() {
     use super::super::{Checks, generate};
-    let arrays = [(3, Kind::F64)];
+    let arrays = [
+        (3, Kind::F64),
+        (5, Kind::F32),
+        (6, Kind::I32),
+        (7, Kind::F64),
+    ];
     let ops = [
         Inst::CopyPrimitive(0, 1),
         Inst::Math(O::Inc, 2, 0, 0),
@@ -441,15 +455,19 @@ fn reduction_prefix_matches_checked_frame_at_exits_and_polls() {
         Inst::Unless(0, 1, false, usize::MAX),
         Inst::Index(2, 0, 1),
         Inst::Compare(O::GreaterThan, 0, 2, 4),
-        Inst::Truth(0, false, 11),
-        Inst::Index(2, 0, 1),
+        Inst::Truth(0, false, 15),
+        Inst::Index(2, 1, 1),
+        Inst::Index(0, 2, 1),
+        Inst::Math(O::Add, 2, 2, 0),
+        Inst::Index(0, 3, 1),
+        Inst::Math(O::Mul, 2, 2, 0),
         Inst::CopyPrimitive(4, 2),
     ];
-    let checks = ops.map(|op| Checks::new(op, 8, 31, &arrays));
+    let checks = ops.map(|op| Checks::new(op, 0xe8, 255, &arrays));
     let kernel = Kernel {
-        slots: 5,
-        width: 5,
-        roots: 8,
+        slots: 8,
+        width: 8,
+        roots: 0xe8,
         arrays: &arrays,
         ops: &ops,
         checks: &checks,
@@ -458,11 +476,13 @@ fn reduction_prefix_matches_checked_frame_at_exits_and_polls() {
         reuse_index: 0,
     };
     let graph = Reduction::read(kernel).unwrap();
-    assert_eq!(graph.nodes.len(), 1);
+    assert_eq!(graph.nodes.len(), 6);
     assert!(prefix(kernel).is_some());
     let slow = generate(&kernel).unwrap().install().unwrap();
     let fast = super::inferno(kernel).unwrap().install().unwrap();
     let data = [-0., 0., -3., f64::NAN, 4., 3., -1., 8., -1., 10.];
+    let floats = [1.5f32; 10];
+    let ints = [1i32; 9];
     for start in [
         -1.,
         -0.,
@@ -477,7 +497,7 @@ fn reduction_prefix_matches_checked_frame_at_exits_and_polls() {
         2_147_483_647.,
     ] {
         for limit in [1, 2, 3, 7, 9, 10, 65_536] {
-            for bound in [4., 10., 11.] {
+            for bound in [4., 4.5, 9., 10., 11., f64::NAN, f64::INFINITY] {
                 for tag in [0, super::super::BOOLEAN] {
                     let mut frame = Frame {
                         limit,
@@ -487,6 +507,15 @@ fn reduction_prefix_matches_checked_frame_at_exits_and_polls() {
                         data: data.as_ptr().cast(),
                         len: data.len() as u64,
                     };
+                    frame.views[1] = View {
+                        data: floats.as_ptr().cast(),
+                        len: floats.len() as u64,
+                    };
+                    frame.views[2] = View {
+                        data: ints.as_ptr().cast(),
+                        len: ints.len() as u64,
+                    };
+                    frame.views[3] = frame.views[0];
                     frame.fields[0] = bound;
                     frame.values[1] = start;
                     frame.values[4] = -0.;
