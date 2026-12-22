@@ -309,10 +309,33 @@ use the general control-flow emitter.
 
 For Number loops Inferno reuses identical arithmetic without changing the
 order of operands. It keeps view addresses in volatile registers for one
-batch and can reuse an exact index across loads. Each load still checks
-the length of its own view. Narrow integer and Uint32 loads clobber the converted index.
+batch and can reuse an exact index across loads. In the general kernel each load
+still checks the length of its own view. Narrow integer and Uint32 loads clobber the converted index.
 Neither optimizer reassociates floating-point expressions or assumes
 that signed zero and NaN are absent.
+
+### Counted Number reductions
+
+Graviton and Inferno propagate known tags within a basic block. Numeric
+copies can use a register move, and two proven `"number"` tags let the
+compiler fold the comparison. A branch target clears that evidence.
+
+Inferno can also build [a local SSA graph](../core/engine/src/vm/jit/compiler/snakedance/number/optimize/reduction.rs)
+for a pure forward loop with `i++`, a strict upper bound, one read-only
+F64, F32 or I32 view and at most one data-dependent branch. The graph
+shares repeated loads of the same element. Phi inputs describe the next
+accumulator values on each path. Only expressions needed by the comparison
+or backedge are emitted. XMM registers are recycled at last use. Excess
+register pressure, unsupported operations, unsafe copies and ambiguous
+temporary lifetimes leave the general kernel in charge.
+
+The fast path checks incoming numeric tags and the index once per batch.
+It requires an exact nonnegative signed 32-bit index and an upper bound
+equal to the borrowed view length, itself at most 2³¹ − 1. It uses the
+smaller of the remaining iterations and the poll budget, reserving one
+iteration for the general kernel. This restores all VM temporaries and
+tags at a poll or loop exit. Failed entry checks leave the private frame
+unchanged. See the [engine comparison](jit-reductions.md) for measurements.
 
 ### Code generation and AOT use
 
@@ -399,9 +422,21 @@ by destination. A single direct promotion gives `[0, 1]` and increments
 `direct_inferno`. The pinned Number comparison and preinstalled AOT code
 retain their selected backends.
 
-The weights and thresholds are experimental. They estimate useful work
-from loop structure and successful execution, without measuring how much
-faster the next image would actually be. There is no background compilation,
+Adaptive Number promotion from Graviton to Inferno can measure a
+[short trial](../core/engine/src/vm/jit/compiler/snakedance/number/trial.rs).
+When promotion becomes due with an average batch length of at least
+1,024, it collects five Graviton batches, retains that image and times
+five Inferno batches. Samples cover the native batch including its frame
+and view preparation. Compilation and VM writeback are outside the timer.
+All ten batches must have the same length of at least 1,024. Different
+lengths, guard failures or recovered batches invalidate the comparison.
+If the Inferno median exceeds the Graviton median by more than 8%, restore
+the retained image and stop promoting this plan. Each batch is charged
+to the tier that actually ran it. `LoopStats.number_tier_trials` counts
+candidate installs with a baseline and `number_tier_rollbacks` counts
+restorations. Direct jumps, fixed scheduling and pinned tiers skip the trial.
+
+The weights, thresholds and noise margin are experimental. There is no background compilation,
 global code-cache budget or arbitrary instruction-level deoptimization.
 
 ## Reproduction

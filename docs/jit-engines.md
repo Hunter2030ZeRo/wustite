@@ -1,5 +1,8 @@
 # Comparing Wustite, V8, JavaScriptCore and SpiderMonkey
 
+See the [follow-up comparison after Inferno reduction optimization](jit-reductions.md)
+for the newer results and a rerun of this baseline.
+
 The [shared JavaScript driver](../core/engine/examples/jit_library.js) calls
 six exports of [simple-statistics 7.8.8](jit-library.md). It uses the same
 unmodified UMD bundle and 16,384-element inputs on each engine. This is
