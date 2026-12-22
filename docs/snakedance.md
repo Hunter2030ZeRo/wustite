@@ -55,6 +55,12 @@ bytecode budget as the integer path.
   decrement, multiplication and division require numeric inputs. Relational
   branches check ordered comparisons, including the unordered NaN case.
   Unsupported conversions, string addition and BigInt stay interpreted.
+- Numeric comparisons can produce JavaScript Boolean results for
+  `==`, `!=`, `===`, `!==`, `<`, `<=`, `>` and `>=`. Both numeric equality
+  forms reject NaN and treat signed zeros as equal. Conditions accept
+  Numbers and Booleans. NaN and both zeros are falsy. A separate frame
+  tag preserves Boolean results on moves, branches, polls and return
+  to the interpreter. A mixed comparison that needs coercion replays.
 - Unary plus and minus, bitwise complement, AND, OR, XOR, signed and
   unsigned shifts and the bytecode's `ToInt32` conversion share the same
   Number plan, including in eligible inlined leaves. The bitwise path

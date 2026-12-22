@@ -36,7 +36,10 @@ impl Executable {
 impl Inst {
     fn destination(self) -> Option<u8> {
         match self {
-            Self::Set(d, _)
+            Self::Boolean(d, _)
+            | Self::CopyPrimitive(d, _)
+            | Self::Compare(_, d, ..)
+            | Self::Set(d, _)
             | Self::Move(d, _)
             | Self::Field(d, _)
             | Self::Index(d, ..)
@@ -51,7 +54,7 @@ impl Inst {
 fn joins(ops: &[Inst]) -> u128 {
     let mut mask = 0;
     for &op in ops {
-        if let Inst::Jump(t) | Inst::Unless(_, _, _, t) = op
+        if let Inst::Jump(t) | Inst::Truth(_, _, t) | Inst::Unless(_, _, _, t) = op
             && t != usize::MAX
         {
             mask |= 1 << t;
@@ -76,6 +79,9 @@ fn reduce_checks(kernel: Kernel<'_>, joins: u128) -> Box<[Checks]> {
                 }
                 numeric |= 1 << s;
             }
+        }
+        if let Inst::CopyPrimitive(d, _) = kernel.ops[i] {
+            numeric &= !(1 << d);
         }
         if let Some(tag) = check.tag {
             let d = kernel.ops[i].destination().expect("tagged definition");
@@ -186,7 +192,10 @@ fn inferno(kernel: Kernel<'_>) -> Option<Image> {
                 .then_some(key)
             }
             Inst::Rem(_, _, k) => (k as u32).is_power_of_two().then_some(d),
-            Inst::Set(..) | Inst::Math(super::O::Rem, ..) => None,
+            Inst::Compare(..)
+            | Inst::Boolean(..)
+            | Inst::Set(..)
+            | Inst::Math(super::O::Rem, ..) => None,
             Inst::Math(kind, ..) if kind.is_numeric_transform() => None,
             _ => eax.filter(|s| *s != d),
         };

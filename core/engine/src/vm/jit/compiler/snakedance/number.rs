@@ -21,6 +21,7 @@ use std::mem::{offset_of, size_of};
 const N: usize = 14; // XMM14 and XMM15 are scratch.
 const VIEWS: usize = 4;
 const FIELDS: usize = 8;
+const BOOLEAN: u8 = u8::MAX;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -33,7 +34,7 @@ struct View {
 #[derive(Default)]
 struct Frame {
     values: [f64; N],
-    // Zero denotes a Number. Remaining tags name an original VM register.
+    // Zero denotes a Number, BOOLEAN a Boolean. Other tags identify roots or rows.
     tags: [u8; N],
     fields: [f64; FIELDS],
     views: [View; VIEWS],
@@ -57,6 +58,10 @@ enum Kind {
 #[derive(Clone, Copy)]
 enum Inst {
     Set(u8, u64),
+    Boolean(u8, bool),
+    Compare(O, u8, u8, u8),
+    Truth(u8, bool, usize),
+    CopyPrimitive(u8, u8),
     Move(u8, u8),
     Project(u8, u8),
     Field(u8, u8),
@@ -79,13 +84,16 @@ struct Checks {
 impl Checks {
     fn new(op: Inst, roots: u16, tagged: u16, arrays: &[(u8, Kind)]) -> Self {
         let inputs = match op {
-            Inst::Math(_, _, a, b) | Inst::Unless(a, b, _, _) => [Some(a), (a != b).then_some(b)],
+            Inst::Compare(_, _, a, b) | Inst::Math(_, _, a, b) | Inst::Unless(a, b, _, _) => {
+                [Some(a), (a != b).then_some(b)]
+            }
             Inst::Move(_, s) if roots & (1 << s) == 0 => [Some(s), None],
             Inst::Rem(_, k, _) | Inst::Index(_, _, k) => [Some(k), None],
             _ => [None, None],
         }
         .map(|r| r.filter(|s| tagged & (1 << s) != 0));
         let tag = match op {
+            Inst::Compare(..) | Inst::Boolean(..) => Some(BOOLEAN),
             Inst::Move(_, s) if roots & (1 << s) != 0 => Some(s + 1),
             Inst::Index(_, v, _) if matches!(arrays[v as usize].1, Kind::Records(_)) => {
                 Some(N as u8 + 1 + v)
@@ -217,6 +225,10 @@ impl Plan {
                     writes |= 1 << d;
                     match v.origin {
                         V::Move(src) => Inst::Move(d, slot(src.register)?),
+                        V::Boolean(value) => {
+                            special = true;
+                            Inst::Boolean(d, value)
+                        }
                         V::NumberBits(bits) => {
                             special = true;
                             Inst::Set(d, bits)
@@ -282,6 +294,10 @@ impl Plan {
                                     Inst::Field(dst, (fields.len() - 1) as u8)
                                 }
                             }
+                            kind if kind.is_comparison() => {
+                                special = true;
+                                Inst::Compare(kind, dst, lhs, rhs?)
+                            }
                             O::Rem => {
                                 special = true;
                                 match op.rhs?.value.and_then(|v| map.value(v)).map(|v| v.origin) {
@@ -302,6 +318,17 @@ impl Plan {
                             }
                             _ => return None,
                         }
+                    } else if let O::JumpIf(pc, truth) = op.kind {
+                        special = true;
+                        let target = if !tested && pc == site.end {
+                            tested = true;
+                            usize::MAX
+                        } else if counted {
+                            forward(pc)?
+                        } else {
+                            return None;
+                        };
+                        Inst::Truth(lhs, truth, target)
                     } else {
                         let rhs = rhs?;
                         // UCOMISD signals unordered via CF and ZF. Compare
@@ -370,6 +397,24 @@ impl Plan {
                 && roots & (1 << s) != 0
             {
                 tagged |= 1 << d;
+            }
+        }
+        // A comparison may flow through moves and branch joins. Keep the
+        // type in the private frame so a Boolean can never become a JS Number.
+        if ops
+            .iter()
+            .any(|i| matches!(i, Inst::Truth(..) | Inst::Compare(..) | Inst::Boolean(..)))
+        {
+            tagged |= writes;
+            for op in &mut ops {
+                match *op {
+                    Inst::Truth(src, ..) => tagged |= 1 << src,
+                    Inst::Move(dst, src) if roots & (1 << src) == 0 => {
+                        tagged |= (1 << src) | (1 << dst);
+                        *op = Inst::CopyPrimitive(dst, src);
+                    }
+                    _ => {}
+                }
             }
         }
         let checks = ops
@@ -614,7 +659,12 @@ impl NumberCode {
             if let Some(n) = v.as_number() {
                 f.values[i] = n;
             } else if p.tagged & (1 << i) != 0 {
-                f.tags[i] = (i + 1) as u8;
+                if let Some(b) = v.as_boolean() {
+                    f.tags[i] = BOOLEAN;
+                    f.values[i] = f64::from(u8::from(b));
+                } else {
+                    f.tags[i] = (i + 1) as u8;
+                }
             } else {
                 return None;
             }
@@ -637,6 +687,8 @@ impl NumberCode {
         for (i, &r) in p.regs.iter().enumerate() {
             let v = if f.tags[i] == 0 {
                 JsValue::from(f.values[i])
+            } else if f.tags[i] == BOOLEAN {
+                JsValue::from(f.values[i] != 0.)
             } else if f.tags[i] as usize > N {
                 let view = f.tags[i] as usize - N - 1;
                 let (root, _) = *p.arrays.get(view)?;
@@ -774,6 +826,32 @@ fn generate(kernel: &Kernel<'_>) -> Option<Image> {
             Inst::Jump(t) => {
                 links.push((writer.jump(), t));
                 continue;
+            }
+            Inst::Truth(src, truth, t) => {
+                writer.primitive_tag(src, None, &mut fail);
+                writer.xmm(0x66, 0x57, 15, 15); // zero
+                writer.xmm(0x66, 0x2e, src, 15);
+                // ZF is set for both zero and unordered (NaN).
+                let at = writer.jcc(if truth { 0x85 } else { 0x84 });
+                if t == usize::MAX {
+                    done = Some(at);
+                } else {
+                    links.push((at, t));
+                }
+                continue;
+            }
+            Inst::Boolean(dst, value) => {
+                writer.literal(dst, f64::from(u8::from(value)).to_bits());
+                dst
+            }
+            Inst::CopyPrimitive(dst, src) => {
+                writer.primitive_tag(src, Some(dst), &mut fail);
+                writer.xmm(0xf2, 0x10, dst, src);
+                continue;
+            }
+            Inst::Compare(kind, dst, a, b) => {
+                writer.compare_numbers(kind, dst, a, b)?;
+                dst
             }
             Inst::Unless(a, b, equal, t) => {
                 writer.xmm(0x66, 0x2e, a, b); // unordered is neither above nor above/equal

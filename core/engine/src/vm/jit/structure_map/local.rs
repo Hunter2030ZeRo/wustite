@@ -171,7 +171,8 @@ mod decode {
                 let target = match action {
                     Action::Jump(t) => Some(t),
                     Action::Compute(s) => match facts.sites[s.0 as usize].kind {
-                        Operation::JumpUnlessLess(t)
+                        Operation::JumpIf(t, _)
+                        | Operation::JumpUnlessLess(t)
                         | Operation::JumpUnlessLessEqual(t)
                         | Operation::JumpUnlessGreater(t)
                         | Operation::JumpUnlessGreaterEqual(t) => Some(t),

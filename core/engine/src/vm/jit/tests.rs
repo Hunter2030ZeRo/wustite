@@ -1022,3 +1022,44 @@ fn dynamic_remainder_handles_sign_zero_and_division_traps() {
         assert!(s.bailouts > 0, "{rhs}: {s:?}");
     }
 }
+
+#[test]
+fn predicates_keep_boolean_values_and_ordered_nan_semantics() {
+    for op in ["==", "!=", "===", "!==", "<", "<=", ">", ">="] {
+        let src = format!(
+            "(function(x){{let result=false;for(let i=0;i<500;i++)result=x{op}0;return result;}})"
+        );
+        let ctx = &mut Context::default();
+        let f = function(ctx, &src);
+        for x in [f64::NAN, -0., 0., -1., 1., f64::INFINITY] {
+            let run = |ctx: &mut Context| {
+                f.call(&JsValue::undefined(), &[x.into()], ctx)
+                    .unwrap()
+                    .as_boolean()
+                    .unwrap()
+            };
+            ctx.runtime_limits_mut().set_loop_iteration_limit(1000);
+            let expected = run(ctx);
+            ctx.runtime_limits_mut().set_loop_iteration_limit(u64::MAX);
+            assert_eq!(run(ctx), expected, "{op} {x}");
+        }
+        assert!(stats(&f).number_iterations > 2800, "{op} {:?}", stats(&f));
+    }
+}
+
+#[test]
+fn truth_guards_preserve_types_on_joins_and_bail_out_for_objects() {
+    let src = "(function(x){let r=0;for(let i=0;i<200;i++){if(x)r++;else r--;}return r;})";
+    for arg in ["true", "false", "-0", "NaN", "3.125", "-Infinity"] {
+        let s = differential_number(src, arg);
+        assert!(s.number_iterations > 300, "{arg} {s:?}");
+    }
+    for arg in ["({})", "'text'", "undefined", "null"] {
+        assert_eq!(differential_number(src, arg).number_iterations, 0);
+    }
+    let stats = differential_number(
+        "(function(x){let r=0;for(let i=0;i<200;i++){if(i===x)r+=5;else r++;}return r;})",
+        "137",
+    );
+    assert!(stats.number_iterations > 300, "{stats:?}");
+}

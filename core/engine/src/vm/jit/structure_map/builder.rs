@@ -234,7 +234,9 @@ pub(super) fn tally(
         Action::Compute(id) => {
             total[0] += 1;
             let kind = sites[id.0 as usize].kind;
-            if kind.is_numeric_transform()
+            if kind.is_comparison()
+                || matches!(kind, Operation::JumpIf(..))
+                || kind.is_numeric_transform()
                 || matches!(
                     kind,
                     Operation::Element

@@ -52,6 +52,8 @@ pub enum ValueOrigin {
     Integer(i32),
     /// IEEE 754 Number constant, preserving signed zero.
     NumberBits(u64),
+    /// Boolean constant.
+    Boolean(bool),
     /// Other primitive constant.
     Primitive,
     /// Binding table index. Resolution can have observable effects.
@@ -110,6 +112,24 @@ pub enum Operation {
     Pos,
     /// Unary minus.
     Neg,
+    /// Loose equality.
+    Eq,
+    /// Loose inequality.
+    NotEq,
+    /// Strict equality.
+    StrictEq,
+    /// Strict inequality.
+    StrictNotEq,
+    /// Greater than.
+    GreaterThan,
+    /// Greater than or equal.
+    GreaterThanOrEq,
+    /// Less than.
+    LessThan,
+    /// Less than or equal.
+    LessThanOrEq,
+    /// Jump when the condition has the requested truth value.
+    JumpIf(u32, bool),
     /// JavaScript remainder. Integral specializations require guards.
     Rem,
     /// Read a named property using the bytecode inline cache index.
@@ -133,6 +153,20 @@ pub enum Operation {
 }
 
 impl Operation {
+    pub(in crate::vm::jit) fn is_comparison(self) -> bool {
+        matches!(
+            self,
+            Self::Eq
+                | Self::NotEq
+                | Self::StrictEq
+                | Self::StrictNotEq
+                | Self::GreaterThan
+                | Self::GreaterThanOrEq
+                | Self::LessThan
+                | Self::LessThanOrEq
+        )
+    }
+
     pub(in crate::vm::jit) fn is_numeric_transform(self) -> bool {
         matches!(
             self,
@@ -242,6 +276,7 @@ impl Facts {
                 r,
                 ValueOrigin::Operation(id),
                 match kind {
+                    k if k.is_comparison() => Fact::Proven(SlotType::Boolean),
                     Operation::Named(_) | Operation::Length(_) | Operation::Element => {
                         Fact::Unknown
                     }
@@ -275,9 +310,8 @@ impl Facts {
             I::StoreInt8 { dst, value } => (dst, V::Integer(value.into()), Fact::Proven(T::Int32)),
             I::StoreInt16 { dst, value } => (dst, V::Integer(value.into()), Fact::Proven(T::Int32)),
             I::StoreInt32 { dst, value } => (dst, V::Integer(value), Fact::Proven(T::Int32)),
-            I::StoreFalse { dst } | I::StoreTrue { dst } => {
-                (dst, V::Primitive, Fact::Proven(T::Boolean))
-            }
+            I::StoreFalse { dst } => (dst, V::Boolean(false), Fact::Proven(T::Boolean)),
+            I::StoreTrue { dst } => (dst, V::Boolean(true), Fact::Proven(T::Boolean)),
             I::StoreNull { dst } => (dst, V::Primitive, Fact::Proven(T::Null)),
             I::StoreUndefined { dst } => (dst, V::Primitive, Fact::Proven(T::Undefined)),
             I::StoreFloat { dst, value } => (
@@ -365,6 +399,84 @@ impl Facts {
             }
             I::Neg { value } => {
                 return self.compute(pc, O::Neg, value.into(), None, Some(value.into()));
+            }
+            I::Eq { dst, lhs, rhs } => {
+                return self.compute(pc, O::Eq, lhs.into(), Some(rhs.into()), Some(dst.into()));
+            }
+            I::NotEq { dst, lhs, rhs } => {
+                return self.compute(pc, O::NotEq, lhs.into(), Some(rhs.into()), Some(dst.into()));
+            }
+            I::StrictEq { dst, lhs, rhs } => {
+                return self.compute(
+                    pc,
+                    O::StrictEq,
+                    lhs.into(),
+                    Some(rhs.into()),
+                    Some(dst.into()),
+                );
+            }
+            I::StrictNotEq { dst, lhs, rhs } => {
+                return self.compute(
+                    pc,
+                    O::StrictNotEq,
+                    lhs.into(),
+                    Some(rhs.into()),
+                    Some(dst.into()),
+                );
+            }
+            I::GreaterThan { dst, lhs, rhs } => {
+                return self.compute(
+                    pc,
+                    O::GreaterThan,
+                    lhs.into(),
+                    Some(rhs.into()),
+                    Some(dst.into()),
+                );
+            }
+            I::GreaterThanOrEq { dst, lhs, rhs } => {
+                return self.compute(
+                    pc,
+                    O::GreaterThanOrEq,
+                    lhs.into(),
+                    Some(rhs.into()),
+                    Some(dst.into()),
+                );
+            }
+            I::LessThan { dst, lhs, rhs } => {
+                return self.compute(
+                    pc,
+                    O::LessThan,
+                    lhs.into(),
+                    Some(rhs.into()),
+                    Some(dst.into()),
+                );
+            }
+            I::LessThanOrEq { dst, lhs, rhs } => {
+                return self.compute(
+                    pc,
+                    O::LessThanOrEq,
+                    lhs.into(),
+                    Some(rhs.into()),
+                    Some(dst.into()),
+                );
+            }
+            I::JumpIfFalse { address, value } => {
+                return self.compute(
+                    pc,
+                    O::JumpIf(address.as_u32(), false),
+                    value.into(),
+                    None,
+                    None,
+                );
+            }
+            I::JumpIfTrue { address, value } => {
+                return self.compute(
+                    pc,
+                    O::JumpIf(address.as_u32(), true),
+                    value.into(),
+                    None,
+                    None,
+                );
             }
             I::Mod { dst, lhs, rhs } => {
                 return self.compute(pc, O::Rem, lhs.into(), Some(rhs.into()), Some(dst.into()));
