@@ -1480,7 +1480,11 @@ fn compare_single_unit_literals_and_recover_strings() {
         ("'\\ud83d'", "'가😀a'.repeat(500)"),
         ("'\\0'", "'a\\0'.repeat(500)"),
     ] {
-        for compare in [format!("s[i]==={literal}"), format!("{literal}<=s[i]")] {
+        for compare in [
+            format!("s[i]==={literal}"),
+            format!("s[i]!=={literal}"),
+            format!("{literal}<=s[i]"),
+        ] {
             let src = format!(
                 "(function(s){{let n=0;for(let i=0;i<s.length;i++){{if({compare})n++;}}return n;}})"
             );

@@ -11,6 +11,7 @@ type Id = usize;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Expr {
     Element(u8),
+    Constant(u64),
     Abs(Id),
     Binary(O, Id, Id),
 }
@@ -19,13 +20,14 @@ enum Expr {
 struct Condition {
     lhs: Id,
     rhs: Id,
-    equal: bool,
+    otherwise: u8,
 }
 
 #[derive(Clone, Copy)]
 enum Value {
     Number(Id),
     Row(Id),
+    Unit(Id),
     Index,
     Name,
     Boolean(bool),
@@ -75,7 +77,13 @@ impl Reduction {
             || kernel.arrays.iter().any(|&(_, kind)| {
                 !matches!(
                     kind,
-                    Kind::F64 | Kind::I32 | Kind::F32 | Kind::Records(_) | Kind::Column(_)
+                    Kind::F64
+                        | Kind::I32
+                        | Kind::F32
+                        | Kind::Latin1
+                        | Kind::Utf16
+                        | Kind::Records(_)
+                        | Kind::Column(_)
                 )
             })
         {
@@ -174,6 +182,17 @@ impl Reduction {
         Some(id)
     }
 
+    fn operands(&mut self, a: Value, b: Value, units: bool) -> Option<(Id, Id)> {
+        if units {
+            let (Value::Unit(a), Value::Unit(b)) = (a, b) else {
+                return None;
+            };
+            Some((a, b))
+        } else {
+            Some((self.number(a)?, self.number(b)?))
+        }
+    }
+
     fn walk(&mut self, k: Kernel<'_>, state: &mut State, mut pc: usize) -> Option<Flow> {
         while pc < k.ops.len() {
             let op = k.ops[pc];
@@ -204,6 +223,7 @@ impl Reduction {
                         // for any row object visible to the VM at the poll.
                         Kind::Records(_) if self.condition.is_some() => return None,
                         Kind::Records(_) => Value::Row(id),
+                        Kind::Latin1 | Kind::Utf16 => Value::Unit(id),
                         _ => Value::Number(id),
                     }
                 }
@@ -211,7 +231,11 @@ impl Reduction {
                     let Value::Row(id) = get(s) else { return None };
                     Value::Number(id)
                 }
-                Inst::Intrinsic(..) | Inst::Set(..) => Value::Opaque,
+                Inst::Unit(_, u) => {
+                    Value::Unit(self.define(Expr::Constant(f64::from(u).to_bits())))
+                }
+                Inst::Set(_, bits) => Value::Number(self.define(Expr::Constant(bits))),
+                Inst::Intrinsic(..) => Value::Opaque,
                 Inst::NumberLiteral(_) => Value::Name,
                 Inst::TypeOfNumber(r) => {
                     self.number(get(r))?;
@@ -226,23 +250,35 @@ impl Reduction {
                     let a = self.number(get(s))?;
                     Value::Number(self.define(Expr::Abs(a)))
                 }
+                Inst::Math(kind @ (O::Inc | O::Dec), _, src, _) => {
+                    let lhs = self.number(get(src))?;
+                    let one = self.define(Expr::Constant(1f64.to_bits()));
+                    let op = if kind == O::Inc { O::Add } else { O::Sub };
+                    Value::Number(self.define(Expr::Binary(op, lhs, one)))
+                }
                 Inst::Math(kind @ (O::Add | O::Sub | O::Mul), _, a, b) => {
                     let lhs = self.number(get(a))?;
                     let rhs = self.number(get(b))?;
                     Value::Number(self.define(Expr::Binary(kind, lhs, rhs)))
                 }
-                Inst::Compare(kind, _, a, b) => {
-                    let (a, b, equal) = match kind {
-                        O::GreaterThan => (a, b, false),
-                        O::GreaterThanOrEq => (a, b, true),
-                        O::LessThan => (b, a, false),
-                        O::LessThanOrEq => (b, a, true),
+                Inst::Compare(kind, _, a, b) | Inst::CompareUnits(kind, _, a, b) => {
+                    let units = matches!(op, Inst::CompareUnits(..));
+                    let (a, b) = self.operands(get(a), get(b), units)?;
+                    let (lhs, rhs, otherwise) = match kind {
+                        O::GreaterThan => (a, b, 0x86),
+                        O::GreaterThanOrEq => (a, b, 0x82),
+                        O::LessThan => (b, a, 0x86),
+                        O::LessThanOrEq => (b, a, 0x82),
+                        // Both operands are finite UTF-16 code units, so
+                        // unordered comparisons are impossible here.
+                        O::Eq | O::StrictEq if units => (a, b, 0x85),
+                        O::NotEq | O::StrictNotEq if units => (a, b, 0x84),
                         _ => return None,
                     };
                     Value::Predicate(Condition {
-                        lhs: self.number(get(a))?,
-                        rhs: self.number(get(b))?,
-                        equal,
+                        lhs,
+                        rhs,
+                        otherwise,
                     })
                 }
                 Inst::Truth(r, truth, t) if t >= next && t <= k.ops.len() => {
@@ -256,11 +292,15 @@ impl Reduction {
                         _ => return None,
                     }
                 }
-                Inst::Unless(a, b, equal, t) if t >= next && t <= k.ops.len() => {
+                Inst::Unless(a, b, equal, t) | Inst::UnlessUnits(a, b, equal, t)
+                    if t >= next && t <= k.ops.len() =>
+                {
+                    let (lhs, rhs) =
+                        self.operands(get(a), get(b), matches!(op, Inst::UnlessUnits(..)))?;
                     let test = Condition {
-                        lhs: self.number(get(a))?,
-                        rhs: self.number(get(b))?,
-                        equal,
+                        lhs,
+                        rhs,
+                        otherwise: if equal { 0x82 } else { 0x86 },
                     };
                     return Some(Flow::Branch(test, next, t));
                 }
@@ -276,7 +316,7 @@ impl Reduction {
 // Entry and backedge values keep their XMM homes. Allocate only values
 // reachable from a phi or the branch, recycling temporaries at last use.
 impl Reduction {
-    fn body(&self, w: &mut Writer, arrays: &[(u8, Kind)]) -> Option<()> {
+    fn body(&self, w: &mut Writer, arrays: &[(u8, Kind)]) -> Option<usize> {
         let end = N + self.nodes.len();
         let mut last = vec![0; end];
         for &(_, a, b) in &self.phis {
@@ -293,7 +333,7 @@ impl Reduction {
                 continue;
             }
             match *node {
-                Expr::Element(_) => {}
+                Expr::Element(_) | Expr::Constant(_) => {}
                 Expr::Abs(a) => last[a] = last[a].max(id),
                 Expr::Binary(_, a, b) => {
                     last[a] = last[a].max(id);
@@ -303,10 +343,28 @@ impl Reduction {
         }
         let mut regs: Vec<u8> = (0..N as u8).collect();
         let mut free_at = [0; N];
+        regs.resize(end, 0);
+        // Constants survive backedges. Save the live index around MOVABS.
+        w.mov(8, 0);
+        for (i, node) in self.nodes.iter().enumerate() {
+            if let Expr::Constant(bits) = *node
+                && last[N + i] != 0
+            {
+                let r = (0..N).find(|&r| self.inputs & (1 << r) == 0 && free_at[r] == 0)?;
+                regs[N + i] = r as u8;
+                free_at[r] = end;
+                last[N + i] = end;
+                w.literal(r as u8, bits);
+            }
+        }
+        w.mov(0, 8);
+        let head = w.0.len();
         for (i, node) in self.nodes.iter().enumerate() {
             let id = N + i;
             if last[id] == 0 {
-                regs.push(0);
+                continue;
+            }
+            if matches!(node, Expr::Constant(_)) {
                 continue;
             }
             let reuse = if let Expr::Binary(_, a, _) = *node
@@ -322,7 +380,24 @@ impl Reduction {
             })?;
             free_at[d as usize] = last[id];
             match *node {
-                Expr::Element(v) => w.load_element(arrays[v as usize].1, d, VIEW_BASE[v as usize]),
+                Expr::Constant(_) => unreachable!(),
+                Expr::Element(v) => {
+                    let base = VIEW_BASE[v as usize];
+                    let kind = arrays[v as usize].1;
+                    if matches!(kind, Kind::Latin1 | Kind::Utf16) {
+                        // movzx r8d, [base + rax * width]; preserve the index.
+                        let (opcode, scale) = if kind == Kind::Latin1 {
+                            (0xb6, 0)
+                        } else {
+                            (0xb7, 0x40)
+                        };
+                        w.rex(8, base);
+                        w.0.extend([0x0f, opcode, 0x04, scale | (base & 7)]);
+                        w.xmm(0xf2, 0x2a, d, 8);
+                    } else {
+                        w.load_element(kind, d, base);
+                    }
+                }
                 Expr::Abs(src) => {
                     w.copy_number(d, 14);
                     w.xmm(0x66, 0x55, d, regs[src]);
@@ -340,7 +415,7 @@ impl Reduction {
                     w.xmm(0xf2, opcode, d, regs[b]);
                 }
             }
-            regs.push(d);
+            regs[id] = d;
         }
         // A parallel copy that depends on another old accumulator would
         // need a cycle-breaking temporary. Leave that case to the kernel.
@@ -358,7 +433,7 @@ impl Reduction {
         };
         if let Some(test) = self.condition {
             w.xmm(0x66, 0x2e, regs[test.lhs], regs[test.rhs]);
-            let otherwise = w.jcc(if test.equal { 0x82 } else { 0x86 });
+            let otherwise = w.jcc(test.otherwise);
             commit(w, true)?;
             let join = w.jump();
             w.bind(otherwise, w.0.len());
@@ -367,7 +442,7 @@ impl Reduction {
         } else {
             commit(w, true)?;
         }
-        Some(())
+        Some(head)
     }
 
     fn emit(&self, arrays: &[(u8, Kind)]) -> Option<Vec<u8>> {
@@ -429,8 +504,7 @@ impl Reduction {
         skip.push(w.jcc(0x8e));
         w.0.extend([0xff, 0xca, 0x89, 0xd1]); // dec edx; mov ecx,edx
         w.0.extend([0xff, 0xc0, 0x01, 0xc2]); // inc eax; add edx,eax
-        let head = w.0.len();
-        self.body(&mut w, arrays)?;
+        let head = self.body(&mut w, arrays)?;
         w.0.extend([0xff, 0xc0, 0x39, 0xd0]); // inc eax; cmp eax,edx
         let more = w.jcc(0x82);
         w.bind(more, head);
