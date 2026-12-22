@@ -148,3 +148,59 @@ fn scalar_number_guard_can_retry_after_an_invalid_input() {
     assert!(stats(&f).iterations[2] > 0);
     assert_eq!(stats(&f).compile_ns, [0; 3]);
 }
+
+#[test]
+fn profile_roundtrip_seeds_fresh_jit_and_aot_only_after_validation() {
+    use crate::vm::ProfileError;
+    let ctx = &mut Context::default();
+    let f = function(ctx, COUNT);
+    assert_eq!(call(ctx, &f, 9000), 9000.);
+    let bytes = f
+        .downcast_ref::<OrdinaryFunction>()
+        .unwrap()
+        .codeblock()
+        .export_jit_profile();
+    let other = function(ctx, SUM);
+    assert_eq!(
+        other
+            .downcast_ref::<OrdinaryFunction>()
+            .unwrap()
+            .codeblock()
+            .import_jit_profile(&bytes),
+        Err(ProfileError::Mismatch)
+    );
+    for aot in [false, true] {
+        let mut fresh = Context::default();
+        let target = function(&mut fresh, COUNT);
+        {
+            let fun = target.downcast_ref::<OrdinaryFunction>().unwrap();
+            let block = fun.codeblock();
+            for n in 0..bytes.len() {
+                assert!(block.import_jit_profile(&bytes[..n]).is_err());
+            }
+            let mut damaged = bytes.clone();
+            damaged[10] ^= 1;
+            assert_eq!(
+                block.import_jit_profile(&damaged),
+                Err(ProfileError::Invalid)
+            );
+            let hot = block.import_jit_profile(&bytes).unwrap();
+            assert_eq!(hot, [RegionId(0)]);
+            assert_eq!(block.import_jit_profile(&bytes), Err(ProfileError::Busy));
+            assert_eq!(stats(&target).iterations, [0; 3]);
+            if aot {
+                block
+                    .compile_inferno_aot(hot[0])
+                    .unwrap()
+                    .install(block)
+                    .unwrap();
+            }
+        }
+        assert_eq!(call(&mut fresh, &target, 40), 40.);
+        let s = stats(&target);
+        assert_eq!(s.admitted_at, 1);
+        assert!(s.profiled_hot);
+        assert_eq!(s.aot_loaded, aot);
+        assert_eq!(s.iterations.iter().sum::<u64>(), 39);
+    }
+}

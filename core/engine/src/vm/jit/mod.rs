@@ -22,6 +22,8 @@ pub use runtime::PromotionPolicy;
 pub use runtime::aot::{AotError, InfernoAot};
 #[cfg(all(feature = "snakedance", target_arch = "x86_64", target_os = "linux"))]
 pub(super) use runtime::on_backedge;
+#[cfg(all(feature = "jit-profile", target_arch = "x86_64", target_os = "linux"))]
+pub use runtime::persistence::ProfileError;
 
 #[cfg(all(
     test,

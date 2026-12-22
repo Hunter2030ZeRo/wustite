@@ -101,7 +101,9 @@ jit = ["jit-graviton"]
 jit-graviton = ["snakedance"]
 jit-inferno = ["jit-graviton"]
 # Explicit ahead-of-time compilation and trusted local loading of scalar loops.
-inferno-aot = ["jit-inferno", "dep:crc32fast"]
+inferno-aot = ["jit-inferno", "jit-profile"]
+# Data-only cross-process admission hints.
+jit-profile = ["snakedance", "dep:crc32fast"]
 # Compatibility for downstream feature selections.
 jit-cranelift = ["jit-graviton"]
 jit-llvm = ["jit-inferno"]

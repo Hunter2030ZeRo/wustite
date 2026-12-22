@@ -5,7 +5,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     use boa_engine::{
         Context, JsValue, Source,
         builtins::function::OrdinaryFunction,
-        vm::{InfernoAot, structure_map::RegionId},
+        vm::{AotError, InfernoAot, structure_map::RegionId},
     };
     use std::{
         env, fs,
@@ -15,6 +15,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     const USAGE: &str = "inferno_aot compile FUNCTION.js IMAGE [LOOP_INDEX]\n\
         inferno_aot run-trusted FUNCTION.js IMAGE N\n\
+        inferno_aot profile|jit-profiled FUNCTION.js PROFILE N\n\
+        inferno_aot compile-hot FUNCTION.js PROFILE IMAGE\n\
         inferno_aot jit|interpret FUNCTION.js N";
     let args: Vec<_> = env::args().skip(1).collect();
     let [command, source, rest @ ..] = args.as_slice() else {
@@ -55,7 +57,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 image.install(block)?;
                 (n, start.elapsed().as_nanos())
             }
-            ("jit", [n]) => (n, 0),
+            ("compile-hot", [profile, path]) => {
+                for id in block.import_jit_profile(&fs::read(profile)?)? {
+                    match block.compile_inferno_aot(id) {
+                        Ok(image) => {
+                            fs::File::create_new(path)?.write_all(image.as_bytes())?;
+                            writeln!(out, "loop={} bytes={}", id.0, image.as_bytes().len())?;
+                            return Ok(());
+                        }
+                        Err(AotError::Unsupported) => {}
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                return Err("no hot scalar loop eligible for AOT".into());
+            }
+            ("jit-profiled", [profile, n]) => {
+                let start = Instant::now();
+                block.import_jit_profile(&fs::read(profile)?)?;
+                (n, start.elapsed().as_nanos())
+            }
+            ("profile", [_, n]) | ("jit", [n]) => (n, 0),
             ("interpret", [n]) => {
                 ctx.runtime_limits_mut()
                     .set_loop_iteration_limit(u64::MAX - 1);
@@ -76,11 +97,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let fun = function
         .downcast_ref::<OrdinaryFunction>()
         .ok_or("expected an ordinary function")?;
-    for (index, counters) in fun.codeblock().jit_loop_stats().enumerate() {
+    if command == "profile" {
+        fs::File::create_new(&rest[0])?.write_all(&fun.codeblock().export_jit_profile())?;
+    }
+    print_stats(out, fun.codeblock().jit_loop_stats())?;
+    Ok(())
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+fn print_stats(
+    mut out: impl std::io::Write,
+    stats: impl Iterator<Item = boa_engine::vm::LoopStats>,
+) -> std::io::Result<()> {
+    for (index, counters) in stats.enumerate() {
         writeln!(
             out,
-            "loop={index} aot={} iterations={:?} jit_ns={:?} bailouts={}",
-            counters.aot_loaded, counters.iterations, counters.compile_ns, counters.bailouts
+            "loop={index} aot={} iterations={:?} jit_ns={:?} bailouts={} profiled={} admitted_at={}",
+            counters.aot_loaded,
+            counters.iterations,
+            counters.compile_ns,
+            counters.bailouts,
+            counters.profiled_hot,
+            counters.admitted_at
         )?;
     }
     Ok(())

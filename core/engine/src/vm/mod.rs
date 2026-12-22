@@ -51,6 +51,8 @@ mod inline_cache;
 pub(crate) mod jit;
 #[cfg(all(feature = "snakedance", target_arch = "x86_64", target_os = "linux"))]
 pub use jit::LoopStats;
+#[cfg(all(feature = "jit-profile", target_arch = "x86_64", target_os = "linux"))]
+pub use jit::ProfileError;
 #[cfg(all(feature = "jit-graviton", target_arch = "x86_64", target_os = "linux"))]
 pub use jit::PromotionPolicy;
 #[cfg(feature = "structure-map")]

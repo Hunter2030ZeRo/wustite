@@ -2,6 +2,8 @@ mod admission;
 #[cfg(feature = "inferno-aot")]
 pub(super) mod aot;
 mod payback;
+#[cfg(feature = "jit-profile")]
+pub(super) mod persistence;
 #[cfg(feature = "jit-graviton")]
 mod promotion;
 use super::structure_map::local::{Decoded, Policy, policy};
@@ -32,6 +34,8 @@ const COLOR_TRAFFIC: u64 = 65_536;
 
 #[derive(Default)]
 struct State {
+    #[cfg(feature = "jit-profile")]
+    profiled_hot: Cell<bool>,
     hits: Cell<u32>,
     inner: RefCell<Option<Box<Active>>>,
     number: RefCell<Option<Box<NumberCode>>>,
@@ -119,6 +123,9 @@ struct Active {
 /// `SnakeDance`, Graviton and Inferno. Times include executable memory setup.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LoopStats {
+    /// A stable, hot profile from a previous execution was imported.
+    #[cfg(feature = "jit-profile")]
+    pub profiled_hot: bool,
     /// An ahead-of-time Inferno image is installed at this site.
     #[cfg(feature = "inferno-aot")]
     pub aot_loaded: bool,
@@ -203,6 +210,8 @@ impl crate::vm::CodeBlock {
                     .map_or_else(LoopStats::default, |a| a.stats)
             };
             LoopStats {
+                #[cfg(feature = "jit-profile")]
+                profiled_hot: state.profiled_hot.get(),
                 forecast: state.probe.estimate.get(),
                 region_decodes: state.decodes.get(),
                 region_reuses: state.reads.get(),
@@ -346,7 +355,12 @@ pub(in crate::vm) fn on_backedge(ctx: &mut Context, tail: u32, recorder: &mut Op
     if hits == u32::MAX {
         return;
     }
-    if trace.is_none()
+    #[cfg(feature = "jit-profile")]
+    let seeded = state.profiled_hot.get() && state.admitted_at.get() == 0;
+    #[cfg(not(feature = "jit-profile"))]
+    let seeded = false;
+    if !seeded
+        && trace.is_none()
         && hits
             < WARMUP
                 .max(state.retry_after.get())

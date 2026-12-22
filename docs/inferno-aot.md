@@ -114,3 +114,41 @@ and function creation. The counter benefits from Inferno's empty-loop
 specialization. Loading cost outweighed the call savings for the moving
 average. Some runs had large outliers and CPU frequency was uncontrolled.
 The small difference on the bit mask is inconclusive.
+
+## Reusing a profile across processes
+
+Enable `jit-profile` for data-only JIT hints. The `inferno-aot` feature
+includes it. Call `CodeBlock::export_jit_profile` after a representative
+run. Save the bytes privately because they include the function bytecode
+and cached property names. On a fresh block, select the promotion policy
+first and call `import_jit_profile` before execution or AOT installation.
+
+The format stores the engine version, register count, bytecode, property
+names, loop boundaries, three native iteration counts, bailouts and side
+exits per loop. The loader checks framing, CRC and block compatibility
+before applying any hints. A loop with at least 4,096 committed iterations
+and no bailouts or side exits becomes eligible on its first backedge.
+The threshold is experimental. The loader returns these candidates in
+descending order of work. Fresh type guards, call checks, execution limits
+and promotion measurements still apply. A profile carries no native
+instructions or VM pointers. Source text and the entire constant pool
+are outside its matching rules. Cache profiles by application and function
+as well as engine version to avoid misleading scheduling hints.
+
+The following commands use the same executable in separate processes.
+
+```bash
+dir=$(mktemp -d)
+tool=target/release/examples/inferno_aot
+echo '(function(n){let x=0;while(x<n)x++;return x;})' > "$dir/count.js"
+"$tool" profile "$dir/count.js" "$dir/count.prof" 1000000
+"$tool" jit-profiled "$dir/count.js" "$dir/count.prof" 1000000
+"$tool" compile-hot "$dir/count.js" "$dir/count.prof" "$dir/count.aot"
+"$tool" run-trusted "$dir/count.js" "$dir/count.aot" 1000000
+```
+
+`compile-hot` skips unsupported candidates and emits one eligible scalar
+loop. The normal native-image trust requirements apply to `run-trusted`.
+An embedder may install the selected image after importing hints and leave
+the remaining sites to the JIT. Regenerate older images after the change
+to the Number frame and guard return convention.
