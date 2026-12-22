@@ -11,7 +11,7 @@ use crate::vm::{
 
 // Bump for changes to the bytecode, lowering, frame layouts or return convention.
 // Linux x86-64 SysV only. All integral fields are little endian.
-const MAGIC: &[u8; 8] = b"WIA64L\0\x02";
+const MAGIC: &[u8; 8] = b"WIA64L\0\x03";
 const HEADER: usize = MAGIC.len() + 4 + 4;
 const MAX_TEXT: usize = 64 * 1024;
 

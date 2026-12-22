@@ -46,6 +46,7 @@ struct Frame {
     last: [u32; VIEWS],
     scratch: View,
     property: f64,
+    limit: u32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -169,7 +170,7 @@ pub(in crate::vm::jit) struct Plan {
     tagged: u16,
 }
 
-type BatchResult = (u32, [(usize, JsValue); N], usize);
+type BatchResult = (u32, [(usize, JsValue); N], usize, bool);
 
 pub(in crate::vm::jit) struct NumberCode {
     plan: Plan,
@@ -783,6 +784,10 @@ impl NumberCode {
     }
 
     pub(in crate::vm::jit) fn run(&self, ctx: &Context) -> Option<BatchResult> {
+        self.run_batch(ctx, LIMIT)
+    }
+
+    fn run_batch(&self, ctx: &Context, limit: i32) -> Option<BatchResult> {
         let p = &self.plan;
         if let Some(guard) = &p.guard {
             guard.check(ctx)?;
@@ -807,7 +812,10 @@ impl NumberCode {
                 }
             }
         }
-        let mut f = Frame::default();
+        let mut f = Frame {
+            limit: limit as u32,
+            ..Frame::default()
+        };
         for (i, &r) in p.regs.iter().enumerate() {
             let v = ctx.vm.get_register(r);
             if let Some(n) = v.as_number() {
@@ -841,7 +849,15 @@ impl NumberCode {
             None => None,
         };
         let n = self.run_views(ctx, &mut f, 0)?;
-        if !(0..=LIMIT).contains(&n) {
+        // A native guard failed in iteration !n. Scratch may already contain
+        // effects from that iteration. Rebuild it from the untouched VM and
+        // replay only complete iterations, at most once, with an exact limit.
+        // Every view is reacquired. Failure during recovery discards everything.
+        if limit == LIMIT && n < 0 && (1..LIMIT).contains(&!n) {
+            drop(pending);
+            return self.run_batch(ctx, !n);
+        }
+        if !(0..=limit).contains(&n) || (limit != LIMIT && n != limit) {
             return None;
         }
         let mut out = std::array::from_fn(|_| (0, JsValue::undefined()));
@@ -873,7 +889,7 @@ impl NumberCode {
         {
             pending.commit(f.property)?;
         }
-        Some((n as u32, out, p.regs.len()))
+        Some((n as u32, out, p.regs.len(), limit != LIMIT))
     }
 }
 
@@ -1193,8 +1209,10 @@ fn generate(kernel: &Kernel<'_>) -> Option<Image> {
     for (at, t) in links {
         writer.bind(at, labels[t]);
     }
-    writer.0.extend([0xff, 0xc1, 0x81, 0xf9]);
-    writer.0.extend(LIMIT.to_le_bytes());
+    writer.0.extend([0xff, 0xc1, 0x3b, 0x8f]); // inc ecx; cmp ecx,[rdi+limit]
+    writer
+        .0
+        .extend((offset_of!(Frame, limit) as u32).to_le_bytes());
     let again = writer.jcc(0x82);
     writer.bind(again, head);
     writer.bind(done?, writer.0.len());
@@ -1205,6 +1223,6 @@ fn generate(kernel: &Kernel<'_>) -> Option<Image> {
     for at in fail {
         writer.bind(at, writer.0.len());
     }
-    writer.0.extend([0xb8, 0xff, 0xff, 0xff, 0xff, 0xc3]);
+    writer.0.extend([0x89, 0xc8, 0xf7, 0xd0, 0xc3]); // mov eax,ecx; not eax; ret
     Some(Image(writer.0))
 }

@@ -169,6 +169,9 @@ pub struct LoopStats {
     pub color_emissions: u32,
     /// Failed type checks and discarded overflowing batches.
     pub bailouts: u64,
+    /// Completed Number iterations recovered before a failing iteration.
+    /// Included in both `number_iterations` and the corresponding tier count.
+    pub recovered_iterations: u64,
     /// Successful path-specialized compilations at tier 1.
     pub trace_compilations: u32,
     /// Successful whole-loop compilations at tier 1.
@@ -451,7 +454,7 @@ fn run_ready(
         if let Some(code) = cache.as_mut() {
             #[cfg(all(feature = "jit-graviton", not(feature = "jit-number-bench")))]
             code.promote();
-            let Some((n, values, len)) = code.run(ctx) else {
+            let Some((n, values, len, recovered)) = code.run(ctx) else {
                 #[cfg(all(feature = "jit-graviton", not(feature = "jit-number-bench")))]
                 code.promotion.interrupt();
                 code.stats.bailouts += 1;
@@ -463,9 +466,20 @@ fn run_ready(
                 state.hits.set(0);
                 return;
             };
-            state.retry_after.set(0);
+            if recovered {
+                code.stats.bailouts += 1;
+                code.stats.recovered_iterations += u64::from(n);
+                code.stats.last_exit_pc = Some(ctx.vm.frame().pc);
+                // Leave the PC at the header for the first incomplete iteration.
+                state.hits.set(0);
+                state.retry_after.set(WARMUP);
+                #[cfg(all(feature = "jit-graviton", not(feature = "jit-number-bench")))]
+                code.promotion.interrupt();
+            } else {
+                state.retry_after.set(0);
+            }
             #[cfg(all(feature = "jit-graviton", not(feature = "jit-number-bench")))]
-            if code.tier() < 2 {
+            if !recovered && code.tier() < 2 {
                 code.promotion.record(n, false);
             }
             code.stats.number_iterations += u64::from(n);
@@ -476,7 +490,7 @@ fn run_ready(
             }
             let frame = ctx.vm.frame_mut();
             frame.loop_iteration_count = frame.loop_iteration_count.wrapping_add(u64::from(n));
-            if n < LIMIT as u32 {
+            if !recovered && n < LIMIT as u32 {
                 frame.pc = exit;
             }
             return;

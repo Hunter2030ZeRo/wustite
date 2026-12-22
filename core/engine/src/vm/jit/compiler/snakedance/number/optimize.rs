@@ -232,7 +232,10 @@ fn four_views_use_distinct_bases_and_reconvert_after_byte_load() {
     let floats = [2.5f32, 3.5];
     let bytes = [7u8, 8];
     let integers = [10i32, -11];
-    let mut frame = Frame::default();
+    let mut frame = Frame {
+        limit: super::LIMIT as u32,
+        ..Frame::default()
+    };
     frame.values[1] = 2.;
     frame.views = [
         doubles.as_ptr().cast(),

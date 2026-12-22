@@ -1264,3 +1264,26 @@ fn inline_binary_callback_preserves_push_order_and_guards() {
     assert_eq!(call(ctx, &global, 500), -124250.);
     assert_eq!(stats(&global).inlined_calls, 1);
 }
+
+#[test]
+fn deopt_recovers_the_prefix_before_a_partially_executed_store_iteration() {
+    let ctx = &mut Context::default();
+    let f = function(
+        ctx,
+        "(function(o){let r=0;for(let i=0;i<401;i++){o.x+=1;r=i%(400-i);}return o.x;})",
+    );
+    let o = ctx.eval(Source::from_bytes("({x:0})")).unwrap();
+    assert_eq!(call(ctx, &f, o), 401.);
+    let s = stats(&f);
+    assert_eq!(
+        s.recovered_iterations + u64::from(s.admitted_at),
+        400,
+        "{s:?}"
+    );
+    assert_eq!(s.bailouts, 1);
+    let fun = f.downcast_ref::<OrdinaryFunction>().unwrap();
+    assert_eq!(
+        s.last_exit_pc,
+        Some(fun.codeblock().loop_offsets().next().unwrap().0)
+    );
+}

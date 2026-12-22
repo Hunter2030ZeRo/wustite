@@ -46,7 +46,7 @@ conservative rule excludes negative zero.
 ## JavaScript Number regions
 
 When the structure map contains operations beyond the i32 subset,
-SnakeDance first tries a read-only Number region. This path is opt-in
+SnakeDance first tries a transactional Number region. This path is opt-in
 through the existing snakedance feature. It emits scalar SSE2 instructions
 on Linux x86-64 and uses XMM0 through XMM13 for VM values. XMM14 holds
 one and XMM15 is scratch. Each region can reference up to four indexed
@@ -73,7 +73,11 @@ bytecode budget as the integer path.
 - For a stable receiver, resolve numeric data properties anew before each
   batch. Follow at most 16 prototype links through ordinary objects or
   arrays. Stop on accessors, exotic receivers or a missing property.
-  String length counts UTF-16 code units. A global declarative lookup can
+  String length counts UTF-16 code units. Indexing borrows Latin-1 or
+  UTF-16 storage after checking its representation. A comparison immediately
+  consuming the indexed result can compare two single code units. A tag
+  keeps such strings distinct from numbers, including lone surrogates.
+  Primitive string concatenation uses the VM fast path. A global declarative lookup can
   be elided only if the register already holds the same value and the
   current environment rules out dynamic lookup.
 - Dense i32 and f64 arrays and private, attached Float32Array, Float64Array,
@@ -90,9 +94,21 @@ bytecode budget as the integer path.
   O(array length) per batch. Field projection retains the last index to
   restore the original row object at a poll or exit.
 
+- One unconditional numeric store per iteration may target a writable
+  own data property of an ordinary object or an existing element of an
+  extensible dense numeric array with at most 65,536 elements. Reads of
+  the same destination see the private copy. Other possible aliases, calls,
+  setters and array growth stay on the VM path. Array snapshots cost
+  O(length) and commit as dense f64 storage.
+
 No compiled code stores a heap address between calls. The Number frame
-tracks receiver aliases separately from numbers. A failed check discards
-the private frame and restarts the batch at the original entry. Consecutive
+tracks receiver aliases separately from numbers. On a native guard failure, the
+emitter reports the number of complete iterations. The runtime discards
+the dirty frame and reruns that prefix once from the unchanged VM with
+an exact iteration cap. It commits all recovered registers and any buffered
+store together and resumes at the failing iteration's header. A failed
+recovery or entry guard leaves the original VM state intact.
+`LoopStats.recovered_iterations` counts successfully restored iterations. Consecutive
 failures increase the retry interval. A successful batch commits the
 registers and completed iteration count. Number and integer regions share a promotion policy.
 Their fixed XMM allocation is independent of integer register coloring.
@@ -101,9 +117,12 @@ expanded operations, array and field layout, call target guard, and
 per-operation input checks and output tags. Only executable ownership
 changes on promotion. The benchmark pin disables Number promotion.
 
-### One-argument leaf calls and object arrays
+### One- and two-argument leaf calls and object arrays
 
 A Number region can inline one unconditional ordinary call per iteration.
+For a binary call such as `combine(i + 1, i * 2)`, the first numeric
+argument is saved at the push before evaluating the second expression.
+Object field projection is limited to unary calls.
 For example, a loop may accumulate `f(i)`, `f(rows[i])` or
 `f(rows[i % 4])`, where `f` returns `x * 1.25 - 2` or `o.x + o.y`.
 A positive constant i32 divisor uses a fast remainder path with a nonnegative
@@ -123,7 +142,11 @@ reads in the callee, nested calls and unsupported side effects stay interpreted.
 Each batch checks call limits, target code identity and any required data
 properties again. `LoopStats.inlined_calls` counts static expanded sites.
 
-For row projections, a four-entry cache maps shared shapes to own numeric
+The interpreter keeps up to 16 weak shape entries per named property
+site and rotates victims when full. Hits verify the live shape and any
+prototype shape. A megamorphic phase can therefore cool down again.
+
+For row projections, a 16-entry cache maps shared shapes to own numeric
 data slots within one scan. A miss performs shape lookup. Unique shapes
 bypass insertion. Missing own properties use the guarded prototype walk.
 Accessors and proxies cause fallback without invoking JavaScript in the scan.
@@ -339,7 +362,7 @@ retain their selected backends.
 The weights and thresholds are experimental. They estimate useful work
 from loop structure and successful execution, without measuring how much
 faster the next image would actually be. There is no background compilation,
-global code-cache budget, native object writes or general deoptimization.
+global code-cache budget or arbitrary instruction-level deoptimization.
 
 ## Reproduction
 
