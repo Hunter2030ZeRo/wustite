@@ -247,6 +247,10 @@ required-features = ["structure-map"]
 name = "trace_region"
 required-features = ["structure-map"]
 
+[[example]]
+name = "inferno_aot"
+required-features = ["inferno-aot"]
+
 [[bench]]
 name = "full"
 harness = false

@@ -1,0 +1,114 @@
+# Inferno AOT for scalar JavaScript loops
+
+The optional `inferno-aot` feature compiles one loop at a time on Linux
+x86-64 (SysV). The producer emits the same optimized native instructions
+as tier 3 before the function's first call. It never needs to allocate an
+executable page. The consumer can load the artifact in a fresh process.
+
+The VM still compiles the JavaScript source to bytecode, runs the function
+prologue and handles the code outside the selected loop. Other loops keep
+normal tiering. The image is specific to this engine build and requires
+the original function's bytecode. It cannot run as a standalone program.
+
+## Try it
+
+Use a private directory and a trusted source file containing an ordinary
+function expression. The example evaluates the file in both processes, so
+any top-level side effects will run in both. The compile command does not
+call the returned function. It refuses to overwrite an existing output file.
+
+```bash
+set -euo pipefail
+export CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+cargo build --locked --release -p boa_engine --features inferno-aot --example inferno_aot
+bin=target/release/examples/inferno_aot
+work=$(mktemp -d)
+echo '(function(n){let i=0;while(i<n)i++;return i;})' > "$work/count.js"
+"$bin" compile "$work/count.js" "$work/count.aot"
+"$bin" run-trusted "$work/count.js" "$work/count.aot" 150000
+"$bin" jit "$work/count.js" 150000
+"$bin" interpret "$work/count.js" 150000
+```
+
+The optional last argument of `compile` is a zero-based loop index in
+`CodeBlock::loop_offsets()` order. The default is 0. The runner takes a
+single numeric argument. Expect `result=150000` in each mode. The AOT
+run should report `aot=true iterations=[0, 0, 149997] jit_ns=[0, 0, 0]`.
+The interpreter executes the first iteration and one after each full
+65,536-iteration native batch. The final array reports JIT compilation
+time, excluding the separate AOT build and load.
+
+## What the loader accepts
+
+- Complete checked i32 loops, including forward control flow, and scalar
+  Number loops with supported arithmetic, comparisons, Boolean values
+  and bitwise operations. The existing register and region limits apply.
+- Code that requires runtime specialization of arrays, properties, global
+  bindings or calls stays on the ordinary VM path. A request to compile
+  an unsupported site returns `AotError::Unsupported`.
+- The caller must install before profiling begins at the selected site.
+  The VM checks types and overflow on every batch. Failed guards discard
+  uncommitted changes and return to the interpreter. A finite iteration
+  limit disables native entry.
+
+## Embedding and trust
+
+`CodeBlock::compile_inferno_aot(RegionId(index))` returns an owned
+`InfernoAot`. Call `image.install(block)` directly for in-process reuse,
+or persist `image.as_bytes()` to transfer it to a second process.
+The [example](../core/engine/examples/inferno_aot.rs) demonstrates both
+the producing and consuming API calls.
+
+**Treat the file as a native executable.** Only use `run-trusted` or
+`unsafe InfernoAot::from_trusted_bytes` on unmodified output from the
+same trusted engine build. Keep the producer, storage and transport
+under your control. Never load files supplied by a web page or guest
+JavaScript. The CRC32 checksum detects accidental corruption. It provides
+no authentication or machine-code verification.
+
+The file stores a versioned target tag, loop ID, text length, engine
+version, scalar frame kind, register count, loop bounds, batch limit,
+complete bytecode, position-independent text and a trailing checksum.
+Installation reconstructs the plan from the target structure map, checks
+the compatibility record and copies only the text into a fresh writable
+mapping before changing it to executable. There are no embedded GC
+addresses or serialized executable pointers. Plan reconstruction costs
+time, but it runs no optimizer or machine-code emitter.
+
+## Verification
+
+```bash
+cargo test --locked -p boa_engine --features inferno-aot --lib
+taskset -c 2 python3 benches/compare_aot.py "$bin" > aot.csv
+```
+
+The cross-process test launches a new compiler for each image. After it
+exits, the test runs the interpreter, automatic JIT and trusted loader in
+separate processes, rotating their order. All 36 comparisons returned the
+same printed numbers. Every AOT run committed 149,997 iterations in
+Inferno with no JIT compiles or bailouts. Loading each image against
+a different function failed with `Mismatch`. Unit tests also check
+bitwise results, malformed records, overflow, retry, iteration limits
+and a function containing both JIT and AOT loops.
+
+[Recorded samples](measurements/jit-linux-x86_64/aot.csv) were taken on
+an Intel Core Ultra 9 185H with Rust 1.100.1. The table gives medians
+over nine rounds in microseconds for one call of 150,000 iterations.
+The JIT column includes ordinary warmup and runtime compilation. These
+inputs fit below the first automatic promotion threshold.
+
+| Loop | File bytes | Offline compile | Load | AOT call | Load + AOT call | JIT call |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Counter | 166 | 27.0 | 36.9 | 12.3 | 49.2 | 139.2 |
+| Branch | 281 | 40.8 | 38.0 | 214.3 | 253.9 | 269.5 |
+| Moving average | 444 | 65.7 | 59.9 | 488.2 | 547.4 | 509.8 |
+| Bit mask | 394 | 72.8 | 81.2 | 1268.1 | 1349.3 | 1351.8 |
+
+Load includes reading a recently written file, checking it, building
+the target map and plan and installing executable memory. Offline compile
+excludes the file write. The combined column takes the median of the sums
+within each round. All timers exclude process startup, JavaScript parsing
+and function creation. The counter benefits from Inferno's empty-loop
+specialization. Loading cost outweighed the call savings for the moving
+average. Some runs had large outliers and CPU frequency was uncontrolled.
+The small difference on the bit mask is inconclusive.

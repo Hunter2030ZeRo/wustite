@@ -70,6 +70,9 @@ Graviton balances compilation cost and generated code quality with local optimiz
 Inferno spends more time on [loop and array optimizations](docs/snakedance.md#optimizing-tiers).
 The thresholds are experimental. If a promotion fails, the current code stays in use.
 
+The optional [Inferno AOT example](docs/inferno-aot.md) compiles a scalar loop before its first call
+and loads the trusted native image in another process on Linux x86-64.
+
 ### 🔬 Watch the handoff
 
 Inspect `sum` without calling it, then run it with all three native compilers enabled.
