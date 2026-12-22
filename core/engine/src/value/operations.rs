@@ -688,7 +688,7 @@ impl JsValue {
         }
     }
 
-    /// Fast path for the binary `+` operator (numeric only).
+    /// Fast path for the binary `+` operator on numbers or strings.
     #[inline]
     #[allow(clippy::float_cmp)]
     pub(crate) fn add_fast(&self, other: &Self) -> Option<Self> {
@@ -697,6 +697,10 @@ impl JsValue {
                 x.checked_add(y)
                     .map_or_else(|| Self::new(f64::from(x) + f64::from(y)), Self::new),
             );
+        }
+        if self.is_string() {
+            let (x, y) = (self.as_string()?, other.as_string()?);
+            return Some(Self::from(js_string!(&x, &y)));
         }
         let x = self.as_number_cheap()?;
         let y = other.as_number_cheap()?;
@@ -843,6 +847,10 @@ impl JsValue {
         if let (Some(x), Some(y)) = (self.0.as_integer32(), other.0.as_integer32()) {
             return Some(x < y);
         }
+        if self.is_string() {
+            let (x, y) = (self.as_string()?, other.as_string()?);
+            return Some(x < y);
+        }
         let x = self.as_number_cheap()?;
         let y = other.as_number_cheap()?;
         Some(x < y)
@@ -852,6 +860,10 @@ impl JsValue {
     #[inline]
     pub(crate) fn le_fast(&self, other: &Self) -> Option<bool> {
         if let (Some(x), Some(y)) = (self.0.as_integer32(), other.0.as_integer32()) {
+            return Some(x <= y);
+        }
+        if self.is_string() {
+            let (x, y) = (self.as_string()?, other.as_string()?);
             return Some(x <= y);
         }
         let x = self.as_number_cheap()?;
@@ -865,6 +877,10 @@ impl JsValue {
         if let (Some(x), Some(y)) = (self.0.as_integer32(), other.0.as_integer32()) {
             return Some(x > y);
         }
+        if self.is_string() {
+            let (x, y) = (self.as_string()?, other.as_string()?);
+            return Some(x > y);
+        }
         let x = self.as_number_cheap()?;
         let y = other.as_number_cheap()?;
         Some(x > y)
@@ -876,16 +892,24 @@ impl JsValue {
         if let (Some(x), Some(y)) = (self.0.as_integer32(), other.0.as_integer32()) {
             return Some(x >= y);
         }
+        if self.is_string() {
+            let (x, y) = (self.as_string()?, other.as_string()?);
+            return Some(x >= y);
+        }
         let x = self.as_number_cheap()?;
         let y = other.as_number_cheap()?;
         Some(x >= y)
     }
 
-    /// Fast path for the `==` operator (numeric only).
+    /// Fast path for the `==` operator on numbers or strings.
     #[inline]
     #[allow(clippy::float_cmp)]
     pub(crate) fn equals_fast(&self, other: &Self) -> Option<Self> {
         if let (Some(x), Some(y)) = (self.0.as_integer32(), other.0.as_integer32()) {
+            return Some(Self::new(x == y));
+        }
+        if self.is_string() {
+            let (x, y) = (self.as_string()?, other.as_string()?);
             return Some(Self::new(x == y));
         }
         let x = self.as_number_cheap()?;
@@ -893,11 +917,15 @@ impl JsValue {
         Some(Self::new(x == y))
     }
 
-    /// Fast path for the `!=` operator (numeric only).
+    /// Fast path for the `!=` operator on numbers or strings.
     #[inline]
     #[allow(clippy::float_cmp)]
     pub(crate) fn not_equals_fast(&self, other: &Self) -> Option<Self> {
         if let (Some(x), Some(y)) = (self.0.as_integer32(), other.0.as_integer32()) {
+            return Some(Self::new(x != y));
+        }
+        if self.is_string() {
+            let (x, y) = (self.as_string()?, other.as_string()?);
             return Some(Self::new(x != y));
         }
         let x = self.as_number_cheap()?;

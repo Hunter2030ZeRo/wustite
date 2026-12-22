@@ -23,6 +23,7 @@ use std::mem::{offset_of, size_of};
 const N: usize = 14; // XMM14 and XMM15 are scratch.
 const VIEWS: usize = 4;
 const FIELDS: usize = 8;
+const UNIT: u8 = u8::MAX - 1;
 const BOOLEAN: u8 = u8::MAX;
 
 #[repr(C)]
@@ -53,6 +54,8 @@ enum Kind {
     U16,
     I8,
     U8,
+    Latin1,
+    Utf16,
     Records(Key),
     Column(u32),
 }
@@ -61,6 +64,7 @@ enum Kind {
 enum Inst {
     Set(u8, u64),
     Boolean(u8, bool),
+    CompareUnits(O, u8, u8, u8),
     Compare(O, u8, u8, u8),
     Truth(u8, bool, usize),
     CopyPrimitive(u8, u8),
@@ -95,7 +99,10 @@ impl Checks {
         }
         .map(|r| r.filter(|s| tagged & (1 << s) != 0));
         let tag = match op {
-            Inst::Compare(..) | Inst::Boolean(..) => Some(BOOLEAN),
+            Inst::Compare(..) | Inst::CompareUnits(..) | Inst::Boolean(..) => Some(BOOLEAN),
+            Inst::Index(_, v, _) if matches!(arrays[v as usize].1, Kind::Latin1 | Kind::Utf16) => {
+                Some(UNIT)
+            }
             Inst::Move(_, s) if roots & (1 << s) != 0 => Some(s + 1),
             Inst::Index(_, v, _) if matches!(arrays[v as usize].1, Kind::Records(_)) => {
                 Some(N as u8 + 1 + v)
@@ -303,7 +310,14 @@ impl Plan {
                             }
                             kind if kind.is_comparison() => {
                                 special = true;
-                                Inst::Compare(kind, dst, lhs, rhs?)
+                                if let Some(Inst::Index(d, v, _)) = ops.last()
+                                    && (*d == lhs || Some(*d) == rhs)
+                                    && matches!(arrays[*v as usize].1, Kind::Latin1 | Kind::Utf16)
+                                {
+                                    Inst::CompareUnits(kind, dst, lhs, rhs?)
+                                } else {
+                                    Inst::Compare(kind, dst, lhs, rhs?)
+                                }
                             }
                             O::Rem => {
                                 special = true;
@@ -395,8 +409,14 @@ impl Plan {
             tagged |= writes;
         }
         for &op in &ops {
+            if let Inst::CompareUnits(_, _, a, b) = op {
+                tagged |= (1 << a) | (1 << b);
+            }
             if let Inst::Index(d, v, _) = op
-                && matches!(arrays[v as usize].1, Kind::Records(_))
+                && matches!(
+                    arrays[v as usize].1,
+                    Kind::Records(_) | Kind::Latin1 | Kind::Utf16
+                )
             {
                 tagged |= 1 << d;
             }
@@ -408,10 +428,12 @@ impl Plan {
         }
         // A comparison may flow through moves and branch joins. Keep the
         // type in the private frame so a Boolean can never become a JS Number.
-        if ops
-            .iter()
-            .any(|i| matches!(i, Inst::Truth(..) | Inst::Compare(..) | Inst::Boolean(..)))
-        {
+        if ops.iter().any(|i| {
+            matches!(
+                i,
+                Inst::Truth(..) | Inst::Compare(..) | Inst::CompareUnits(..) | Inst::Boolean(..)
+            )
+        }) {
             tagged |= writes;
             for op in &mut ops {
                 match *op {
@@ -462,6 +484,12 @@ fn field(base: &JsValue, key: &crate::property::PropertyKey) -> Option<f64> {
 }
 
 fn kind(base: &JsValue) -> Option<Kind> {
+    if let Some(s) = base.as_string() {
+        return Some(match s.variant() {
+            boa_string::JsStrVariant::Latin1(_) => Kind::Latin1,
+            boa_string::JsStrVariant::Utf16(_) => Kind::Utf16,
+        });
+    }
     let obj = base.as_object()?;
     if obj.is_array() {
         return match &obj.try_borrow().ok()?.properties().indexed_properties {
@@ -584,7 +612,6 @@ impl NumberCode {
             return Some(unsafe { std::mem::transmute::<*const u8, Entry>(ptr)(frame) });
         };
         let base = ctx.vm.get_register(self.plan.regs[slot as usize]);
-        let obj = base.as_object()?;
         let mut run = |data: *const u8, len: usize| {
             frame.views[view_index] = View {
                 data,
@@ -592,6 +619,19 @@ impl NumberCode {
             };
             self.run_views(ctx, frame, view_index + 1)
         };
+        if matches!(view_kind, Kind::Latin1 | Kind::Utf16) {
+            let text = base.as_string()?;
+            return match (view_kind, text.variant()) {
+                (Kind::Latin1, boa_string::JsStrVariant::Latin1(bytes)) => {
+                    run(bytes.as_ptr(), bytes.len())
+                }
+                (Kind::Utf16, boa_string::JsStrVariant::Utf16(units)) => {
+                    run(units.as_ptr().cast(), units.len())
+                }
+                _ => None,
+            };
+        }
+        let obj = base.as_object()?;
         if matches!(view_kind, Kind::Records(_) | Kind::Column(_)) {
             let key = match view_kind {
                 Kind::Records(key) => key,
@@ -642,7 +682,7 @@ impl NumberCode {
         let view = bytes.get(start..start.checked_add(length)?)?;
         let size = match view_kind {
             Kind::F64 => 8,
-            Kind::Records(_) | Kind::Column(_) => return None,
+            Kind::Records(_) | Kind::Column(_) | Kind::Latin1 | Kind::Utf16 => return None,
             Kind::F32 | Kind::I32 | Kind::U32 => 4,
             Kind::I16 | Kind::U16 => 2,
             Kind::I8 | Kind::U8 => 1,
@@ -681,7 +721,10 @@ impl NumberCode {
             if let Some(n) = v.as_number() {
                 f.values[i] = n;
             } else if p.tagged & (1 << i) != 0 {
-                if let Some(b) = v.as_boolean() {
+                if let Some(text) = v.as_string().filter(|s| s.len() == 1) {
+                    f.tags[i] = UNIT;
+                    f.values[i] = f64::from(text.code_unit_at(0)?);
+                } else if let Some(b) = v.as_boolean() {
                     f.tags[i] = BOOLEAN;
                     f.values[i] = f64::from(u8::from(b));
                 } else {
@@ -709,6 +752,8 @@ impl NumberCode {
         for (i, &r) in p.regs.iter().enumerate() {
             let v = if f.tags[i] == 0 {
                 JsValue::from(f.values[i])
+            } else if f.tags[i] == UNIT {
+                crate::js_string!([f.values[i] as u16].as_slice()).into()
             } else if f.tags[i] == BOOLEAN {
                 JsValue::from(f.values[i] != 0.)
             } else if f.tags[i] as usize > N {
@@ -876,6 +921,19 @@ fn generate(kernel: &Kernel<'_>) -> Option<Image> {
                 writer.primitive_tag(src, Some(dst), &mut fail);
                 writer.copy_number(dst, src);
                 continue;
+            }
+            Inst::CompareUnits(kind, dst, a, b) => {
+                // Numeric ordering matches lexicographic order only for two single units.
+                for r in [a, b] {
+                    writer.0.extend([0x80, 0xbf]);
+                    writer
+                        .0
+                        .extend(((offset_of!(Frame, tags) + r as usize) as u32).to_le_bytes());
+                    writer.0.push(UNIT);
+                    fail.push(writer.jcc(0x85));
+                }
+                writer.compare_numbers(kind, dst, a, b)?;
+                dst
             }
             Inst::Compare(kind, dst, a, b) => {
                 writer.compare_numbers(kind, dst, a, b)?;

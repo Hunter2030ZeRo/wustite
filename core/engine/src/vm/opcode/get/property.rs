@@ -88,7 +88,20 @@ fn get_by_value<const PUSH_KEY: bool>(
     ),
     context: &mut Context,
 ) -> JsResult<()> {
-    let key_value = context.vm.get_register(key.into()).clone();
+    // Keep exotic indices and any key coercion on the full property path.
+    let base = context.vm.get_register(object.into());
+    let key_value = context.vm.get_register(key.into());
+    if !PUSH_KEY
+        && base.is_string()
+        && let Some(i) = key_value.as_i32().and_then(|i| usize::try_from(i).ok())
+        && let Some(unit) = base.as_string().and_then(|s| s.code_unit_at(i))
+    {
+        context
+            .vm
+            .set_register(dst.into(), js_string!([unit].as_slice()).into());
+        return Ok(());
+    }
+    let key_value = key_value.clone();
     let base = context.vm.get_register(object.into()).clone();
     let object = base.base_class(context)?;
     let key_value = key_value.to_property_key(context)?;

@@ -1150,3 +1150,26 @@ fn indexed_loop_uses_direct_or_fixed_promotion_and_keeps_bounds_guards() {
         assert!(stats(&f).bailouts > 0);
     }
 }
+
+#[test]
+fn string_views_compare_code_units_and_preserve_coercions() {
+    for text in ["'abbb'.repeat(1000)", "'가😀가'.repeat(1000)"] {
+        let s = differential_number(
+            "(function(x){let n=0;for(let i=1;i<x.length;i++){if(x[i]===x[i-1])n++;}return n;})",
+            text,
+        );
+        assert!(s.iterations.iter().sum::<u64>() > 0, "{s:?}");
+    }
+    let ctx = &mut Context::default();
+    let ok = ctx
+        .eval(Source::from_bytes(
+            r#"
+        String.prototype[9] = "z";
+        let s="가" + "😀", count=0;
+        s[9]==="z" && s[1]==="\ud83d" && s[2]==="\ude00" &&
+        "a" < "가" && "a" + {valueOf(){count++;return 1}} === "a1" && count === 1
+    "#,
+        ))
+        .unwrap();
+    assert_eq!(ok.as_boolean(), Some(true));
+}

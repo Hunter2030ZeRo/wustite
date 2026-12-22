@@ -39,6 +39,7 @@ impl Inst {
             Self::Boolean(d, _)
             | Self::CopyPrimitive(d, _)
             | Self::Compare(_, d, ..)
+            | Self::CompareUnits(_, d, ..)
             | Self::Set(d, _)
             | Self::Move(d, _)
             | Self::Field(d, _)
@@ -193,6 +194,7 @@ pub(super) fn inferno(kernel: Kernel<'_>) -> Option<Image> {
             }
             Inst::Rem(_, _, k) => (k as u32).is_power_of_two().then_some(d),
             Inst::Compare(..)
+            | Inst::CompareUnits(..)
             | Inst::Boolean(..)
             | Inst::Set(..)
             | Inst::Math(super::O::Rem, ..) => None,

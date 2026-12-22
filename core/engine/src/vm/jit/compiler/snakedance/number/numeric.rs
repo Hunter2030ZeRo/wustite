@@ -96,7 +96,13 @@ impl Writer {
     pub(super) fn load_element(&mut self, kind: Kind, dst: u8, data: u8) {
         let base = data & 7;
         match kind {
-            Kind::I8 | Kind::U8 | Kind::I16 | Kind::U16 | Kind::U32 => {
+            Kind::Latin1
+            | Kind::Utf16
+            | Kind::I8
+            | Kind::U8
+            | Kind::I16
+            | Kind::U16
+            | Kind::U32 => {
                 self.rex(0, data);
                 if kind == Kind::U32 {
                     self.0.extend([0x8b, 0x04, 0x80 | base]); // mov eax,[base+rax*4]
@@ -104,9 +110,9 @@ impl Writer {
                 } else {
                     let (opcode, scale) = match kind {
                         Kind::I8 => (0xbe, 0),
-                        Kind::U8 => (0xb6, 0),
+                        Kind::U8 | Kind::Latin1 => (0xb6, 0),
                         Kind::I16 => (0xbf, 0x40),
-                        Kind::U16 => (0xb7, 0x40),
+                        Kind::U16 | Kind::Utf16 => (0xb7, 0x40),
                         _ => unreachable!(),
                     };
                     self.0.extend([0x0f, opcode, 0x04, scale | base]); // movsx/movzx eax
