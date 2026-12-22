@@ -1,6 +1,6 @@
 //! Upper tiers keep the runtime's receiver and call guards. Only numerical
 //! instructions, local tag proofs, and machine register placement change.
-use super::{Checks, Executable, Image, Inst, Kernel, N, Plan, generate};
+use super::{Checks, Executable, Image, Inst, Kernel, N, NUMBER_NAME, Plan, generate};
 
 impl Executable {
     pub(super) fn upper(plan: &Plan, tier: usize) -> Option<Self> {
@@ -48,44 +48,52 @@ fn joins(ops: &[Inst]) -> u128 {
     mask
 }
 
-/// A successful input guard proves the slot numeric until overwritten or
-/// joined with an unknown path. Preserve all object and record tag stores.
-fn reduce_checks(kernel: Kernel<'_>, joins: u128) -> Box<[Checks]> {
+/// Only facts from the current straight-line path can remove a guard.
+/// Keep the output tag even on folded comparisons and copies, since the
+/// original destination may be observed after a poll or partial replay.
+fn reduce_checks(kernel: Kernel<'_>, ops: &mut [Inst], joins: u128) -> Box<[Checks]> {
     let mut checks: Box<[Checks]> = kernel.checks.into();
-    let mut numeric = 0u16;
-    for (i, check) in checks.iter_mut().enumerate() {
+    let mut tags = [None; N];
+    for (i, (op, check)) in ops.iter_mut().zip(&mut checks).enumerate() {
         if joins & (1 << i) != 0 {
-            numeric = 0;
+            tags.fill(None);
         }
         for input in &mut check.inputs {
             if let Some(s) = *input {
-                if numeric & (1 << s) != 0 {
+                if tags[s as usize] == Some(0) {
                     *input = None;
                 }
-                numeric |= 1 << s;
+                tags[s as usize] = Some(0);
             }
         }
-        if let Inst::CopyPrimitive(d, _) = kernel.ops[i] {
-            numeric &= !(1 << d);
-        }
-        if let Some(tag) = check.tag {
-            let d = kernel.ops[i].destination().expect("tagged definition");
-            if tag == 0 {
-                if numeric & (1 << d) != 0 {
-                    check.tag = None;
-                }
-                numeric |= 1 << d;
-            } else {
-                numeric &= !(1 << d);
+        match *op {
+            Inst::CopyPrimitive(d, s) if tags[s as usize] == Some(0) => {
+                *op = Inst::Move(d, s);
+                check.tag = Some(0);
             }
+            Inst::CompareNames(value, d, a, b)
+                if tags[a as usize] == Some(NUMBER_NAME)
+                    && tags[b as usize] == Some(NUMBER_NAME) =>
+            {
+                *op = Inst::Boolean(d, value);
+            }
+            _ => {}
+        }
+        if let Some(d) = op.destination() {
+            let known = &mut tags[d as usize];
+            let next = check.tag;
+            if next == Some(0) && *known == next {
+                check.tag = None;
+            }
+            *known = next;
         }
     }
     checks
 }
 
 fn graviton(kernel: Kernel<'_>) -> Option<Image> {
-    let checks = reduce_checks(kernel, joins(kernel.ops));
     let mut ops = kernel.ops.to_vec();
+    let checks = reduce_checks(kernel, &mut ops, joins(kernel.ops));
     let prelude = hoist(kernel.width, &mut ops);
     generate(&Kernel {
         ops: &ops,
@@ -131,8 +139,8 @@ fn hoist(width: usize, ops: &mut [Inst]) -> Vec<Inst> {
 #[cfg(feature = "jit-inferno")]
 pub(super) fn inferno(kernel: Kernel<'_>) -> Option<Image> {
     let joins = joins(kernel.ops);
-    let checks = reduce_checks(kernel, joins);
     let mut ops = kernel.ops.to_vec();
+    let checks = reduce_checks(kernel, &mut ops, joins);
     let prelude = hoist(kernel.width, &mut ops);
     let mut reuse_index = 0;
     let mut eax = None;
@@ -257,4 +265,38 @@ fn four_views_use_distinct_bases_and_reconvert_after_byte_load() {
     assert_eq!(count, 2);
     assert_eq!(frame.values[2].to_bits(), (-0.0f64).to_bits());
     assert_eq!(frame.values[3..6], [3.5, 8., -11.]);
+}
+
+#[cfg(test)]
+#[test]
+fn copy_proofs_stop_at_branch_targets() {
+    let ops = [
+        Inst::Boolean(0, true),
+        Inst::Truth(0, false, 4),
+        Inst::Set(0, 0),
+        Inst::CopyPrimitive(1, 0),
+        Inst::CopyPrimitive(2, 0),
+        Inst::NumberLiteral(0),
+        Inst::TypeOfNumber(1),
+        Inst::CompareNames(false, 2, 0, 1),
+    ];
+    let checks = ops.map(|op| Checks::new(op, 0, 7, &[]));
+    let kernel = Kernel {
+        slots: 3,
+        width: 3,
+        roots: 0,
+        arrays: &[],
+        ops: &ops,
+        checks: &checks,
+        prelude: &[],
+        cache_views: false,
+        reuse_index: 0,
+    };
+    let mut optimized = ops;
+    let reduced = reduce_checks(kernel, &mut optimized, joins(&ops));
+    assert!(matches!(optimized[3], Inst::Move(1, 0)));
+    assert_eq!(reduced[3].tag, Some(0));
+    assert!(matches!(optimized[4], Inst::CopyPrimitive(2, 0)));
+    assert_eq!(reduced[6].inputs[0], Some(1));
+    assert!(matches!(optimized[7], Inst::Boolean(2, false)));
 }
