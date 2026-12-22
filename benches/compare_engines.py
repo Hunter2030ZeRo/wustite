@@ -34,7 +34,7 @@ def run(mode, command):
     results = json.loads(output)
     if [r["name"] for r in results] != list(EXPECTED):
         raise ValueError(f"{mode}: missing or reordered exports")
-    native = mode in TIERS or mode == "adaptive"
+    native = mode in TIERS or mode in ("adaptive", "previous")
     if len(counters) != (len(results) if native else 0):
         raise ValueError(f"{mode}: unexpected counter output")
     rows = []
@@ -47,11 +47,14 @@ def run(mode, command):
         calls = result["calls"]
         if calls != 64 or len(samples) != 11 or min(samples) <= 0:
             raise ValueError(f"{mode} {name}: invalid batch timings")
-        stats = [""] * 4
+        stats = [""] * 6
         if native:
             export, *fields = counters[i].split(",")
             stats = list(map(int, fields))
-            if export != name or len(stats) != 4 or stats[3] != 0:
+            if len(stats) == 4:
+                # Older binaries predate the guarded promotion trial.
+                stats.extend(["", ""])
+            if export != name or len(stats) != 6 or stats[3] != 0:
                 raise ValueError(f"{mode} {name}: unexpected JIT counters {counters[i]}")
             iterations = sum(stats[:3])
             if iterations < 0.99 * (1 + (len(samples) + 1) * calls) * 16384:
@@ -66,6 +69,7 @@ def run(mode, command):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("adaptive", help="jit_library built with jit-inferno")
+    parser.add_argument("--previous", help="also run a previous adaptive jit_library binary")
     parser.add_argument("--pinned", help="also run jit_library built with jit-number-bench")
     parser.add_argument("--node", default="node")
     parser.add_argument("--jsc", default="jsc")
@@ -88,6 +92,8 @@ def main():
         }
         if args.pinned:
             commands.update({tier: [args.pinned, "--peers"] for tier in TIERS})
+        if args.previous:
+            commands["previous"] = [args.previous, "--peers"]
         modes = list(commands)
         for i in range(len(modes)):
             for mode in modes[i:] + modes[:i]:
@@ -99,7 +105,7 @@ def main():
             writer = csv.writer(target, lineterminator="\n")
             writer.writerow([
                 "round", "engine", "function", "first_ns", "warm_ns", "checksum",
-                "sd_iters", "graviton_iters", "inferno_iters", "bailouts",
+                "sd_iters", "graviton_iters", "inferno_iters", "bailouts", "trials", "rollbacks",
                 *(f"batch_{i}_ns" for i in range(1, 12)),
             ])
             writer.writerows(rows)

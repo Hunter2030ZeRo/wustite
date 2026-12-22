@@ -4,6 +4,8 @@ mod inline;
 mod math;
 mod numeric;
 mod stores;
+#[cfg(all(feature = "jit-inferno", not(feature = "jit-number-bench")))]
+mod trial;
 use super::{Image, LIMIT, MAX_OPS, Mmap, Writer};
 #[cfg(all(feature = "jit-graviton", not(feature = "jit-number-bench")))]
 use crate::vm::jit::runtime::Promotion;
@@ -212,6 +214,8 @@ type BatchResult = (u32, [(usize, JsValue); N], usize, bool);
 pub(in crate::vm::jit) struct NumberCode {
     plan: Plan,
     executable: Executable,
+    #[cfg(all(feature = "jit-inferno", not(feature = "jit-number-bench")))]
+    trial: Option<Box<trial::Trial>>,
     #[cfg(all(feature = "jit-graviton", not(feature = "jit-number-bench")))]
     pub(in crate::vm::jit) promotion: Promotion,
     pub(in crate::vm::jit) stats: LoopStats,
@@ -792,6 +796,8 @@ impl NumberCode {
             plan,
             executable: Executable::Inferno(page),
             #[cfg(not(feature = "jit-number-bench"))]
+            trial: None,
+            #[cfg(not(feature = "jit-number-bench"))]
             promotion: Promotion::default(),
             stats: *stats,
         }
@@ -799,13 +805,27 @@ impl NumberCode {
 
     #[cfg(all(feature = "jit-graviton", not(feature = "jit-number-bench")))]
     pub(in crate::vm::jit) fn promote(&mut self) {
+        #[cfg(feature = "jit-inferno")]
+        if self.collect_baseline() {
+            return;
+        }
         if let Some(next) = self
             .promotion
             .advance(self.tier(), &mut self.stats, |target| {
                 Executable::upper(&self.plan, target)
             })
         {
-            self.executable = next;
+            #[cfg(feature = "jit-inferno")]
+            self.install_candidate(next);
+            #[cfg(not(feature = "jit-inferno"))]
+            {
+                self.executable = next;
+            }
+        } else if self.tier() == 1 {
+            #[cfg(feature = "jit-inferno")]
+            {
+                self.trial = None;
+            }
         }
     }
 
@@ -852,6 +872,8 @@ impl NumberCode {
             ),
             plan,
             executable,
+            #[cfg(all(feature = "jit-inferno", not(feature = "jit-number-bench")))]
+            trial: None,
             stats,
         })
     }
@@ -949,7 +971,14 @@ impl NumberCode {
         run(view.as_ptr(), view.len() / size)
     }
 
-    pub(in crate::vm::jit) fn run(&self, ctx: &Context) -> Option<BatchResult> {
+    pub(in crate::vm::jit) fn run(&mut self, ctx: &Context) -> Option<BatchResult> {
+        #[cfg(all(feature = "jit-inferno", not(feature = "jit-number-bench")))]
+        if self.trial.is_some() {
+            let start = std::time::Instant::now();
+            let result = self.run_batch(ctx, LIMIT);
+            self.finish_sample(result.as_ref(), start.elapsed().as_nanos());
+            return result;
+        }
         self.run_batch(ctx, LIMIT)
     }
 

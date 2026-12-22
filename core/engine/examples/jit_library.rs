@@ -134,7 +134,11 @@ fn compare_peers(ctx: &mut boa_engine::Context) -> Result<(), Box<dyn std::error
             .next()
             .ok_or("missing loop")?;
         let [sd, g, i] = stats.iterations;
-        writeln!(out, "{name},{sd},{g},{i},{}", stats.bailouts)?;
+        writeln!(
+            out,
+            "{name},{sd},{g},{i},{},{},{}",
+            stats.bailouts, stats.number_tier_trials, stats.number_tier_rollbacks
+        )?;
     }
     Ok(())
 }

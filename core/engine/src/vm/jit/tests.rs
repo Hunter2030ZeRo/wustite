@@ -931,7 +931,11 @@ fn number_reused_index_checks_each_view() {
     let before = stats(&f);
     assert!(before.number_iterations > 8_990_000, "{before:?}");
     #[cfg(all(feature = "jit-inferno", not(feature = "jit-number-bench")))]
-    assert!(before.iterations[2] > 0);
+    {
+        assert!(before.iterations[2] > 0);
+        assert_eq!(before.number_tier_trials, 1);
+        assert!(before.number_tier_rollbacks <= 1);
+    }
     args[1] = ctx
         .eval(Source::from_bytes("new Float32Array([1,2])"))
         .unwrap();

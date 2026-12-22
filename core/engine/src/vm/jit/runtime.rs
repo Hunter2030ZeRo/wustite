@@ -156,6 +156,10 @@ pub struct LoopStats {
     pub number_compilations: u32,
     /// Completed iterations in Number regions, also included in per-tier iterations.
     pub number_iterations: u64,
+    /// Adaptive Number promotions retaining Graviton for a timed comparison.
+    pub number_tier_trials: u32,
+    /// Slower Inferno images replaced by the saved Graviton image.
+    pub number_tier_rollbacks: u32,
     /// Straight-line calls folded into a Number plan at this site.
     pub inlined_calls: u32,
     /// Number of interference graphs built, at most one per tier 1 plan.
@@ -468,6 +472,8 @@ fn run_ready(
         if let Some(code) = cache.as_mut() {
             #[cfg(all(feature = "jit-graviton", not(feature = "jit-number-bench")))]
             code.promote();
+            // A trial can switch executables after this batch completes.
+            let ran_tier = code.tier();
             let Some((n, values, len, recovered)) = code.run(ctx) else {
                 #[cfg(all(feature = "jit-graviton", not(feature = "jit-number-bench")))]
                 code.promotion.interrupt();
@@ -493,11 +499,11 @@ fn run_ready(
                 state.retry_after.set(0);
             }
             #[cfg(all(feature = "jit-graviton", not(feature = "jit-number-bench")))]
-            if !recovered && code.tier() < 2 {
+            if !recovered && ran_tier < 2 {
                 code.promotion.record(n, false);
             }
             code.stats.number_iterations += u64::from(n);
-            code.stats.iterations[code.tier()] += u64::from(n);
+            code.stats.iterations[ran_tier] += u64::from(n);
             drop(cache);
             for (r, v) in values.into_iter().take(len) {
                 ctx.vm.set_register(r, v);

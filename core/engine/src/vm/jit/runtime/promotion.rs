@@ -137,6 +137,16 @@ impl Promotion {
         }
     }
 
+    #[cfg(all(feature = "jit-inferno", not(feature = "jit-number-bench")))]
+    pub(in crate::vm::jit) fn compare_number_tiers(&self) -> bool {
+        self.weight != 0 && self.batch >= 1024 && self.target(1) == Some(2)
+    }
+
+    #[cfg(all(feature = "jit-inferno", not(feature = "jit-number-bench")))]
+    pub(in crate::vm::jit) fn freeze(&mut self) {
+        self.frozen = true;
+    }
+
     pub(super) fn color_horizon(&self) -> u64 {
         self.threshold(0).min(GRAVITON_AFTER)
     }
