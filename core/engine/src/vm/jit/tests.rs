@@ -1287,3 +1287,44 @@ fn deopt_recovers_the_prefix_before_a_partially_executed_store_iteration() {
         Some(fun.codeblock().loop_offsets().next().unwrap().0)
     );
 }
+
+#[test]
+fn transform_separate_arrays_and_guard_aliases_on_reentry() {
+    let ctx = &mut Context::default();
+    let f = function(
+        ctx,
+        "(function(dst,a,b){for(let i=1;i<a.length;i++)dst[i]=a[i-1]+b[i]*2;return dst[499];})",
+    );
+    let array = |ctx: &mut Context, n| {
+        ctx.eval(Source::from_bytes(&format!("Array(500).fill({n})")))
+            .unwrap()
+    };
+    let (out, a, b) = (array(ctx, 0), array(ctx, 1), array(ctx, 2));
+    let run = |ctx: &mut Context, out: JsValue| {
+        f.call(&JsValue::undefined(), &[out, a.clone(), b.clone()], ctx)
+            .unwrap()
+            .as_number()
+            .unwrap()
+    };
+    assert_eq!(run(ctx, out), 5.);
+    let before = stats(&f);
+    assert!(before.number_iterations > 400, "{before:?}");
+    assert_eq!(run(ctx, a.clone()), 1997.);
+    assert!(stats(&f).bailouts > before.bailouts);
+}
+
+#[test]
+fn update_object_accumulator_from_numeric_view() {
+    let ctx = &mut Context::default();
+    let f = function(
+        ctx,
+        "(function(o,a){for(let i=0;i<a.length;i++)o.sum+=a[i]*o.scale;return o.sum;})",
+    );
+    let o = ctx
+        .eval(Source::from_bytes("({sum:1,scale:0.25})"))
+        .unwrap();
+    let a = ctx.eval(Source::from_bytes("Array(500).fill(2)")).unwrap();
+    let result = f.call(&JsValue::undefined(), &[o, a], ctx).unwrap();
+    assert_eq!(result.as_number(), Some(251.));
+    assert!(stats(&f).number_iterations > 400, "{:?}", stats(&f));
+}

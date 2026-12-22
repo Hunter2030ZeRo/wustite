@@ -23,36 +23,48 @@ impl Sink {
         fields: &[(u8, Key)],
         views: &mut [(u8, Kind)],
     ) -> Option<()> {
+        // Projected records may contain the destination or inherit its
+        // property. Numeric views never traverse a prototype during a batch.
+        if views
+            .iter()
+            .any(|(_, k)| matches!(k, Kind::Records(_) | Kind::Column(_)))
+        {
+            return None;
+        }
         match self {
             Self::Field(root, name) => {
-                if !views.is_empty() {
-                    return None;
-                }
                 let key = Key::Caller(O::Named(name)).resolve(ctx, None)?;
-                for &(base, other) in fields {
-                    if root != base as usize || other.resolve(ctx, None)? != key {
+                for (i, &(base, other)) in fields.iter().enumerate() {
+                    if other.resolve(ctx, None)? != key {
+                        continue;
+                    }
+                    // The same name on another object may be inherited.
+                    if usize::from(base) != root {
                         return None;
                     }
-                }
-                for op in ops {
-                    if let Inst::Field(dst, _) = *op {
-                        *op = Inst::ReadBack(dst);
+                    for op in &mut *ops {
+                        if let Inst::Field(dst, index) = *op
+                            && usize::from(index) == i
+                        {
+                            *op = Inst::ReadBack(dst);
+                        }
                     }
                 }
             }
             Self::Array(root) => {
-                for &(base, key) in fields {
-                    if base as usize != root || !matches!(key, Key::Caller(O::Length(_))) {
-                        return None;
-                    }
+                if fields
+                    .iter()
+                    .any(|(_, key)| !matches!(key, Key::Caller(O::Length(_))))
+                {
+                    return None;
                 }
                 for (base, kind) in views {
-                    if *base as usize != root
-                        || !matches!(kind, Kind::I32 | Kind::F64 | Kind::Scratch)
-                    {
-                        return None;
+                    if usize::from(*base) == root {
+                        if !matches!(kind, Kind::I32 | Kind::F64 | Kind::Scratch) {
+                            return None;
+                        }
+                        *kind = Kind::Scratch;
                     }
-                    *kind = Kind::Scratch;
                 }
             }
         }
@@ -83,6 +95,19 @@ impl Sink {
                 Some(Pending::Field(object, index))
             }
             Self::Array(_) if object.is_array() => {
+                // Two distinct VM registers can alias on a later call. Loads
+                // through the destination register already use the private copy.
+                for &(base, _) in &plan.arrays {
+                    if usize::from(base) != root
+                        && let Some(input) = ctx
+                            .vm
+                            .get_register(plan.regs[usize::from(base)])
+                            .as_object()
+                        && JsObject::equals(&object, &input)
+                    {
+                        return None;
+                    }
+                }
                 let obj = object.try_borrow().ok()?;
                 if !obj.extensible {
                     return None;
