@@ -46,3 +46,37 @@ fn logical_operators_preserve_values() {
         assert!(stats(&f).number_iterations > 900, "{op}");
     }
 }
+
+#[test]
+fn simple_sum_and_number_guard() {
+    let ctx = &mut library();
+    let f = function(ctx, "ss.sumSimple");
+    let data = eval(ctx, "Array(2048).fill(1.25)");
+    assert_eq!(call(ctx, &f, data), 2560.);
+    let native = stats(&f).number_iterations;
+    assert!(native > 1900);
+    for item in ["'3'", "null", "true", "{}", "1n", "undefined"] {
+        let data = eval(ctx, &format!("Array(1024).fill(1).concat({item})"));
+        assert!(call(ctx, &f, data).is_nan(), "{item}");
+    }
+    assert_eq!(stats(&f).number_iterations, native);
+    let data = eval(
+        ctx,
+        "let reads=0, a=Array(1024).fill(1);Object.defineProperty(a,800,{get(){reads++;return '3'}});a",
+    );
+    assert!(call(ctx, &f, data).is_nan());
+    assert_eq!(eval(ctx, "reads").as_number(), Some(1.));
+}
+
+#[test]
+fn cold_return_replays_once() {
+    let ctx = &mut Context::default();
+    let f = function(
+        ctx,
+        "let exits=0;(function(a){let s=0;for(let i=0;i<a.length;i++){if(a[i]===0)return (++exits,s);s+=a[i]}return -1})",
+    );
+    let data = eval(ctx, "Array(2048).fill(1).concat(0)");
+    assert_eq!(call(ctx, &f, data), 2048.);
+    assert_eq!(eval(ctx, "exits").as_number(), Some(1.));
+    assert!(stats(&f).recovered_iterations > 1900);
+}

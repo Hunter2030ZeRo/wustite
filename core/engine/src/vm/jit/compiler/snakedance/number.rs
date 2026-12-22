@@ -25,6 +25,7 @@ use stores::Sink;
 const N: usize = 14; // XMM14 and XMM15 are scratch.
 const VIEWS: usize = 4;
 const FIELDS: usize = 8;
+const NUMBER_NAME: u8 = u8::MAX - 2;
 const UNIT: u8 = u8::MAX - 1;
 const BOOLEAN: u8 = u8::MAX;
 
@@ -39,7 +40,7 @@ struct View {
 #[derive(Default)]
 struct Frame {
     values: [f64; N],
-    // Zero denotes a Number, BOOLEAN a Boolean. Other tags identify roots or rows.
+    // Zero denotes a Number. Small positive tags identify roots or rows.
     tags: [u8; N],
     fields: [f64; FIELDS],
     views: [View; VIEWS],
@@ -72,6 +73,10 @@ enum Inst {
     Boolean(u8, bool),
     Not(u8, u8),
     Unit(u8, u16),
+    NumberLiteral(u8),
+    TypeOfNumber(u8),
+    CompareNames(bool, u8, u8, u8),
+    Exit,
     CompareUnits(O, u8, u8, u8),
     Compare(O, u8, u8, u8),
     Truth(u8, bool, usize),
@@ -105,6 +110,9 @@ impl Inst {
     fn destination(self) -> Option<u8> {
         match self {
             Self::Boolean(d, _)
+            | Self::NumberLiteral(d)
+            | Self::TypeOfNumber(d)
+            | Self::CompareNames(_, d, ..)
             | Self::Not(d, _)
             | Self::Unit(d, _)
             | Self::CopyPrimitive(d, _)
@@ -138,16 +146,19 @@ impl Checks {
                 [Some(a), (a != b).then_some(b)]
             }
             Inst::Move(_, s) if roots & (1 << s) == 0 => [Some(s), None],
-            Inst::StoreField(v) => [Some(v), None],
+            Inst::TypeOfNumber(v) | Inst::StoreField(v) => [Some(v), None],
             Inst::StoreIndex(v, _, k) => [Some(v), Some(k)],
             Inst::Rem(_, k, _) | Inst::Index(_, _, k) => [Some(k), None],
             _ => [None, None],
         }
         .map(|r| r.filter(|s| tagged & (1 << s) != 0));
         let tag = match op {
-            Inst::Compare(..) | Inst::CompareUnits(..) | Inst::Boolean(..) | Inst::Not(..) => {
-                Some(BOOLEAN)
-            }
+            Inst::NumberLiteral(_) | Inst::TypeOfNumber(_) => Some(NUMBER_NAME),
+            Inst::CompareNames(..)
+            | Inst::Compare(..)
+            | Inst::CompareUnits(..)
+            | Inst::Boolean(..)
+            | Inst::Not(..) => Some(BOOLEAN),
             Inst::Unit(..) => Some(UNIT),
             Inst::Index(_, v, _) if matches!(arrays[v as usize].1, Kind::Latin1 | Kind::Utf16) => {
                 Some(UNIT)
@@ -242,7 +253,14 @@ impl Plan {
         let mut sink = None;
         let (mut roots, mut writes) = (0u16, 0u16);
         let (mut tested, mut counted, mut special) = (false, false, false);
+        let mut return_end = 0;
         for (pos, f) in body.iter().enumerate() {
+            // Keep the bytecode-to-label mapping even for a cold return arm.
+            // Every entry replays the unfinished iteration in the interpreter.
+            if pos < return_end {
+                ops.push(Inst::Exit);
+                continue;
+            }
             let forward = |pc: u32| {
                 if pc <= f.pc || pc > site.tail {
                     return None;
@@ -347,11 +365,14 @@ impl Plan {
                             else {
                                 return None;
                             };
-                            if text.len() != 1 {
+                            special = true;
+                            if *text == crate::js_string!("number") {
+                                Inst::NumberLiteral(d)
+                            } else if text.len() == 1 {
+                                Inst::Unit(d, text.code_unit_at(0)?)
+                            } else {
                                 return None;
                             }
-                            special = true;
-                            Inst::Unit(d, text.code_unit_at(0)?)
                         }
                         V::Boolean(value) => {
                             special = true;
@@ -426,6 +447,24 @@ impl Plan {
                                     Inst::Field(dst, (fields.len() - 1) as u8)
                                 }
                             }
+                            O::TypeOf if dst == lhs => {
+                                special = true;
+                                Inst::TypeOfNumber(dst)
+                            }
+                            O::Eq | O::StrictEq | O::NotEq | O::StrictNotEq
+                                if matches!(
+                                    ops.last(),
+                                    Some(Inst::TypeOfNumber(_) | Inst::NumberLiteral(_))
+                                ) =>
+                            {
+                                // Both tags are checked at the comparison, even at a join.
+                                Inst::CompareNames(
+                                    matches!(op.kind, O::Eq | O::StrictEq),
+                                    dst,
+                                    lhs,
+                                    rhs?,
+                                )
+                            }
                             O::LogicalNot => {
                                 special = true;
                                 Inst::Not(dst, lhs)
@@ -468,6 +507,13 @@ impl Plan {
                         } else {
                             return None;
                         };
+                        if target != usize::MAX
+                            && call.is_none()
+                            && matches!(&body[pos + 1..target], [.., ret, jump]
+                                if ret.action == Action::Return && jump.action == Action::Jump(pc))
+                        {
+                            return_end = target;
+                        }
                         Inst::Truth(lhs, truth, target)
                     } else {
                         let rhs = rhs?;
@@ -561,7 +607,9 @@ impl Plan {
         if ops.iter().any(|i| {
             matches!(
                 i,
-                Inst::Truth(..)
+                Inst::NumberLiteral(_)
+                    | Inst::TypeOfNumber(_)
+                    | Inst::Truth(..)
                     | Inst::Compare(..)
                     | Inst::CompareUnits(..)
                     | Inst::Boolean(..)
@@ -945,6 +993,8 @@ impl NumberCode {
         for (i, &r) in p.regs.iter().enumerate() {
             let v = if f.tags[i] == 0 {
                 JsValue::from(f.values[i])
+            } else if f.tags[i] == NUMBER_NAME {
+                JsValue::from(crate::js_string!("number"))
             } else if f.tags[i] == UNIT {
                 crate::js_string!([f.values[i] as u16].as_slice()).into()
             } else if f.tags[i] == BOOLEAN {
@@ -1089,6 +1139,7 @@ fn generate(kernel: &Kernel<'_>) -> Option<Image> {
             Inst::CompareUnits(_, _, a, b) | Inst::UnlessUnits(a, b, ..) => {
                 ([Some(a), Some(b)], UNIT)
             }
+            Inst::CompareNames(_, _, a, b) => ([Some(a), Some(b)], NUMBER_NAME),
             _ => (checks.inputs, 0),
         };
         for s in inputs.into_iter().flatten() {
@@ -1101,6 +1152,11 @@ fn generate(kernel: &Kernel<'_>) -> Option<Image> {
         }
         let dst = match op {
             Inst::Nop => continue,
+            Inst::Exit => {
+                fail.push(writer.jump());
+                continue;
+            }
+            Inst::NumberLiteral(d) | Inst::TypeOfNumber(d) => d,
             Inst::Jump(t) => {
                 links.push((writer.jump(), t));
                 continue;
@@ -1131,7 +1187,7 @@ fn generate(kernel: &Kernel<'_>) -> Option<Image> {
                 writer.xmm(0xf2, 0x2a, dst, 0);
                 dst
             }
-            Inst::Boolean(dst, value) => {
+            Inst::CompareNames(value, dst, ..) | Inst::Boolean(dst, value) => {
                 writer.literal(dst, f64::from(u8::from(value)).to_bits());
                 dst
             }

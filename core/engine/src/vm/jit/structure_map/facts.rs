@@ -106,6 +106,8 @@ pub enum Operation {
     ShiftRight,
     /// Zero-filling right shift.
     UnsignedShiftRight,
+    /// In-place typeof, producing a string.
+    TypeOf,
     /// Logical negation after JavaScript truth conversion.
     LogicalNot,
     /// Bitwise complement.
@@ -303,9 +305,10 @@ impl Facts {
                     k if k.is_comparison() || k == Operation::LogicalNot => {
                         Fact::Proven(SlotType::Boolean)
                     }
-                    Operation::Named(_) | Operation::Length(_) | Operation::Element => {
-                        Fact::Unknown
-                    }
+                    Operation::TypeOf
+                    | Operation::Named(_)
+                    | Operation::Length(_)
+                    | Operation::Element => Fact::Unknown,
                     Operation::Mul
                     | Operation::Div
                     | Operation::Rem
@@ -414,6 +417,9 @@ impl Facts {
                     Some(rhs.into()),
                     Some(dst.into()),
                 );
+            }
+            I::TypeOf { value } => {
+                return self.compute(pc, O::TypeOf, value.into(), None, Some(value.into()));
             }
             I::LogicalNot { value } => {
                 return self.compute(pc, O::LogicalNot, value.into(), None, Some(value.into()));
