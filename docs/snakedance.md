@@ -14,6 +14,8 @@ original bytecode format and does not store loop metadata.
 The old Cargo feature names `jit-cranelift` and `jit-llvm` select Graviton
 and Inferno respectively. All three tiers use the built-in encoder.
 No system compiler library is needed.
+See the [tier measurements](jit-measurements.md) for compile costs,
+automatic promotion, coverage checks and reproduction commands.
 
 ## From the bytecode compiler to native code
 
