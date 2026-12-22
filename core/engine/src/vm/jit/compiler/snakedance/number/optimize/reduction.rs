@@ -92,24 +92,31 @@ impl Reduction {
         }
         // Recognize i++ followed by the strict i < bound test. Check the
         // actual bound against the live view length on every entry.
+        // The frontend can increment in place or retain the old and new
+        // values in two temporaries. Both forms must update the tested slot.
+        let (index, step) = match *kernel.ops {
+            [Inst::Math(O::Inc, dst, src, _), ..] if dst == src => (dst, 1),
+            [first, Inst::Math(O::Inc, inc, src, _), update, ..] => {
+                let (tmp, index) = copy(first)?;
+                if src != tmp || copy(update)? != (index, inc) || [tmp, inc].contains(&index) {
+                    return None;
+                }
+                (index, 3)
+            }
+            _ => return None,
+        };
         let [
-            first,
-            Inst::Math(O::Inc, inc, src, _),
-            update,
             Inst::Move(alias, root),
             Inst::Field(len, field),
             Inst::Unless(lhs, rhs, false, usize::MAX),
             ..,
-        ] = *kernel.ops
+        ] = kernel.ops[step..]
         else {
             return None;
         };
-        let (tmp, index) = copy(first)?;
-        if src != tmp
-            || copy(update)? != (index, inc)
-            || (lhs, rhs) != (len, index)
+        if (lhs, rhs) != (len, index)
             || kernel.roots & (1 << root) == 0
-            || [tmp, inc, alias, len].contains(&index)
+            || [alias, len].contains(&index)
         {
             return None;
         }
@@ -125,8 +132,8 @@ impl Reduction {
             }),
             written: 0,
         };
-        for r in [tmp, inc, alias, len] {
-            state.set(r, Value::Opaque);
+        for op in &kernel.ops[..step + 2] {
+            state.set(op.destination()?, Value::Opaque);
         }
         state.set(index, Value::Index);
         let mut graph = Self {
@@ -138,7 +145,7 @@ impl Reduction {
             condition: None,
         };
         let mut yes = state;
-        let branch = graph.walk(kernel, &mut yes, 6)?;
+        let branch = graph.walk(kernel, &mut yes, step + 3)?;
         let mut no = yes;
         if let Flow::Branch(test, then_pc, else_pc) = branch {
             graph.condition = Some(test);
@@ -641,4 +648,48 @@ fn reduction_prefix_matches_checked_frame_at_exits_and_polls() {
             }
         }
     }
+}
+
+#[test]
+fn compact_loop_header_accepts_code_units_and_initialized_inline_slots() {
+    use super::super::Checks;
+    let accepts = |kind, body: &[Inst]| {
+        let arrays = [(3, kind)];
+        let mut ops = vec![
+            Inst::Math(O::Inc, 1, 1, 1),
+            Inst::Move(2, 3),
+            Inst::Field(0, 0),
+            Inst::Unless(0, 1, false, usize::MAX),
+            Inst::Index(2, 0, 1),
+        ];
+        ops.extend_from_slice(body);
+        let checks: Vec<_> = ops
+            .iter()
+            .map(|&op| Checks::new(op, 8, 31, &arrays))
+            .collect();
+        prefix(Kernel {
+            slots: 5,
+            width: 6,
+            roots: 8,
+            arrays: &arrays,
+            ops: &ops,
+            checks: &checks,
+            prelude: &[],
+            cache_views: false,
+            reuse_index: 0,
+        })
+        .is_some()
+    };
+    let count = [
+        Inst::Unit(0, 120),
+        Inst::CompareUnits(O::StrictEq, 0, 2, 0),
+        Inst::Truth(0, false, 9),
+        Inst::Math(O::Inc, 4, 4, 4),
+    ];
+    assert!(accepts(Kind::Latin1, &count));
+    assert!(accepts(Kind::Utf16, &count));
+    assert!(!accepts(Kind::F64, &count));
+    let sum = [Inst::Math(O::Pos, 5, 2, 2), Inst::Math(O::Add, 4, 4, 5)];
+    assert!(accepts(Kind::F64, &sum));
+    assert!(!accepts(Kind::F64, &sum[1..]));
 }
