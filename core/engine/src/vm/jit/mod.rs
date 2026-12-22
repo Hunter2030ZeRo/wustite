@@ -16,6 +16,8 @@ pub(super) use recording::Recording;
 pub use runtime::LoopStats;
 #[cfg(all(feature = "snakedance", target_arch = "x86_64", target_os = "linux"))]
 pub(crate) use runtime::Profile;
+#[cfg(all(feature = "jit-graviton", target_arch = "x86_64", target_os = "linux"))]
+pub use runtime::PromotionPolicy;
 #[cfg(all(feature = "inferno-aot", target_arch = "x86_64", target_os = "linux"))]
 pub use runtime::aot::{AotError, InfernoAot};
 #[cfg(all(feature = "snakedance", target_arch = "x86_64", target_os = "linux"))]

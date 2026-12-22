@@ -2,6 +2,8 @@ mod admission;
 #[cfg(feature = "inferno-aot")]
 pub(super) mod aot;
 mod payback;
+#[cfg(feature = "jit-graviton")]
+mod promotion;
 use super::structure_map::local::{Decoded, Policy, policy};
 use super::structure_map::{RegionId, RegionSummary};
 use super::{
@@ -11,6 +13,10 @@ use super::{
 };
 use crate::Context;
 use payback::{Calibration, Forecast};
+#[cfg(feature = "jit-graviton")]
+pub(super) use promotion::Promotion;
+#[cfg(feature = "jit-graviton")]
+pub use promotion::PromotionPolicy;
 use std::{
     cell::{Cell, OnceCell, RefCell},
     time::Instant,
@@ -51,16 +57,20 @@ impl std::fmt::Debug for State {
 
 /// Allocate mutable state only after an eligible backedge executes.
 #[derive(Default, Debug)]
-pub(crate) struct Profile(OnceCell<Box<[State]>>);
+pub(crate) struct Profile {
+    sites: OnceCell<Box<[State]>>,
+    #[cfg(feature = "jit-graviton")]
+    pub(super) policy: Cell<PromotionPolicy>,
+}
 
 impl Profile {
     fn states(&self, len: usize) -> &[State] {
-        self.0
+        self.sites
             .get_or_init(|| (0..len).map(|_| State::default()).collect())
     }
 
     pub(super) fn region(&self, id: RegionId) -> Option<&Decoded> {
-        self.0
+        self.sites
             .get()?
             .get(id.0 as usize)?
             .region
@@ -71,14 +81,18 @@ impl Profile {
 
 impl Clone for Profile {
     fn clone(&self) -> Self {
-        Self::default()
+        Self {
+            sites: OnceCell::new(),
+            #[cfg(feature = "jit-graviton")]
+            policy: self.policy.clone(),
+        }
     }
 }
 
 #[cfg(feature = "jit-map-bench")]
 impl Profile {
     pub(crate) fn retained_bytes(&self) -> usize {
-        self.0.get().map_or(0, |sites| {
+        self.sites.get().map_or(0, |sites| {
             sites
                 .iter()
                 .filter_map(|s| s.region.get())
@@ -98,7 +112,7 @@ struct Active {
     linear_ns: u128,
     tier_work: u64,
     #[cfg(feature = "jit-graviton")]
-    frozen: bool,
+    promotion: Promotion,
 }
 
 /// Cumulative native work for one loop. Array indices 0, 1, 2 correspond to
@@ -118,6 +132,8 @@ pub struct LoopStats {
     pub region_reuses: u32,
     /// Successful promotions consuming the current plan's frozen structural facts.
     pub tier_reuses: [u32; 2],
+    /// Successful jumps from `SnakeDance` to Inferno, included in `tier_reuses[1]`.
+    pub direct_inferno: u32,
     /// Time to acquire the loop input before lowering (ablation only).
     #[cfg(feature = "jit-map-bench")]
     pub prepare_ns: u128,
@@ -170,7 +186,7 @@ impl crate::vm::CodeBlock {
     pub fn jit_loop_stats(&self) -> impl Iterator<Item = LoopStats> + '_ {
         let len = self.structure_map.len();
         (0..len).map(|i| {
-            let Some(states) = self.jit_profile.0.get() else {
+            let Some(states) = self.jit_profile.sites.get() else {
                 return LoopStats::default();
             };
             let state = &states[i];
@@ -200,7 +216,7 @@ impl crate::vm::CodeBlock {
     pub fn jit_code_fingerprint(&self) -> u64 {
         use std::hash::{DefaultHasher, Hash, Hasher};
         let mut h = DefaultHasher::new();
-        if let Some(states) = self.jit_profile.0.get() {
+        if let Some(states) = self.jit_profile.sites.get() {
             for state in states {
                 if let Some(n) = state.number.borrow().as_ref() {
                     n.bytes().hash(&mut h);
@@ -218,15 +234,6 @@ impl crate::vm::CodeBlock {
     }
 }
 
-#[cfg(feature = "jit-graviton")]
-pub(super) fn promotion_threshold(tier: usize) -> Option<u64> {
-    match tier {
-        0 => Some(GRAVITON_AFTER),
-        1 if cfg!(feature = "jit-inferno") => Some(8_388_608),
-        _ => None,
-    }
-}
-
 impl Active {
     fn maybe_recolor(&mut self, summary: &RegionSummary) {
         if self.tier_work < COLOR_AFTER || self.pressure != 0 {
@@ -239,7 +246,11 @@ impl Active {
         if !profile.ready() || self.tier_work.saturating_mul(u64::from(old)) < COLOR_TRAFFIC {
             return;
         }
-        let Some(forecast) = profile.forecast(summary, self.tier_work, old) else {
+        #[cfg(feature = "jit-graviton")]
+        let boundary = self.promotion.color_horizon();
+        #[cfg(not(feature = "jit-graviton"))]
+        let boundary = GRAVITON_AFTER;
+        let Some(forecast) = profile.forecast(summary, self.tier_work, old, boundary) else {
             return;
         };
         let stats = &mut self.stats;
@@ -248,7 +259,7 @@ impl Active {
         // Before paying for graph construction, try the optimistic case.
         if !forecast.fits(forecast.payback(old, self.linear_ns)) {
             // The profile-based cap can still grow up to the promotion cap.
-            if forecast.window >= GRAVITON_AFTER.saturating_sub(self.tier_work) {
+            if forecast.window >= boundary.saturating_sub(self.tier_work) {
                 stats.color_precheck_skips += 1;
                 self.calibration = None;
             }
@@ -293,22 +304,15 @@ impl Active {
 
     #[cfg(feature = "jit-graviton")]
     fn promote(&mut self) {
-        let tier = self.code.tier();
-        let Some(threshold) = promotion_threshold(tier - 1) else {
-            return;
-        };
-        if self.frozen || self.tier_work < threshold {
-            return;
-        }
-        self.calibration = None;
-        let start = Instant::now();
-        if let Some(next) = self.code.promote(&self.plan) {
-            self.stats.tier_reuses[tier - 1] += 1;
-            self.stats.compile_ns[tier] += start.elapsed().as_nanos();
+        if let Some(next) =
+            self.promotion
+                .advance(self.code.tier() - 1, &mut self.stats, |target| {
+                    Code::upper(&self.plan, target)
+                })
+        {
+            self.calibration = None;
             self.tier_work = 0;
             self.code = next;
-        } else {
-            self.frozen = true;
         }
     }
 }
@@ -381,7 +385,7 @@ fn run_ready(
 
     let state = &block
         .jit_profile
-        .0
+        .sites
         .get()
         .expect("profile created on backedge")[id.0 as usize];
     let decoded;
@@ -448,6 +452,8 @@ fn run_ready(
             #[cfg(all(feature = "jit-graviton", not(feature = "jit-number-bench")))]
             code.promote();
             let Some((n, values, len)) = code.run(ctx) else {
+                #[cfg(all(feature = "jit-graviton", not(feature = "jit-number-bench")))]
+                code.promotion.interrupt();
                 code.stats.bailouts += 1;
                 // A failed speculative array scan can be linear in its length.
                 // Back off repeated failures instead of rescanning every 32 iterations.
@@ -458,6 +464,10 @@ fn run_ready(
                 return;
             };
             state.retry_after.set(0);
+            #[cfg(all(feature = "jit-graviton", not(feature = "jit-number-bench")))]
+            if code.tier() < 2 {
+                code.promotion.record(n, false);
+            }
             code.stats.number_iterations += u64::from(n);
             code.stats.iterations[code.tier()] += u64::from(n);
             drop(cache);
@@ -505,11 +515,14 @@ fn run_ready(
                 active.pressure = 0;
                 #[cfg(feature = "jit-graviton")]
                 {
-                    active.frozen = false;
+                    active.promotion =
+                        Promotion::integer(block.jit_profile.policy.get(), summary, &active.plan);
                 }
             }
         }
         if read(&active.plan, &mut scratch).is_none() {
+            #[cfg(feature = "jit-graviton")]
+            active.promotion.interrupt();
             active.stats.bailouts += 1;
             state.hits.set(0);
             return;
@@ -550,6 +563,8 @@ fn run_ready(
         };
         counters.compile_ns[0] = start.elapsed().as_nanos();
         cache.insert(Box::new(Active {
+            #[cfg(feature = "jit-graviton")]
+            promotion: Promotion::integer(block.jit_profile.policy.get(), summary, &plan),
             plan,
             code,
             stats: counters,
@@ -558,8 +573,6 @@ fn run_ready(
             calibration: (counters.linear_memory_ops > 0).then(Calibration::default),
             linear_ns: counters.compile_ns[0],
             tier_work: 0,
-            #[cfg(feature = "jit-graviton")]
-            frozen: false,
         }))
     };
     let probe = active
@@ -582,6 +595,10 @@ fn run_ready(
     }
     if let (Some(profile), Some(ns)) = (active.calibration.as_mut(), elapsed) {
         profile.record(n as u64, ns);
+    }
+    #[cfg(feature = "jit-graviton")]
+    if active.code.tier() < 3 {
+        active.promotion.record(n as u32, tag > 0);
     }
     active.stats.iterations[active.code.tier() - 1] += n as u64;
     active.tier_work += n as u64;

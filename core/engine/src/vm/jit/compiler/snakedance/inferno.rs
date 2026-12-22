@@ -127,7 +127,19 @@ fn prune(plan: &Plan) -> Option<Plan> {
 /// Specialize short, straight-line ascending loops with an invariant bound.
 /// ECX is the exact batch size. R11D counts down, freeing the hot loop from
 /// the header comparison, the poll and the induction overflow guard.
-fn counted(plan: &Plan) -> Option<Image> {
+struct Counted<'a> {
+    pre: bool,
+    index: usize,
+    bound: usize,
+    step: Op,
+    body: &'a [Op],
+}
+
+pub(in crate::vm::jit) fn specializes(plan: &Plan) -> bool {
+    counted_shape(plan).is_some()
+}
+
+fn counted_shape(plan: &Plan) -> Option<Counted<'_>> {
     use Op::{Branch, Step};
     if plan.regs.len() >= R.len() || plan.ops.len() > 16 {
         return None;
@@ -154,6 +166,23 @@ fn counted(plan: &Plan) -> Option<Image> {
     {
         return None;
     }
+    Some(Counted {
+        pre,
+        index,
+        bound,
+        step: *step,
+        body,
+    })
+}
+
+fn counted(plan: &Plan) -> Option<Image> {
+    let Counted {
+        pre,
+        index,
+        bound,
+        step,
+        body,
+    } = counted_shape(plan)?;
     let a = allocate::linear(plan);
     let i = a.regs[index]?;
     let end = a.regs[bound]?;
@@ -161,7 +190,7 @@ fn counted(plan: &Plan) -> Option<Image> {
     let mut traps = Vec::new();
     w.enter(plan, &a);
     if pre {
-        w.arithmetic(&a, *step, &mut traps);
+        w.arithmetic(&a, step, &mut traps);
     }
     w.rr(0x39, i, end);
     let empty = w.jcc(0x8d); // signed i >= bound

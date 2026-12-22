@@ -1,4 +1,5 @@
 //! Bounded, plan-local estimates. All decisions use integer arithmetic.
+#[cfg(test)]
 use super::GRAVITON_AFTER;
 use crate::vm::jit::structure_map::RegionSummary;
 
@@ -56,15 +57,14 @@ impl Calibration {
         summary: &RegionSummary,
         work: u64,
         accesses: u16,
+        boundary: u64,
     ) -> Option<Forecast> {
         if !self.ready() || summary.instructions == 0 || accesses == 0 {
             return None;
         }
         // Never extrapolate more than eight times the work already seen.
         // Even a SnakeDance-only build uses the nominal tier boundary.
-        let window = GRAVITON_AFTER
-            .saturating_sub(work)
-            .min(work.saturating_mul(8));
+        let window = boundary.saturating_sub(work).min(work.saturating_mul(8));
         let units = u128::from(summary.instructions) + u128::from(accesses);
         let per_access_ps = (u128::from(self.fastest_ps) / (DISCOUNT * units)) as u64;
         Some(Forecast {
@@ -126,7 +126,7 @@ mod tests {
             instructions: 26,
             ..Default::default()
         };
-        let f = p.forecast(&map, 40_000, 14).unwrap();
+        let f = p.forecast(&map, 40_000, 14, GRAVITON_AFTER).unwrap();
         assert_eq!(f.window, GRAVITON_AFTER - 40_000);
         assert_eq!(f.payback(9, 9000), Some(100_000));
         assert!(f.fits(f.payback(9, 9000)));
@@ -134,14 +134,18 @@ mod tests {
         assert!(!f.fits(f.payback(0, 9000)));
         assert!(!f.fits(f.payback(9, u128::MAX)));
         assert!(!f.fits(f.payback(9, 0)));
-        let late = p.forecast(&map, GRAVITON_AFTER - 100_000, 14).unwrap();
+        let late = p
+            .forecast(&map, GRAVITON_AFTER - 100_000, 14, GRAVITON_AFTER)
+            .unwrap();
         assert!(!late.fits(late.payback(9, 9000)));
-        let end = p.forecast(&map, GRAVITON_AFTER + 1, 14).unwrap();
+        let end = p
+            .forecast(&map, GRAVITON_AFTER + 1, 14, GRAVITON_AFTER)
+            .unwrap();
         assert_eq!(end.window, 0);
-        let early = p.forecast(&map, 16_384, 14).unwrap();
+        let early = p.forecast(&map, 16_384, 14, GRAVITON_AFTER).unwrap();
         assert_eq!(early.window, 8 * 16_384);
         map.instructions = 64;
-        let bigger = p.forecast(&map, 40_000, 14).unwrap();
+        let bigger = p.forecast(&map, 40_000, 14, GRAVITON_AFTER).unwrap();
         assert!(!bigger.fits(bigger.payback(9, 11000)));
     }
 }
@@ -185,7 +189,7 @@ mod decisions {
             linear_ns: 9000,
             tier_work: work,
             #[cfg(feature = "jit-graviton")]
-            frozen: false,
+            promotion: super::super::Promotion::default(),
         };
         (
             active,
@@ -222,7 +226,7 @@ mod decisions {
                 .calibration
                 .as_ref()
                 .unwrap()
-                .forecast(&map, a.tier_work, 10)
+                .forecast(&map, a.tier_work, 10, GRAVITON_AFTER)
                 .unwrap();
             let mut times = [graph_ns, total_ns, total_ns].into_iter();
             a.try_color(f, || times.next().unwrap());

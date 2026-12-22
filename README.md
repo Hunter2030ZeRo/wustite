@@ -62,13 +62,15 @@ and the set of registers to write back. Each backend generates its own code with
 | ---- | ------------------------------------------------------------------ | ----------------------------------------------------------------- | ----------------------------- |
 | 0    | [Boa VM](docs/vm.md)                                               | Executes bytecode and collects loop profiles when JIT is enabled  | Default                       |
 | 1    | [SnakeDance](docs/snakedance.md)                                   | Emits native code for a trace or a whole loop region              | `snakedance`                  |
-| 2    | [Graviton](core/engine/src/vm/jit/compiler/snakedance/graviton.rs) | Compiles the same plan after 262,144 committed tier 1 iterations  | `jit` or `jit-graviton`       |
-| 3    | [Inferno](core/engine/src/vm/jit/compiler/snakedance/inferno.rs)   | Specializes hot loops after 8,388,608 committed tier 2 iterations | `jit-inferno`                 |
+| 2    | [Graviton](core/engine/src/vm/jit/compiler/snakedance/graviton.rs) | Optimizes a stable plan using low-cost local passes               | `jit` or `jit-graviton`       |
+| 3    | [Inferno](core/engine/src/vm/jit/compiler/snakedance/inferno.rs)   | Specializes hot loops from either lower tier                      | `jit-inferno`                 |
 
 Selecting a native tier also enables all lower tiers. Promotion happens at the next eligible entry.
 Graviton balances compilation cost and generated code quality with local optimizations.
 Inferno spends more time on [loop and array optimizations](docs/snakedance.md#optimizing-tiers).
-The thresholds are experimental. If a promotion fails, the current code stays in use.
+[Adaptive promotion](docs/snakedance.md#adaptive-promotion) uses the structure map and recent batches.
+A stable counted loop or indexed read can go directly from SnakeDance to Inferno.
+The original fixed policy remains selectable per code block.
 
 The optional [Inferno AOT example](docs/inferno-aot.md) compiles a scalar loop before its first call
 and loads the trusted native image in another process on Linux x86-64.
@@ -88,7 +90,7 @@ The second prints `LoopStats`. Here are three fields from a run on Linux x86-64.
 ```text
 region_decodes: 1
 tier_reuses: [1, 1]
-iterations: [279982, 8399580, 3319834]
+iterations: [219985, 279986, 11499425]
 ```
 
 That's one decode of the loop and two successful handoffs. The three entries in `iterations`

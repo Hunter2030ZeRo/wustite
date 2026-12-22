@@ -200,7 +200,7 @@ impl InfernoAot {
                     calibration: None,
                     linear_ns: 0,
                     tier_work: 0,
-                    frozen: true,
+                    promotion: super::Promotion::default(),
                 }));
             }
             Scalar::Number(plan) => {

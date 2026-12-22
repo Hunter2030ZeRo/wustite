@@ -94,7 +94,7 @@ No compiled code stores a heap address between calls. The Number frame
 tracks receiver aliases separately from numbers. A failed check discards
 the private frame and restarts the batch at the original entry. Consecutive
 failures increase the retry interval. A successful batch commits the
-registers and completed iteration count. Number regions can promote at the same thresholds as integer regions.
+registers and completed iteration count. Number and integer regions share a promotion policy.
 Their fixed XMM allocation is independent of integer register coloring.
 Trace recording remains specific to integers. Number tiers share the
 expanded operations, array and field layout, call target guard, and
@@ -175,12 +175,14 @@ For a linear plan with M static scratch accesses, I bytecode instructions
 and measured iteration time T in picoseconds, use the following estimates.
 
 ```text
-window = min(max(262144 - work, 0), 8 * work)
+window = min(max(boundary - work, 0), 8 * work)
 saved_ps = floor(T / (8 * (I + M))) * removed_accesses
 payback = ceil(1000 * cost_ns / saved_ps)
 ```
 
-Require positive savings and payback strictly below the window. The two
+Use the current tier 1 promotion threshold for `boundary`, capped at
+262,144 iterations. Require positive savings and payback strictly below
+the window. The two
 factors of eight are independent heuristics. The first limits extrapolation
 from a young profile. The second discounts possible savings because memory
 operations overlap with other work. It is based on a small integer loop
@@ -286,13 +288,56 @@ A type mismatch retries after warmup. An invalid initial plan disables the site.
 Finite loop budgets, active opcode logging, fuzz builds and asynchronous budgeted
 dispatch stay interpreted.
 
-Promotion is synchronous. After 262144 committed SnakeDance iterations,
-the next eligible entry requests Graviton. After 8388608 committed
-Graviton iterations, it can request Inferno. A failed promotion keeps the
-existing code. These thresholds are experimental. Small loops can already
-run as fast in tier 1 as in a higher tier. The current implementation has
-no background compilation, global code-cache budget, native object writes
-or general deoptimization support.
+## Adaptive promotion
+
+Both integer and Number loops use [the same scheduler](../core/engine/src/vm/jit/runtime/promotion.rs).
+This only changes decisions after initial native admission. The default is
+`PromotionPolicy::Adaptive`. To reproduce sequential promotion, select
+`PromotionPolicy::Fixed` before the first eligible backedge or AOT installation
+on the code block. The setter returns false once the profile exists.
+
+```rust,ignore
+use boa_engine::vm::PromotionPolicy;
+assert!(function.codeblock().set_jit_promotion_policy(PromotionPolicy::Fixed));
+```
+
+Fixed mode promotes after 262,144 committed SnakeDance iterations and then
+8,388,608 Graviton iterations. Adaptive mode reads the existing region summary
+and plan at compilation. It records successful native batch lengths without
+a clock read on each batch. The first length initializes a moving average.
+Later lengths have half weight. The scheduler tests the following rules on
+the next eligible entry, subject to the highest tier built into the engine.
+
+1. For a straight ascending integer loop recognized by Inferno's counted-loop
+   matcher or an indexed Number plan without an inlined call, two consecutive
+   full batches of 65,536 iterations can promote directly to Inferno.
+   Graviton never receives the plan on a successful shortcut.
+2. If the average batch length is below 1,024, double the fixed threshold.
+   This postpones compilation across many tiny calls.
+3. For other inputs, use a weight of `operations + 2 × (blocks − 1) + 2 × calls`
+   clamped to 2 through 8. At tier 1 the threshold is the smaller of
+   262,144 and `floor(1,048,576 / weight)`, or 131,072 after two full batches.
+   At tier 2, use 262,144 for shortcut candidates that reached Graviton
+   through shorter calls, otherwise `floor(16,777,216 / weight)`.
+
+A type or array guard failure or a trace side exit before 128 iterations
+clears adaptive history. Long partial batches count toward ordinary promotion
+but break the full-batch streak. Replacing a trace with a whole region
+recomputes the weight and starts a fresh history. Successful promotion
+resets the per-tier history. Cumulative VM counters remain available.
+
+Compilation is synchronous. If direct compilation fails, try Graviton once.
+If neither replacement succeeds, keep the live code. A failed destination
+is never retried for that plan. Upper tiers reuse the frozen plan, without
+decoding the region again. `LoopStats.tier_reuses` counts successful installs
+by destination. A single direct promotion gives `[0, 1]` and increments
+`direct_inferno`. The pinned Number comparison and preinstalled AOT code
+retain their selected backends.
+
+The weights and thresholds are experimental. They estimate useful work
+from loop structure and successful execution, without measuring how much
+faster the next image would actually be. There is no background compilation,
+global code-cache budget, native object writes or general deoptimization.
 
 ## Reproduction
 

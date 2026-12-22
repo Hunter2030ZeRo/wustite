@@ -1,5 +1,8 @@
 use super::lowering::{Frame, Plan};
 mod snakedance;
+
+#[cfg(feature = "jit-inferno")]
+pub(super) use snakedance::inferno::specializes;
 #[cfg(feature = "inferno-aot")]
 pub(super) use snakedance::{install_text, number::Plan as NumberPlan};
 
@@ -51,13 +54,13 @@ impl Code {
     }
 
     #[cfg(feature = "jit-graviton")]
-    pub(super) fn promote(&self, plan: &Plan) -> Option<Self> {
-        match self {
-            Self::SnakeDance(..) => Some(Self::Graviton(
+    pub(super) fn upper(plan: &Plan, tier: usize) -> Option<Self> {
+        match tier {
+            1 => Some(Self::Graviton(
                 snakedance::graviton::compile(plan)?.install()?,
             )),
             #[cfg(feature = "jit-inferno")]
-            Self::Graviton(_) => Some(Self::Inferno(
+            2 => Some(Self::Inferno(
                 snakedance::inferno::compile(plan)?.install()?,
             )),
             _ => None,

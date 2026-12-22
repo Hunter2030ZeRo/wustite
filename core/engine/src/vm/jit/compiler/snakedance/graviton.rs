@@ -94,9 +94,9 @@ mod tests {
             )
             .unwrap();
             let baseline = Code::compile(&plan).unwrap();
-            let graviton = baseline.promote(&plan).unwrap();
+            let graviton = Code::upper(&plan, 1).unwrap();
             #[cfg(feature = "jit-inferno")]
-            let inferno = graviton.promote(&plan).unwrap();
+            let inferno = Code::upper(&plan, 2).unwrap();
             for x in [-1, 0, 1, i32::MIN, i32::MAX] {
                 let mut initial = [0; SLOTS];
                 initial[1] = 2;

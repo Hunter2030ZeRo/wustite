@@ -3,6 +3,8 @@
 mod inline;
 mod numeric;
 use super::{Image, LIMIT, MAX_OPS, Mmap, Writer};
+#[cfg(all(feature = "jit-graviton", not(feature = "jit-number-bench")))]
+use crate::vm::jit::runtime::Promotion;
 use crate::{
     Context, JsValue,
     builtins::{
@@ -134,7 +136,7 @@ pub(in crate::vm::jit) struct NumberCode {
     plan: Plan,
     executable: Executable,
     #[cfg(all(feature = "jit-graviton", not(feature = "jit-number-bench")))]
-    frozen: bool,
+    pub(in crate::vm::jit) promotion: Promotion,
     pub(in crate::vm::jit) stats: LoopStats,
 }
 
@@ -506,27 +508,20 @@ impl NumberCode {
             plan,
             executable: Executable::Inferno(page),
             #[cfg(not(feature = "jit-number-bench"))]
-            frozen: true,
+            promotion: Promotion::default(),
             stats: *stats,
         }
     }
 
     #[cfg(all(feature = "jit-graviton", not(feature = "jit-number-bench")))]
     pub(in crate::vm::jit) fn promote(&mut self) {
-        let tier = self.tier();
-        let Some(threshold) = crate::vm::jit::runtime::promotion_threshold(tier) else {
-            return;
-        };
-        if self.frozen || self.stats.iterations[tier] < threshold {
-            return;
-        }
-        let start = std::time::Instant::now();
-        if let Some(next) = Executable::upper(&self.plan, tier + 1) {
-            self.stats.compile_ns[tier + 1] += start.elapsed().as_nanos();
-            self.stats.tier_reuses[tier] += 1;
+        if let Some(next) = self
+            .promotion
+            .advance(self.tier(), &mut self.stats, |target| {
+                Executable::upper(&self.plan, target)
+            })
+        {
             self.executable = next;
-        } else {
-            self.frozen = true;
         }
     }
 
@@ -561,10 +556,14 @@ impl NumberCode {
             ..Default::default()
         };
         Some(Self {
+            #[cfg(all(feature = "jit-graviton", not(feature = "jit-number-bench")))]
+            promotion: Promotion::new(
+                ctx.vm.frame().code_block.jit_profile.policy.get(),
+                input.summary,
+                !plan.arrays.is_empty() && plan.guard.is_none(),
+            ),
             plan,
             executable,
-            #[cfg(all(feature = "jit-graviton", not(feature = "jit-number-bench")))]
-            frozen: false,
             stats,
         })
     }

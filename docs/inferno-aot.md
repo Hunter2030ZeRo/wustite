@@ -95,7 +95,9 @@ and a function containing both JIT and AOT loops.
 an Intel Core Ultra 9 185H with Rust 1.100.1. The table gives medians
 over nine rounds in microseconds for one call of 150,000 iterations.
 The JIT column includes ordinary warmup and runtime compilation. These
-inputs fit below the first automatic promotion threshold.
+measurements used the original fixed policy at `b4c7f6be`, where the
+inputs fit below the first promotion threshold. New builds use adaptive
+promotion by default and can reach Inferno during the counter example.
 
 | Loop | File bytes | Offline compile | Load | AOT call | Load + AOT call | JIT call |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |

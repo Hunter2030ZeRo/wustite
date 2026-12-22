@@ -45,11 +45,23 @@ fn for_loop_and_zero_trip_exit() {
 fn promote_and_resume_after_batch() {
     let ctx = &mut Context::default();
     let f = function(ctx, COUNT);
+    #[cfg(feature = "jit-graviton")]
+    assert!(
+        f.downcast_ref::<OrdinaryFunction>()
+            .unwrap()
+            .codeblock()
+            .set_jit_promotion_policy(super::PromotionPolicy::Fixed)
+    );
     assert_eq!(call(ctx, &f, 9_000_000), 9_000_000.);
     let totals = stats(&f).iterations;
     assert!(totals[0] > 0);
     #[cfg(feature = "jit-graviton")]
+    assert_eq!(totals[0], 262_144);
+    #[cfg(feature = "jit-graviton")]
     assert!(totals[1] > 0);
+    #[cfg(feature = "jit-inferno")]
+    assert_eq!(totals[1], 8_388_608);
+    assert_eq!(stats(&f).direct_inferno, 0);
     #[cfg(feature = "jit-inferno")]
     assert!(totals[2] > 0);
     assert!(totals.iter().sum::<u64>() < 9_000_000);
@@ -142,10 +154,10 @@ fn six_slots_aliases_and_signed_overflow() {
     check(&code);
     #[cfg(feature = "jit-graviton")]
     {
-        let graviton = code.promote(&plan).unwrap();
+        let graviton = Code::upper(&plan, 1).unwrap();
         check(&graviton);
         #[cfg(feature = "jit-inferno")]
-        check(&graviton.promote(&plan).unwrap());
+        check(&Code::upper(&plan, 2).unwrap());
     }
 }
 
@@ -1066,3 +1078,75 @@ fn truth_guards_preserve_types_on_joins_and_bail_out_for_objects() {
 
 #[cfg(feature = "inferno-aot")]
 mod aot;
+
+#[cfg(feature = "jit-inferno")]
+#[test]
+fn adaptive_counted_loop_skips_graviton_and_keeps_the_plan() {
+    let ctx = &mut Context::default();
+    let f = function(ctx, COUNT);
+    assert_eq!(call(ctx, &f, 350_000), 350_000.);
+    let s = stats(&f);
+    assert_eq!(s.iterations[0], 131_072);
+    assert_eq!(s.iterations[1], 0);
+    assert!(s.iterations[2] > 218_000);
+    assert_eq!(s.direct_inferno, 1);
+    assert_eq!(s.tier_reuses, [0, 1]);
+    assert_eq!(s.compile_ns[1], 0);
+    assert!(s.region_decodes <= 1);
+    assert_eq!(s.region_compilations, 1);
+    assert!(
+        !f.downcast_ref::<OrdinaryFunction>()
+            .unwrap()
+            .codeblock()
+            .set_jit_promotion_policy(super::PromotionPolicy::Fixed)
+    );
+    assert_eq!(call(ctx, &f, 37.5), 38.);
+    // The first type check and the retry after warmup both fail.
+    assert_eq!(stats(&f).bailouts, 2);
+    assert_eq!(stats(&f).iterations, s.iterations);
+}
+
+#[cfg(all(feature = "jit-inferno", not(feature = "jit-number-bench")))]
+#[test]
+fn indexed_loop_uses_direct_or_fixed_promotion_and_keeps_bounds_guards() {
+    use super::PromotionPolicy::{Adaptive, Fixed};
+    for policy in [Adaptive, Fixed] {
+        let ctx = &mut Context::default();
+        let f = function(
+            ctx,
+            "(function(a,n){let s=0;for(let i=0;i<n;i++)s+=a[i%2];return s;})",
+        );
+        assert!(
+            f.downcast_ref::<OrdinaryFunction>()
+                .unwrap()
+                .codeblock()
+                .set_jit_promotion_policy(policy)
+        );
+        let run = |ctx: &mut Context, src, n: i32| {
+            let a = ctx.eval(Source::from_bytes(src)).unwrap();
+            f.call(&JsValue::undefined(), &[a, n.into()], ctx)
+                .unwrap()
+                .as_number()
+                .unwrap()
+        };
+        assert_eq!(run(ctx, "new Uint32Array([2,4])", 400_000), 1_200_000.);
+        let s = stats(&f);
+        assert_eq!(s.number_compilations, 1);
+        assert!(s.region_decodes <= 1);
+        if policy == Adaptive {
+            assert_eq!(s.iterations[0], 131_072);
+            assert_eq!(s.iterations[1], 0);
+            assert!(s.iterations[2] > 268_000);
+            assert_eq!(s.tier_reuses, [0, 1]);
+            assert_eq!(s.direct_inferno, 1);
+        } else {
+            assert_eq!(s.iterations[0], 262_144);
+            assert!(s.iterations[1] > 137_000);
+            assert_eq!(s.iterations[2], 0);
+            assert_eq!(s.tier_reuses, [1, 0]);
+            assert_eq!(s.direct_inferno, 0);
+        }
+        assert!(run(ctx, "new Uint32Array([2])", 1000).is_nan());
+        assert!(stats(&f).bailouts > 0);
+    }
+}

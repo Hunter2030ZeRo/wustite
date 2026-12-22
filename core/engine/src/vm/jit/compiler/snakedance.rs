@@ -282,9 +282,9 @@ mod tests {
             versions.push(Code::SnakeDance(page, cost));
         }
         #[cfg(feature = "jit-graviton")]
-        versions.push(versions[0].promote(plan).unwrap());
+        versions.push(Code::upper(plan, 1).unwrap());
         #[cfg(feature = "jit-inferno")]
-        versions.push(versions[2].promote(plan).unwrap());
+        versions.push(Code::upper(plan, 2).unwrap());
         versions
     }
 
