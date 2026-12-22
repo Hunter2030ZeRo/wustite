@@ -19,10 +19,63 @@ fn main() {
     writeln!(io::stdout(),
         "case,cold_ns,median_ns,p95_ns,native_pct,compile_ns,bailouts,sd_iters,graviton_iters,inferno_iters,checksum"
     ).expect("write to stdout");
+    if std::env::args().any(|arg| arg == "--coverage") {
+        coverage();
+        return;
+    }
     if std::env::args().any(|arg| arg == "--extended") {
         extended();
     }
     workloads(bench);
+}
+
+fn coverage() {
+    for (name, src, inputs) in [
+        (
+            "blend",
+            "(function(dst,a,b){for(let i=0;i<a.length;i++)dst[i]=a[i]+b[i]*2;return dst[16383];})",
+            vec![
+                "Array(16384).fill(0)",
+                "Array(16384).fill(1)",
+                "Array(16384).fill(2)",
+            ],
+        ),
+        (
+            "reduce_field",
+            "(function(o,a){o.sum=0;for(let i=0;i<a.length;i++)o.sum+=a[i]*o.scale;return o.sum;})",
+            vec!["({sum:0,scale:0.25})", "Array(16384).fill(2)"],
+        ),
+        (
+            "float32_write",
+            "(function(dst){let sum=0;for(let i=0;i<dst.length;i++){dst[i]=i*1.1;sum+=dst[i];}return sum;})",
+            vec!["new Float32Array(16384)"],
+        ),
+        (
+            "clamp_pixels",
+            "(function(dst,src){for(let i=0;i<src.length;i++)dst[i]=src[i]*1.5-20;return dst[16383];})",
+            vec![
+                "new Uint8ClampedArray(16384)",
+                "Uint8Array.from({length:16384},(_,i)=>i)",
+            ],
+        ),
+        (
+            "literal_scan",
+            "(function(s){let n=0;for(let i=0;i<s.length;i++){if(s[i]==='가')n++;}return n;})",
+            vec!["'가😀a'.repeat(4096)"],
+        ),
+        (
+            "logical_not",
+            "(function(a){let n=0;for(let i=0;i<a.length;i++){if(!a[i])n++;}return n;})",
+            vec!["Array.from({length:16384},(_,i)=>i%2)"],
+        ),
+        (
+            "predicate",
+            "(function(f){let s=0;for(let i=0;i<16384;i++){if(f(i))s+=i;else s-=1;}return s;})",
+            vec!["(x=>x*2+3<8000)"],
+        ),
+    ] {
+        bench(name, src, &inputs, N, 31);
+    }
 }
 
 fn extended() {
@@ -210,7 +263,7 @@ fn bench(name: &str, src: &str, inputs: &[&str], n: usize, samples: usize) {
             .expect("invalid backend");
         let calls = matches!(
             name,
-            "properties/access" | "callback" | "rows/callback" | "binary_callback"
+            "properties/access" | "callback" | "rows/callback" | "binary_callback" | "predicate"
         );
         let supported =
             name != "strings/concat" && !(calls && std::env::var_os("WUSTITE_NO_INLINE").is_some());

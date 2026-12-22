@@ -1,12 +1,24 @@
-"""Compare adaptive binaries and pinned Number tiers using js_workloads --extended."""
+"""Compare adaptive binaries and pinned Number tiers using the selected js_workloads suite."""
 
+import argparse
 import csv
+import filecmp
 import os
 import statistics
 import subprocess
 import sys
 
-previous, current, pinned = sys.argv[1:]
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("previous")
+parser.add_argument("current")
+parser.add_argument("pinned")
+parser.add_argument("--coverage", action="store_true", help="Run only the seven new JIT cases")
+parser.add_argument("--raw", type=argparse.FileType("x"), help="Save per-process results as CSV")
+args = parser.parse_args()
+if filecmp.cmp(args.previous, args.current, shallow=False):
+    raise ValueError("Identical baseline and current executables. Rebuild with separate target directories.")
+suite, expected = ("--coverage", 7) if args.coverage else ("--extended", 18)
+raw = None
 tiers = ["snakedance", "graviton", "inferno"]
 modes = ["previous", "current", *tiers]
 results = {}
@@ -16,17 +28,22 @@ for i in range(len(modes)):
         env = os.environ.copy()
         for key in ["WUSTITE_NO_INLINE", "WUSTITE_DUMP", "WUSTITE_MAP_STATS"]:
             env.pop(key, None)
-        exe = {"previous": previous, "current": current}.get(mode, pinned)
+        exe = {"previous": args.previous, "current": args.current}.get(mode, args.pinned)
         if mode in tiers:
             env["WUSTITE_NUMBER_BACKEND"] = mode
         else:
             env.pop("WUSTITE_NUMBER_BACKEND", None)
-        text = subprocess.check_output([exe, "--extended"], env=env, text=True)
+        text = subprocess.check_output([exe, suite], env=env, text=True)
         rows = list(csv.DictReader(text.splitlines()))
-        if len(rows) != 18 or len({row["case"] for row in rows}) != 18:
-            raise ValueError(f"Expected the extended suite from {mode}")
+        if len(rows) != expected or len({row["case"] for row in rows}) != expected:
+            raise ValueError(f"Expected the {suite} suite from {mode}")
         for row in rows:
             case = row["case"]
+            if args.raw:
+                if raw is None:
+                    raw = csv.writer(args.raw, lineterminator="\n")
+                    raw.writerow(["round", "backend", *row])
+                raw.writerow([i + 1, mode, *row.values()])
             if checksums.setdefault(case, row["checksum"]) != row["checksum"]:
                 raise ValueError(f"Checksum mismatch for {mode} on {case}")
             if mode != "previous" and case != "strings/concat":

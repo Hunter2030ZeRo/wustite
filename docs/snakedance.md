@@ -59,8 +59,9 @@ bytecode budget as the integer path.
   Unsupported conversions, string addition and BigInt stay interpreted.
 - Numeric comparisons can produce JavaScript Boolean results for
   `==`, `!=`, `===`, `!==`, `<`, `<=`, `>` and `>=`. Both numeric equality
-  forms reject NaN and treat signed zeros as equal. Conditions accept
-  Numbers and Booleans. NaN and both zeros are falsy. A separate frame
+  forms reject NaN and treat signed zeros as equal. Conditions and
+  logical negation (`!`, `!!`) accept Numbers and Booleans. NaN and
+  both zeros are falsy. A separate frame
   tag preserves Boolean results on moves, branches, polls and return
   to the interpreter. A mixed comparison that needs coercion replays.
 - Unary plus and minus, bitwise complement, AND, OR, XOR, signed and
@@ -75,7 +76,9 @@ bytecode budget as the integer path.
   arrays. Stop on accessors, exotic receivers or a missing property.
   String length counts UTF-16 code units. Indexing borrows Latin-1 or
   UTF-16 storage after checking its representation. A comparison immediately
-  consuming the indexed result can compare two single code units. A tag
+  consuming an indexed result or one-unit string literal can compare two
+  single code units, including fused conditional branches. Examples include
+  `s[i] === '가'` and `'a' <= s[i]`. Longer literals stay interpreted. A tag
   keeps such strings distinct from numbers, including lone surrogates.
   Primitive string concatenation uses the VM fast path. A global declarative lookup can
   be elided only if the register already holds the same value and the
@@ -83,7 +86,9 @@ bytecode budget as the integer path.
 - Dense i32 and f64 arrays and private, attached Float32Array, Float64Array,
   Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array,
   Int32Array and Uint32Array views are borrowed through
-  the native call. Typed arrays use an explicit loop bound in the examples.
+  the native call. A loop can use `i < view.length` when the first
+  descriptor found still holds the original typed array length getter.
+  A replaced getter or an exotic prototype triggers interpreter fallback.
   Every index must be an exact nonnegative signed i32 below the current
   view length. The emitter checks this before the load. Sparse arrays,
   shared buffers, out-of-range views and unsupported storage fall back.
@@ -93,13 +98,23 @@ bytecode budget as the integer path.
   this vector. Both paths cap the snapshot at 65,536 entries and may cost
   O(array length) per batch. Field projection retains the last index to
   restore the original row object at a poll or exit.
-
 - One unconditional numeric store per iteration may target a writable
-  own data property of an ordinary object or an existing element of an
-  extensible dense numeric array with at most 65,536 elements. Reads of
-  the same destination see the private copy. Other possible aliases, calls,
-  setters and array growth stay on the VM path. Array snapshots cost
-  O(length) and commit as dense f64 storage.
+  own data property of an ordinary object, an existing element of an
+  extensible dense numeric array, or one of the nine numeric typed arrays
+  listed above. The destination array or view may have up to 65,536
+  elements. Independent inputs support `dst[i] = a[i] + b[i] * 2`
+  and `obj.sum += a[i] * obj.scale`. Reads through the destination
+  register see the private copy. Different roots referring to the same
+  array or backing buffer fall back, even for disjoint subarrays.
+  Projected record reads, calls, setters and array growth stay on the VM
+  path in a loop with a store.
+- Destination snapshots cost O(length) per batch. Ordinary arrays
+  commit as dense f64 storage. Typed arrays snapshot and commit only
+  the bytes of the selected view. Every store uses the element width
+  and conversion of the original view, so a later load observes rounded
+  Float32 values, wrapped integers or clamped bytes. Nonfinite or
+  out-of-range signed 64-bit conversions on the wrapping integer path
+  transfer to the interpreter. Shared buffers and BigInt arrays are excluded.
 
 No compiled code stores a heap address between calls. The Number frame
 tracks receiver aliases separately from numbers. On a native guard failure, the
@@ -122,7 +137,10 @@ changes on promotion. The benchmark pin disables Number promotion.
 A Number region can inline one unconditional ordinary call per iteration.
 For a binary call such as `combine(i + 1, i * 2)`, the first numeric
 argument is saved at the push before evaluating the second expression.
-Object field projection is limited to unary calls.
+Object field projection is limited to unary calls. A leaf may also return
+a numeric comparison or logical negation. Forward branches after the
+result pop are relocated when the leaf expands, allowing loops such as
+`if (predicate(i)) sum += i`. The call itself remains unconditional.
 For example, a loop may accumulate `f(i)`, `f(rows[i])` or
 `f(rows[i % 4])`, where `f` returns `x * 1.25 - 2` or `o.x + o.y`.
 A positive constant i32 divisor uses a fast remainder path with a nonnegative
@@ -535,3 +553,48 @@ The VM concatenation script went from 5.98 to 5.56 ms. The adaptive
 pixel loop regressed from 53.4 to 56.2 µs and transform from 18.7 to
 19.4 µs. These are local microbenchmarks with no statistical significance
 test or application-level performance claim.
+
+### Typed array transforms, string literals and predicates
+
+The `--coverage` suite uses seven additional 16,384-iteration loops. It
+exercises independent source and destination arrays, an object accumulator,
+Float32 store and readback, clamped bytes, a UTF-16 literal scan, logical
+negation and an inlined filter predicate. All inputs are created before
+timing. The harness resets the accumulator on every call and overwrites
+the same destination slots with deterministic values.
+
+Build the same example for both checkouts with **separate Cargo target
+directories**. Use `jit-inferno` for the two adaptive builds and
+`jit-number-bench` for the current pinned binary. The driver rejects
+identical adaptive executables and verifies the interpreter checksums,
+native coverage and bailout counts.
+
+```sh
+taskset -c 2 python3 benches/compare_extended.py --coverage --raw coverage-raw.csv \
+    "$PREVIOUS" "$CURRENT" "$PINNED" > coverage.csv
+taskset -c 2 python3 benches/compare_extended.py --raw extended-raw.csv \
+    "$PREVIOUS" "$CURRENT" "$PINNED" > extended.csv
+```
+
+[Measurements](measurements/jit-transforms) compare `88152305` with
+`6a85d01b` using the release settings and hardware above. Each CSV
+reports the median of five warm process medians, in nanoseconds. The
+two raw files contain 625 case results, including the cold calls,
+iteration counts, compilation times, bailout counts and checksums.
+An initial cache collision produced identical executables. Those runs
+were discarded and the current engine was rebuilt. All three measured
+binaries had distinct hashes.
+
+| Workload group | Cases | Adaptive | SnakeDance | Graviton | Inferno |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Added coverage | 7 | 84.74× | 78.67× | 85.04× | 84.59× |
+| Previous suite | 18 | 1.004× | 0.928× | 1.011× | 1.048× |
+| Combined | 25 | 3.48× | 3.22× | 3.50× | 3.58× |
+
+Each column uses the previous adaptive build as its baseline and the
+geometric mean of per-case speedups. The seven new cases went from
+zero native iterations to 99.9939% in the timed samples, with no
+bailouts. This transition accounts for the large ratios. On the previous
+suite the adaptive median for `records` rose from 238.2 to 255.5 µs
+and `rows/callback` rose from 448.7 to 463.4 µs. The measurements are
+local microbenchmarks and do not identify a cause for those differences.
