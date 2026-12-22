@@ -29,6 +29,9 @@ def measure(directory, group, names, rounds, destination):
                 )
                 env["WUSTITE_NUMBER_BACKEND"] = name.removeprefix("old-")
             cmd = [directory / binary]
+            # The historical experiment assumes sequential fixed thresholds.
+            if not pinned:
+                cmd.append("--fixed")
             if group.startswith("expanded"):
                 cmd.append("--" + group)
             output = subprocess.check_output(cmd, text=True, env=env)

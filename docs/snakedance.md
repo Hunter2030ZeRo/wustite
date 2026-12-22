@@ -290,6 +290,8 @@ dispatch stay interpreted.
 
 ## Adaptive promotion
 
+See the [fixed versus adaptive benchmark](jit-promotion.md) for timings and raw results.
+
 Both integer and Number loops use [the same scheduler](../core/engine/src/vm/jit/runtime/promotion.rs).
 This only changes decisions after initial native admission. The default is
 `PromotionPolicy::Adaptive`. To reproduce sequential promotion, select

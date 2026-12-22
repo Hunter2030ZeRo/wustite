@@ -144,7 +144,7 @@ mkdir "$work"/{before,after,bin}
 git archive 792b4d49 | tar -x -C "$work/before"
 git archive ebacf19b | tar -x -C "$work/after"
 for tree in before after; do
-    cp core/engine/examples/jit_tiers.rs "$work/$tree/core/engine/examples/"
+    git show d4be5257:core/engine/examples/jit_tiers.rs > "$work/$tree/core/engine/examples/jit_tiers.rs"
 done
 export CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
 build_tier() (
