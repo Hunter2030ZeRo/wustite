@@ -30,7 +30,7 @@ impl Writer {
     ) -> Option<()> {
         if matches!(kind, O::Pos | O::Neg) {
             if dst != a {
-                self.xmm(0xf2, 0x10, dst, a);
+                self.copy_number(dst, a);
             }
             if kind == O::Neg {
                 self.literal(15, (-0.0f64).to_bits());

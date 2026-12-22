@@ -717,6 +717,12 @@ impl Writer {
             .extend([0x0f, op, 0xc0 | ((dst & 7) << 3) | (src & 7)]);
     }
 
+    // Only the low f64 is live. MOVAPD also overwrites the unused upper lane,
+    // avoiding MOVSD's dependency on the previous destination register.
+    fn copy_number(&mut self, dst: u8, src: u8) {
+        self.xmm(0x66, 0x28, dst, src);
+    }
+
     fn scalar(&mut self, opcode: u8, reg: u8, offset: usize) {
         self.0.push(0xf2);
         self.rex(reg, 7);
@@ -846,7 +852,7 @@ fn generate(kernel: &Kernel<'_>) -> Option<Image> {
             }
             Inst::CopyPrimitive(dst, src) => {
                 writer.primitive_tag(src, Some(dst), &mut fail);
-                writer.xmm(0xf2, 0x10, dst, src);
+                writer.copy_number(dst, src);
                 continue;
             }
             Inst::Compare(kind, dst, a, b) => {
@@ -874,7 +880,7 @@ fn generate(kernel: &Kernel<'_>) -> Option<Image> {
             Inst::Project(dst, s) => {
                 // The preceding load placed the projected field in this XMM
                 // slot. The VM tag still denotes the original row object.
-                writer.xmm(0xf2, 0x10, dst, s);
+                writer.copy_number(dst, s);
                 dst
             }
             Inst::Move(dst, s) => {
@@ -882,7 +888,7 @@ fn generate(kernel: &Kernel<'_>) -> Option<Image> {
                     writer.number_tag(dst, checks.tag?);
                     continue;
                 }
-                writer.xmm(0xf2, 0x10, dst, s);
+                writer.copy_number(dst, s);
                 dst
             }
             Inst::Math(O::Rem, dst, a, b) => {
@@ -901,7 +907,7 @@ fn generate(kernel: &Kernel<'_>) -> Option<Image> {
                 };
                 let out = if dst == b && a != dst { 15 } else { dst };
                 if a != out {
-                    writer.xmm(0xf2, 0x10, out, a);
+                    writer.copy_number(out, a);
                 }
                 let opcode = match kind {
                     O::Add | O::Inc => 0x58,
@@ -912,7 +918,7 @@ fn generate(kernel: &Kernel<'_>) -> Option<Image> {
                 };
                 writer.xmm(0xf2, opcode, out, b);
                 if out != dst {
-                    writer.xmm(0xf2, 0x10, dst, out);
+                    writer.copy_number(dst, out);
                 }
                 dst
             }
