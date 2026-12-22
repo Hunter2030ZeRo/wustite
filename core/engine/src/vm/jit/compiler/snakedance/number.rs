@@ -70,6 +70,7 @@ enum Kind {
 enum Inst {
     Set(u8, u64),
     Boolean(u8, bool),
+    Not(u8, u8),
     Unit(u8, u16),
     CompareUnits(O, u8, u8, u8),
     Compare(O, u8, u8, u8),
@@ -104,6 +105,7 @@ impl Inst {
     fn destination(self) -> Option<u8> {
         match self {
             Self::Boolean(d, _)
+            | Self::Not(d, _)
             | Self::Unit(d, _)
             | Self::CopyPrimitive(d, _)
             | Self::Compare(_, d, ..)
@@ -143,7 +145,9 @@ impl Checks {
         }
         .map(|r| r.filter(|s| tagged & (1 << s) != 0));
         let tag = match op {
-            Inst::Compare(..) | Inst::CompareUnits(..) | Inst::Boolean(..) => Some(BOOLEAN),
+            Inst::Compare(..) | Inst::CompareUnits(..) | Inst::Boolean(..) | Inst::Not(..) => {
+                Some(BOOLEAN)
+            }
             Inst::Unit(..) => Some(UNIT),
             Inst::Index(_, v, _) if matches!(arrays[v as usize].1, Kind::Latin1 | Kind::Utf16) => {
                 Some(UNIT)
@@ -422,6 +426,10 @@ impl Plan {
                                     Inst::Field(dst, (fields.len() - 1) as u8)
                                 }
                             }
+                            O::LogicalNot => {
+                                special = true;
+                                Inst::Not(dst, lhs)
+                            }
                             kind if kind.is_comparison() => {
                                 special = true;
                                 if unit_comparison {
@@ -557,13 +565,14 @@ impl Plan {
                     | Inst::Compare(..)
                     | Inst::CompareUnits(..)
                     | Inst::Boolean(..)
+                    | Inst::Not(..)
                     | Inst::Unit(..)
             )
         }) {
             tagged |= writes;
             for op in &mut ops {
                 match *op {
-                    Inst::Truth(src, ..) => tagged |= 1 << src,
+                    Inst::Truth(src, ..) | Inst::Not(_, src) => tagged |= 1 << src,
                     Inst::Move(dst, src) if roots & (1 << src) == 0 => {
                         tagged |= (1 << src) | (1 << dst);
                         *op = Inst::CopyPrimitive(dst, src);
@@ -1111,6 +1120,15 @@ fn generate(kernel: &Kernel<'_>) -> Option<Image> {
             }
             Inst::Unit(dst, unit) => {
                 writer.literal(dst, f64::from(unit).to_bits());
+                dst
+            }
+            Inst::Not(dst, src) => {
+                writer.primitive_tag(src, None, &mut fail);
+                writer.0.extend([0x31, 0xc0]); // xor eax,eax
+                writer.xmm(0x66, 0x57, 15, 15);
+                writer.xmm(0x66, 0x2e, src, 15);
+                writer.0.extend([0x0f, 0x94, 0xc0]); // sete al for either zero or NaN
+                writer.xmm(0xf2, 0x2a, dst, 0);
                 dst
             }
             Inst::Boolean(dst, value) => {

@@ -183,6 +183,7 @@ pub(super) fn inferno(kernel: Kernel<'_>) -> Option<Image> {
             Inst::Compare(..)
             | Inst::CompareUnits(..)
             | Inst::Boolean(..)
+            | Inst::Not(..)
             | Inst::Unit(..)
             | Inst::Set(..)
             | Inst::Math(super::O::Rem, ..) => None,

@@ -343,6 +343,18 @@ impl Expansion<'_> {
                             }
                             projected = true;
                         }
+                        O::LogicalNot if target == result && expr.last()?.pc == fact.pc => {
+                            numeric |= a == arg;
+                            out.push(Inst::Not(output_slot, a));
+                        }
+                        kind if kind.is_comparison()
+                            && target == result
+                            && expr.last()?.pc == fact.pc =>
+                        {
+                            let b = slots[op.rhs?.register as usize]?;
+                            numeric |= a == arg || b == arg;
+                            out.push(Inst::Compare(kind, output_slot, a, b));
+                        }
                         kind if kind.is_numeric_transform()
                             || matches!(kind, O::Add | O::Sub | O::Mul | O::Div) =>
                         {
@@ -368,6 +380,21 @@ impl Expansion<'_> {
         }
         if value != dst {
             out.push(Inst::Move(dst, value));
+        }
+        // Targets use operation indices, so expanding the result pop must
+        // relocate every forward edge in the caller's suffix, including the tail.
+        if out.is_empty() {
+            out.push(Inst::Nop);
+        }
+        for op in &mut self.ops[call.result_at + 1..] {
+            if let Inst::Jump(t)
+            | Inst::Truth(_, _, t)
+            | Inst::Unless(_, _, _, t)
+            | Inst::UnlessUnits(_, _, _, t) = op
+                && *t != usize::MAX
+            {
+                *t += out.len() - 1;
+            }
         }
         self.ops.splice(call.result_at..=call.result_at, out);
         Some(Guard {

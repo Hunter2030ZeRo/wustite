@@ -430,6 +430,16 @@ impl<'a> Input<'a> {
                 }
                 Action::Pop(_) if call.is_some_and(|c| c.result_at == i) => {}
                 Action::Jump(_) if i + 1 == code.len() => {}
+                // A forward branch following the result cannot skip the call.
+                Action::Jump(pc)
+                    if call.is_some_and(|c| i > c.result_at) && pc > f.pc && pc <= self.tail => {}
+                Action::Compute(op)
+                    if call.is_some_and(|c| i > c.result_at)
+                        && matches!(self.operation_site(op)?.kind,
+                        Operation::JumpIf(pc,_) | Operation::JumpUnlessLess(pc)
+                        | Operation::JumpUnlessLessEqual(pc) | Operation::JumpUnlessGreater(pc)
+                        | Operation::JumpUnlessGreaterEqual(pc) if pc > f.pc && pc <= self.tail) => {
+                }
                 Action::Define(_) => {}
                 Action::Compute(op) if !counted || self.operation_site(op)?.output.is_some() => {}
                 _ => return None,
@@ -486,6 +496,10 @@ impl<'a> Input<'a> {
                             | ValueOrigin::NumberBits(_)
                             | ValueOrigin::Move(_)
                     ) => {}
+                Action::Compute(s)
+                    if expr.last()?.pc == f.pc
+                        && (self.operation_site(s)?.kind.is_comparison()
+                            || self.operation_site(s)?.kind == Operation::LogicalNot) => {}
                 Action::Compute(s)
                     if self.operation_site(s)?.kind.is_numeric_transform()
                         || matches!(

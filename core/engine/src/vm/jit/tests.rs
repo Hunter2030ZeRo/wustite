@@ -1499,3 +1499,55 @@ fn compare_single_unit_literals_and_recover_strings() {
     );
     assert_eq!(bad.number_iterations, 0);
 }
+
+#[test]
+fn logical_not_preserves_js_truth_and_booleans() {
+    for op in ["!", "!!"] {
+        let src = format!("(function(x){{let b=false;for(let i=0;i<512;i++)b={op}x;return b;}})");
+        let ctx = &mut Context::default();
+        let f = function(ctx, &src);
+        for input in ["0", "-0", "NaN", "Infinity", "-2.5", "true", "false"] {
+            let x = ctx.eval(Source::from_bytes(input)).unwrap();
+            let run = |ctx: &mut Context| {
+                f.call(&JsValue::undefined(), std::slice::from_ref(&x), ctx)
+                    .unwrap()
+                    .as_boolean()
+                    .unwrap()
+            };
+            ctx.runtime_limits_mut().set_loop_iteration_limit(1000);
+            let want = run(ctx);
+            ctx.runtime_limits_mut().set_loop_iteration_limit(u64::MAX);
+            let before = stats(&f);
+            assert_eq!(run(ctx), want);
+            assert!(
+                stats(&f).number_iterations > before.number_iterations,
+                "{src} {input} {:?}",
+                stats(&f)
+            );
+        }
+    }
+}
+
+#[test]
+fn inline_predicates_before_forward_branches() {
+    for (src, pred) in [
+        (
+            "(function(f){let s=0;for(let i=0;i<1000;i++){if(f(i))s+=i;else s-=1;}return s;})",
+            "(x=>x*2+3<777)",
+        ),
+        (
+            "(function(f){let s=0;for(let i=0;i<1000;i++){if(f(i,500))s+=i;}return s;})",
+            "((a,b)=>a>=b)",
+        ),
+        (
+            "(function(f){let s=0;for(let i=0;i<1000;i++){if(f(i))s++;}return s;})",
+            "(x=>!(x&1))",
+        ),
+    ] {
+        let stats = differential_number(src, pred);
+        assert!(
+            stats.inlined_calls == 1 && stats.number_iterations > 1800,
+            "{pred} {stats:?}"
+        );
+    }
+}
