@@ -17,7 +17,7 @@ fn main() {
         return;
     }
     writeln!(io::stdout(),
-        "case,cold_ns,median_ns,p95_ns,native_pct,compile_ns,bailouts,sd_iters,clif_iters,llvm_iters,checksum"
+        "case,cold_ns,median_ns,p95_ns,native_pct,compile_ns,bailouts,sd_iters,graviton_iters,inferno_iters,checksum"
     ).expect("write to stdout");
     workloads(bench);
 }
@@ -164,12 +164,12 @@ fn bench(name: &str, src: &str, inputs: &[&str], n: usize, samples: usize) {
     times.sort_unstable();
     let (work, ns, b) = stats();
     let counts: [u64; 3] = std::array::from_fn(|i| work[i] - before.0[i]);
-    let [sd, clif, llvm] = counts;
+    let [sd, graviton, inferno] = counts;
     #[cfg(feature = "jit-number-bench")]
     {
         let backend =
             std::env::var("WUSTITE_NUMBER_BACKEND").unwrap_or_else(|_| "snakedance".into());
-        let tier = ["snakedance", "cranelift", "llvm"]
+        let tier = ["snakedance", "graviton", "inferno"]
             .iter()
             .position(|s| *s == backend)
             .expect("invalid backend");
@@ -183,7 +183,7 @@ fn bench(name: &str, src: &str, inputs: &[&str], n: usize, samples: usize) {
     let pct = native_percentage(&counts, n, samples);
     writeln!(
         io::stdout(),
-        "{name},{first},{},{},{pct:.4},{ns},{b},{sd},{clif},{llvm},{:016x}",
+        "{name},{first},{},{},{pct:.4},{ns},{b},{sd},{graviton},{inferno},{:016x}",
         times[samples / 2],
         times[(95 * samples).div_ceil(100) - 1],
         expected.to_bits()

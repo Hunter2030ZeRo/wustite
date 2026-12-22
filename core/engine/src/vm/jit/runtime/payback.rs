@@ -1,5 +1,5 @@
 //! Bounded, plan-local estimates. All decisions use integer arithmetic.
-use super::CLIF_AFTER;
+use super::GRAVITON_AFTER;
 use crate::vm::jit::structure_map::RegionSummary;
 
 // Short runs are dominated by the clock and the entry/exit sequence.
@@ -62,7 +62,9 @@ impl Calibration {
         }
         // Never extrapolate more than eight times the work already seen.
         // Even a SnakeDance-only build uses the nominal tier boundary.
-        let window = CLIF_AFTER.saturating_sub(work).min(work.saturating_mul(8));
+        let window = GRAVITON_AFTER
+            .saturating_sub(work)
+            .min(work.saturating_mul(8));
         let units = u128::from(summary.instructions) + u128::from(accesses);
         let per_access_ps = (u128::from(self.fastest_ps) / (DISCOUNT * units)) as u64;
         Some(Forecast {
@@ -125,16 +127,16 @@ mod tests {
             ..Default::default()
         };
         let f = p.forecast(&map, 40_000, 14).unwrap();
-        assert_eq!(f.window, CLIF_AFTER - 40_000);
+        assert_eq!(f.window, GRAVITON_AFTER - 40_000);
         assert_eq!(f.payback(9, 9000), Some(100_000));
         assert!(f.fits(f.payback(9, 9000)));
         assert!(!f.fits(f.payback(1, 9000)));
         assert!(!f.fits(f.payback(0, 9000)));
         assert!(!f.fits(f.payback(9, u128::MAX)));
         assert!(!f.fits(f.payback(9, 0)));
-        let late = p.forecast(&map, CLIF_AFTER - 100_000, 14).unwrap();
+        let late = p.forecast(&map, GRAVITON_AFTER - 100_000, 14).unwrap();
         assert!(!late.fits(late.payback(9, 9000)));
-        let end = p.forecast(&map, CLIF_AFTER + 1, 14).unwrap();
+        let end = p.forecast(&map, GRAVITON_AFTER + 1, 14).unwrap();
         assert_eq!(end.window, 0);
         let early = p.forecast(&map, 16_384, 14).unwrap();
         assert_eq!(early.window, 8 * 16_384);
@@ -182,7 +184,7 @@ mod decisions {
             calibration: Some(calibration),
             linear_ns: 9000,
             tier_work: work,
-            #[cfg(feature = "jit-cranelift")]
+            #[cfg(feature = "jit-graviton")]
             frozen: false,
         };
         (
@@ -196,7 +198,7 @@ mod decisions {
 
     #[test]
     fn late_or_unstable_plan_never_builds_a_graph() {
-        let (mut a, map) = fixture(CLIF_AFTER - 500);
+        let (mut a, map) = fixture(GRAVITON_AFTER - 500);
         a.pressure = 1;
         a.maybe_recolor(&map);
         assert_eq!(a.stats.color_window, 0);

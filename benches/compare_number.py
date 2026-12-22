@@ -7,7 +7,7 @@ import sys
 
 ablate = sys.argv[1] == "--ablate"
 baseline, jit = sys.argv[2:] if ablate else sys.argv[1:]
-tiers = ["snakedance", "cranelift", "llvm"]
+tiers = ["snakedance", "graviton", "inferno"]
 backends = (["previous", "no_inline"] if ablate else ["interpreter"]) + tiers
 call_cases = {"properties/access", "callback", "rows/callback"}
 writer = csv.writer(sys.stdout, lineterminator="\n")

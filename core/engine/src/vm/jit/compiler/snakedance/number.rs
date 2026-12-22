@@ -1,7 +1,7 @@
 //! Read-only Number regions. Each batch borrows its indexed inputs only
 //! during the native call. The executable never embeds GC addresses.
 mod inline;
-use super::{LIMIT, MAX_OPS, Mmap, MmapMut, Writer};
+use super::{Image, LIMIT, MAX_OPS, Mmap, Writer};
 use crate::{
     Context, JsValue,
     builtins::{
@@ -120,7 +120,7 @@ type BatchResult = (u32, [(usize, JsValue); N], usize);
 pub(in crate::vm::jit) struct NumberCode {
     plan: Plan,
     executable: Executable,
-    #[cfg(all(feature = "jit-cranelift", not(feature = "jit-number-bench")))]
+    #[cfg(all(feature = "jit-graviton", not(feature = "jit-number-bench")))]
     frozen: bool,
     pub(in crate::vm::jit) stats: LoopStats,
 }
@@ -419,19 +419,19 @@ fn kind(base: &JsValue) -> Option<Kind> {
     }
 }
 
-#[cfg(feature = "jit-cranelift")]
-mod compare;
+#[cfg(feature = "jit-graviton")]
+mod optimize;
 
 enum Executable {
     SnakeDance(Mmap),
-    #[cfg(feature = "jit-cranelift")]
-    Cranelift(Box<super::super::clif::Compiled>),
-    #[cfg(feature = "jit-llvm")]
-    Llvm(super::super::llvm::Compiled),
+    #[cfg(feature = "jit-graviton")]
+    Graviton(Mmap),
+    #[cfg(feature = "jit-inferno")]
+    Inferno(Mmap),
 }
 
 impl NumberCode {
-    #[cfg(all(feature = "jit-cranelift", not(feature = "jit-number-bench")))]
+    #[cfg(all(feature = "jit-graviton", not(feature = "jit-number-bench")))]
     pub(in crate::vm::jit) fn promote(&mut self) {
         let tier = self.tier();
         let Some(threshold) = crate::vm::jit::runtime::promotion_threshold(tier) else {
@@ -441,7 +441,7 @@ impl NumberCode {
             return;
         }
         let start = std::time::Instant::now();
-        if let Some(next) = compare::upper(&self.plan, tier + 1) {
+        if let Some(next) = Executable::upper(&self.plan, tier + 1) {
             self.stats.compile_ns[tier + 1] += start.elapsed().as_nanos();
             self.stats.tier_reuses[tier] += 1;
             self.executable = next;
@@ -454,26 +454,26 @@ impl NumberCode {
     pub(in crate::vm::jit) fn bytes(&self) -> &[u8] {
         match &self.executable {
             Executable::SnakeDance(page) => page.as_ref(),
-            #[cfg(feature = "jit-cranelift")]
+            #[cfg(feature = "jit-graviton")]
             _ => panic!("expected SnakeDance"),
         }
     }
     pub(in crate::vm::jit) fn tier(&self) -> usize {
         match &self.executable {
             Executable::SnakeDance(_) => 0,
-            #[cfg(feature = "jit-cranelift")]
-            Executable::Cranelift(_) => 1,
-            #[cfg(feature = "jit-llvm")]
-            Executable::Llvm(_) => 2,
+            #[cfg(feature = "jit-graviton")]
+            Executable::Graviton(_) => 1,
+            #[cfg(feature = "jit-inferno")]
+            Executable::Inferno(_) => 2,
         }
     }
 
     pub(in crate::vm::jit) fn compile(ctx: &Context, input: Input<'_>) -> Option<Self> {
         let plan = Plan::read(ctx, input)?;
         #[cfg(feature = "jit-number-bench")]
-        let executable = compare::compile(&plan)?;
+        let executable = Executable::pinned(&plan)?;
         #[cfg(not(feature = "jit-number-bench"))]
-        let executable = Executable::SnakeDance(emit(&plan)?);
+        let executable = Executable::SnakeDance(generate(&Kernel::baseline(&plan))?.install()?);
         let stats = LoopStats {
             region_compilations: 1,
             number_compilations: 1,
@@ -483,7 +483,7 @@ impl NumberCode {
         Some(Self {
             plan,
             executable,
-            #[cfg(all(feature = "jit-cranelift", not(feature = "jit-number-bench")))]
+            #[cfg(all(feature = "jit-graviton", not(feature = "jit-number-bench")))]
             frozen: false,
             stats,
         })
@@ -494,10 +494,10 @@ impl NumberCode {
             type Entry = unsafe extern "C" fn(*mut Frame) -> i32;
             let ptr = match &self.executable {
                 Executable::SnakeDance(page) => page.as_ptr(),
-                #[cfg(feature = "jit-cranelift")]
-                Executable::Cranelift(c) => c.entry,
-                #[cfg(feature = "jit-llvm")]
-                Executable::Llvm(c) => c.entry,
+                #[cfg(feature = "jit-graviton")]
+                Executable::Graviton(c) => c.as_ptr(),
+                #[cfg(feature = "jit-inferno")]
+                Executable::Inferno(c) => c.as_ptr(),
             };
             // SAFETY: All views have been checked for type, byte extent and
             // lifetime. Their read borrows are held in the enclosing calls.
@@ -679,22 +679,75 @@ impl Writer {
     }
 }
 
-fn emit(plan: &Plan) -> Option<Mmap> {
-    debug_assert!(plan.regs.len() <= plan.width && plan.width <= N);
-    let mut writer = Writer(Vec::with_capacity(256 + plan.ops.len() * 24));
+/// Compiler input contains no callee identity, GC handles or borrowed array
+/// data. Preserve instruction indices so joins and the exit table never move.
+#[derive(Clone, Copy)]
+struct Kernel<'a> {
+    slots: usize,
+    width: usize,
+    roots: u16,
+    arrays: &'a [(u8, Kind)],
+    ops: &'a [Inst],
+    checks: &'a [Checks],
+    prelude: &'a [Inst],
+    cache_views: bool,
+    reuse_index: u128,
+}
+
+impl<'a> Kernel<'a> {
+    fn baseline(plan: &'a Plan) -> Self {
+        Self {
+            slots: plan.regs.len(),
+            width: plan.width,
+            roots: plan.roots,
+            arrays: &plan.arrays,
+            ops: &plan.ops,
+            checks: &plan.checks,
+            prelude: &[],
+            cache_views: false,
+            reuse_index: 0,
+        }
+    }
+}
+
+// SysV volatile GPRs. R8D is reserved for division and EDX for remainder.
+const VIEW_BASE: [u8; VIEWS] = [9, 10, 11, 6];
+
+fn generate(kernel: &Kernel<'_>) -> Option<Image> {
+    debug_assert!(kernel.slots <= kernel.width && kernel.width <= N);
+    let mut writer = Writer(Vec::with_capacity(256 + kernel.ops.len() * 24));
     let mut labels = [0; MAX_OPS + 2];
     let mut links = Vec::new();
     let mut fail = Vec::new();
     let mut done = None;
     writer.0.extend([0xf3, 0x0f, 0x1e, 0xfa, 0x31, 0xc9]); // endbr64, xor ecx,ecx
-    for r in 0..plan.regs.len() {
+    for r in 0..kernel.slots {
         writer.scalar(0x10, r as u8, offset_of!(Frame, values) + 8 * r);
     }
     writer.literal(14, 1f64.to_bits());
+    for &op in kernel.prelude {
+        match op {
+            Inst::Set(dst, bits) => writer.literal(dst, bits),
+            Inst::Field(dst, k) => {
+                writer.scalar(0x10, dst, offset_of!(Frame, fields) + 8 * k as usize);
+            }
+            _ => return None,
+        }
+    }
+    if kernel.cache_views {
+        for (view, &r) in VIEW_BASE.iter().enumerate().take(kernel.arrays.len()) {
+            let offset =
+                offset_of!(Frame, views) + size_of::<View>() * view + offset_of!(View, data);
+            writer
+                .0
+                .extend([0x48 | ((r >> 3) << 2), 0x8b, 0x87 | ((r & 7) << 3)]);
+            writer.0.extend((offset as u32).to_le_bytes());
+        }
+    }
     let head = writer.0.len();
-    for (i, &op) in plan.ops.iter().enumerate() {
+    for (i, &op) in kernel.ops.iter().enumerate() {
         labels[i] = writer.0.len();
-        let checks = plan.checks[i];
+        let checks = kernel.checks[i];
         for s in checks.inputs.into_iter().flatten() {
             writer.0.extend([0x80, 0xbf]);
             writer
@@ -734,7 +787,7 @@ fn emit(plan: &Plan) -> Option<Mmap> {
                 dst
             }
             Inst::Move(dst, s) => {
-                if plan.roots & (1 << s) != 0 {
+                if kernel.roots & (1 << s) != 0 {
                     writer.number_tag(dst, checks.tag?);
                     continue;
                 }
@@ -787,41 +840,49 @@ fn emit(plan: &Plan) -> Option<Mmap> {
                 dst
             }
             Inst::Index(dst, view, key) => {
-                // Round-trip to an exact signed index. Reject NaN, negative
-                // values, fractional and oversized keys before dereferencing.
-                writer.xmm(0xf2, 0x2c, 0, key); // cvttsd2si eax, key
-                writer.xmm(0xf2, 0x2a, 15, 0); // cvtsi2sd xmm15, eax
-                writer.xmm(0x66, 0x2e, 15, key);
-                fail.push(writer.jcc(0x8a)); // jp
-                fail.push(writer.jcc(0x85)); // jne
-                writer.0.extend([0x85, 0xc0]); // test eax,eax
-                fail.push(writer.jcc(0x88)); // js
+                if kernel.reuse_index & (1 << i) == 0 {
+                    // Round-trip to an exact signed index. Reject NaN, negative
+                    // values, fractional and oversized keys before dereferencing.
+                    writer.xmm(0xf2, 0x2c, 0, key); // cvttsd2si eax, key
+                    writer.xmm(0xf2, 0x2a, 15, 0); // cvtsi2sd xmm15, eax
+                    writer.xmm(0x66, 0x2e, 15, key);
+                    fail.push(writer.jcc(0x8a)); // jp
+                    fail.push(writer.jcc(0x85)); // jne
+                    writer.0.extend([0x85, 0xc0]); // test eax,eax
+                    fail.push(writer.jcc(0x88)); // js
+                }
                 let base = offset_of!(Frame, views) + size_of::<View>() * view as usize;
                 writer.0.extend([0x48, 0x3b, 0x87]); // cmp rax, [rdi+len]
                 writer
                     .0
                     .extend(((base + offset_of!(View, len)) as u32).to_le_bytes());
                 fail.push(writer.jcc(0x83)); // jae
-                writer.0.extend([0x48, 0x8b, 0x97]); // mov rdx, [rdi+data]
-                writer
-                    .0
-                    .extend(((base + offset_of!(View, data)) as u32).to_le_bytes());
-                let kind = plan.arrays[view as usize].1;
+                let data = if kernel.cache_views {
+                    VIEW_BASE[view as usize]
+                } else {
+                    writer.0.extend([0x48, 0x8b, 0x97]); // mov rdx, [rdi+data]
+                    writer
+                        .0
+                        .extend(((base + offset_of!(View, data)) as u32).to_le_bytes());
+                    2
+                };
+                let kind = kernel.arrays[view as usize].1;
                 if kind == Kind::U8 {
-                    writer.0.extend([0x0f, 0xb6, 0x04, 0x02]); // movzx eax, byte [rdx+rax]
+                    writer.rex(0, data);
+                    writer.0.extend([0x0f, 0xb6, 0x04, data & 7]); // movzx eax, byte [data+rax]
                     writer.xmm(0xf2, 0x2a, dst, 0);
                 } else {
                     let (prefix, opcode, scale) = match kind {
-                        Kind::F64 | Kind::Records(_) | Kind::Column(_) => (0xf2, 0x10, 0xc2),
-                        Kind::F32 => (0xf3, 0x5a, 0x82),
-                        Kind::I32 => (0xf2, 0x2a, 0x82),
+                        Kind::F64 | Kind::Records(_) | Kind::Column(_) => (0xf2, 0x10, 0xc0),
+                        Kind::F32 => (0xf3, 0x5a, 0x80),
+                        Kind::I32 => (0xf2, 0x2a, 0x80),
                         Kind::U8 => unreachable!(),
                     };
                     writer.0.push(prefix);
-                    writer.rex(dst, 2);
+                    writer.rex(dst, data);
                     writer
                         .0
-                        .extend([0x0f, opcode, 0x04 | ((dst & 7) << 3), scale]);
+                        .extend([0x0f, opcode, 0x04 | ((dst & 7) << 3), scale | (data & 7)]);
                 }
                 if matches!(kind, Kind::Records(_)) {
                     writer.0.extend([0x89, 0x87]); // mov [rdi+last], eax
@@ -838,7 +899,7 @@ fn emit(plan: &Plan) -> Option<Mmap> {
             writer.number_tag(dst, tag);
         }
     }
-    labels[plan.ops.len()] = writer.0.len();
+    labels[kernel.ops.len()] = writer.0.len();
     for (at, t) in links {
         writer.bind(at, labels[t]);
     }
@@ -847,7 +908,7 @@ fn emit(plan: &Plan) -> Option<Mmap> {
     let again = writer.jcc(0x82);
     writer.bind(again, head);
     writer.bind(done?, writer.0.len());
-    for r in 0..plan.regs.len() {
+    for r in 0..kernel.slots {
         writer.scalar(0x11, r as u8, offset_of!(Frame, values) + 8 * r);
     }
     writer.0.extend([0x89, 0xc8, 0xc3]);
@@ -855,7 +916,5 @@ fn emit(plan: &Plan) -> Option<Mmap> {
         writer.bind(at, writer.0.len());
     }
     writer.0.extend([0xb8, 0xff, 0xff, 0xff, 0xff, 0xc3]);
-    let mut page = MmapMut::map_anon(writer.0.len()).ok()?;
-    page.copy_from_slice(&writer.0);
-    page.make_exec().ok()
+    Some(Image(writer.0))
 }

@@ -257,9 +257,9 @@ jobs:
         uses: taiki-e/install-action@7cb3ba7bc31801346db00d4a6d7008aabab5e986 # nextest
       - name: Test with nextest
         run: cargo nextest run --profile ci --cargo-profile ci --features annex-b,intl_bundled,experimental,embedded_lz4
-      - name: Test SnakeDance and Cranelift
+      - name: Test SnakeDance, Graviton and Inferno
         if: matrix.os == 'ubuntu-latest'
-        run: cargo test --locked --profile ci -p boa_engine --lib --features jit vm::jit
+        run: cargo test --locked --profile ci -p boa_engine --lib --features jit-inferno vm::jit
       - name: Test docs
         run: cargo test --doc --profile ci --features annex-b,intl_bundled,experimental
       - name: Test bytecode output

@@ -18,7 +18,7 @@ const WARMUP: u32 = 32;
 const WIDEN_AFTER: u8 = 4;
 const SHORT_RUN: i32 = 128;
 // Avoid delaying tiny loops or compiling twice just before tier promotion.
-const CLIF_AFTER: u64 = 262_144;
+const GRAVITON_AFTER: u64 = 262_144;
 const COLOR_AFTER: u64 = 16_384;
 const COLOR_TRAFFIC: u64 = 65_536;
 
@@ -90,12 +90,12 @@ struct Active {
     calibration: Option<Calibration>,
     linear_ns: u128,
     tier_work: u64,
-    #[cfg(feature = "jit-cranelift")]
+    #[cfg(feature = "jit-graviton")]
     frozen: bool,
 }
 
 /// Cumulative native work for one loop. Array indices 0, 1, 2 correspond to
-/// `SnakeDance`, Cranelift and LLVM. Times include executable memory setup.
+/// `SnakeDance`, Graviton and Inferno. Times include executable memory setup.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LoopStats {
     /// Estimated (iterations remaining, ns saved per iteration, compilation cost in ns).
@@ -131,7 +131,7 @@ pub struct LoopStats {
     pub color_upgrades: u32,
     /// Total coloring and re-emission time, also included in `compile_ns[0]`.
     pub color_ns: u128,
-    /// Latest plan's forecast horizon, capped at the Cranelift boundary.
+    /// Latest plan's forecast horizon, capped at the Graviton boundary.
     pub color_window: u64,
     /// Estimated iterations to repay the latest candidate. None if no gain.
     pub color_payback: Option<u64>,
@@ -198,7 +198,7 @@ impl crate::vm::CodeBlock {
                 if let Some(a) = state.inner.borrow().as_ref() {
                     match &a.code {
                         Code::SnakeDance(bytes, _) => bytes.as_ref().hash(&mut h),
-                        #[cfg(feature = "jit-cranelift")]
+                        #[cfg(feature = "jit-graviton")]
                         _ => panic!("expected SnakeDance"),
                     }
                 }
@@ -208,11 +208,11 @@ impl crate::vm::CodeBlock {
     }
 }
 
-#[cfg(feature = "jit-cranelift")]
+#[cfg(feature = "jit-graviton")]
 pub(super) fn promotion_threshold(tier: usize) -> Option<u64> {
     match tier {
-        0 => Some(CLIF_AFTER),
-        1 if cfg!(feature = "jit-llvm") => Some(8_388_608),
+        0 => Some(GRAVITON_AFTER),
+        1 if cfg!(feature = "jit-inferno") => Some(8_388_608),
         _ => None,
     }
 }
@@ -238,7 +238,7 @@ impl Active {
         // Before paying for graph construction, try the optimistic case.
         if !forecast.fits(forecast.payback(old, self.linear_ns)) {
             // The profile-based cap can still grow up to the promotion cap.
-            if forecast.window >= CLIF_AFTER.saturating_sub(self.tier_work) {
+            if forecast.window >= GRAVITON_AFTER.saturating_sub(self.tier_work) {
                 stats.color_precheck_skips += 1;
                 self.calibration = None;
             }
@@ -281,7 +281,7 @@ impl Active {
         stats.compile_ns[0] += elapsed;
     }
 
-    #[cfg(feature = "jit-cranelift")]
+    #[cfg(feature = "jit-graviton")]
     fn promote(&mut self) {
         let tier = self.code.tier();
         let Some(threshold) = promotion_threshold(tier - 1) else {
@@ -438,7 +438,7 @@ fn run_ready(
             }
         }
         if let Some(code) = cache.as_mut() {
-            #[cfg(all(feature = "jit-cranelift", not(feature = "jit-number-bench")))]
+            #[cfg(all(feature = "jit-graviton", not(feature = "jit-number-bench")))]
             code.promote();
             let Some((n, values, len)) = code.run(ctx) else {
                 code.stats.bailouts += 1;
@@ -496,7 +496,7 @@ fn run_ready(
                 active.stats.compile_ns[0] += active.linear_ns;
                 active.tier_work = 0;
                 active.pressure = 0;
-                #[cfg(feature = "jit-cranelift")]
+                #[cfg(feature = "jit-graviton")]
                 {
                     active.frozen = false;
                 }
@@ -507,7 +507,7 @@ fn run_ready(
             state.hits.set(0);
             return;
         }
-        #[cfg(feature = "jit-cranelift")]
+        #[cfg(feature = "jit-graviton")]
         active.promote();
         active.maybe_recolor(&summary);
         active
@@ -551,7 +551,7 @@ fn run_ready(
             calibration: (counters.linear_memory_ops > 0).then(Calibration::default),
             linear_ns: counters.compile_ns[0],
             tier_work: 0,
-            #[cfg(feature = "jit-cranelift")]
+            #[cfg(feature = "jit-graviton")]
             frozen: false,
         }))
     };

@@ -86,9 +86,9 @@ fn main() -> io::Result<()> {
             } else {
                 assert_eq!(s.color_attempts, 0);
             }
-            #[cfg(feature = "jit-cranelift")]
+            #[cfg(feature = "jit-graviton")]
             assert!(s.iterations[1] > 0);
-            #[cfg(feature = "jit-llvm")]
+            #[cfg(feature = "jit-inferno")]
             assert!(s.iterations[2] > 0);
         }
         assert_eq!(fun.codeblock().structure_map().loop_regions().len(), 1);

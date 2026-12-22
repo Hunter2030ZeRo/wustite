@@ -136,12 +136,13 @@ reports the forecast and first request separately from successful compilation.
 
 The i32 plan freezes its forward join bitmap and modified-slot mask at
 validation. SnakeDance uses these for coloring decisions and frame commits.
-Cranelift and LLVM consume the same masks for block creation and stores.
+Graviton and Inferno reuse the validated plan. After rewriting integer
+operations they recompute these masks and validate the new branch targets.
 Widening creates a new plan from the cached region. The Number plan freezes
 tag tests and tag writes after inlining. All tiers consume the same checks
 with the same guarded frame layout. No tier keeps borrowed JS addresses.
 Promotions do not decode bytecode or repeat inlining. Layout facts are
-shared at the plan level, while each backend builds its own native IR.
+shared at the plan level. All three tiers share the x86-64 encoder.
 LoopStats counts local loop decodes, cached input reuses and successful
 tier handoffs separately. A failed promotion retains the current executable.
 
@@ -165,7 +166,7 @@ One Linux x86-64 release executable supports four modes with jit-map-bench.
 All four share the new lowered plans. Comparing selective with adaptive
 isolates admission. Comparing eager with adaptive combines construction
 and admission. This experiment runs only SnakeDance. To exercise both
-promotions, run the separate jit-llvm tests below.
+promotions, run the separate jit-inferno tests below.
 
 Run from the repository root on a free CPU. Substitute an available CPU
 number for 2 where necessary.
@@ -180,7 +181,7 @@ for mode in direct eager selective adaptive
 do
     WUSTITE_MAP=$mode cargo test --locked -p boa_engine --lib --features jit-map-bench
 done
-cargo test --locked -p boa_engine --lib --features jit-llvm vm::jit
+cargo test --locked -p boa_engine --lib --features jit-inferno vm::jit
 ```
 
 Each round balances four process positions across a four-round cycle. There are seven fresh contexts per

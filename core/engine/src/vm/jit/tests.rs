@@ -48,9 +48,9 @@ fn promote_and_resume_after_batch() {
     assert_eq!(call(ctx, &f, 9_000_000), 9_000_000.);
     let totals = stats(&f).iterations;
     assert!(totals[0] > 0);
-    #[cfg(feature = "jit-cranelift")]
+    #[cfg(feature = "jit-graviton")]
     assert!(totals[1] > 0);
-    #[cfg(feature = "jit-llvm")]
+    #[cfg(feature = "jit-inferno")]
     assert!(totals[2] > 0);
     assert!(totals.iter().sum::<u64>() < 9_000_000);
     assert!(totals.iter().sum::<u64>() > 8_999_500);
@@ -140,12 +140,12 @@ fn six_slots_aliases_and_signed_overflow() {
     };
     let code = Code::compile(&plan).unwrap();
     check(&code);
-    #[cfg(feature = "jit-cranelift")]
+    #[cfg(feature = "jit-graviton")]
     {
-        let clif = code.promote(&plan).unwrap();
-        check(&clif);
-        #[cfg(feature = "jit-llvm")]
-        check(&clif.promote(&plan).unwrap());
+        let graviton = code.promote(&plan).unwrap();
+        check(&graviton);
+        #[cfg(feature = "jit-inferno")]
+        check(&graviton.promote(&plan).unwrap());
     }
 }
 
@@ -219,6 +219,7 @@ fn trace_inverted_branch_and_guard_at_last_iteration() {
 
 #[test]
 fn alternating_paths_merge_and_promote() {
+    use super::structure_map::local::{Policy, policy};
     let ctx = &mut Context::default();
     let f = function(
         ctx,
@@ -229,7 +230,6 @@ fn alternating_paths_merge_and_promote() {
     assert_eq!(s.trace_compilations, 1, "{s:?}");
     assert_eq!(s.region_compilations, 1, "{s:?}");
     assert_eq!(s.side_exits, 4);
-    use super::structure_map::local::{Policy, policy};
     if policy() != Policy::Direct {
         assert_eq!(s.region_decodes, u32::from(policy() != Policy::Eager));
         assert_eq!(s.region_reuses, 2);
@@ -237,14 +237,14 @@ fn alternating_paths_merge_and_promote() {
     assert_eq!(
         s.tier_reuses,
         [
-            u32::from(cfg!(feature = "jit-cranelift")),
-            u32::from(cfg!(feature = "jit-llvm"))
+            u32::from(cfg!(feature = "jit-graviton")),
+            u32::from(cfg!(feature = "jit-inferno"))
         ]
     );
     assert!(s.iterations.iter().sum::<u64>() > 8_999_500);
-    #[cfg(feature = "jit-cranelift")]
+    #[cfg(feature = "jit-graviton")]
     assert!(s.iterations[1] > 0);
-    #[cfg(feature = "jit-llvm")]
+    #[cfg(feature = "jit-inferno")]
     assert!(s.iterations[2] > 0);
     for n in [1, 2, 3, 77, 88, 65535, 65536, 65537] {
         assert_eq!(call(ctx, &f, n), f64::from(n % 2));
@@ -274,9 +274,9 @@ fn stable_trace_promotes_with_multiple_side_exits() {
     assert_eq!(s.side_exits, 1);
     assert_eq!(s.region_compilations, 0);
     assert!(s.trace_iterations > 8_999_500);
-    #[cfg(feature = "jit-cranelift")]
+    #[cfg(feature = "jit-graviton")]
     assert!(s.iterations[1] > 0);
-    #[cfg(feature = "jit-llvm")]
+    #[cfg(feature = "jit-inferno")]
     assert!(s.iterations[2] > 0);
     assert_eq!(run(ctx, 200, 199), -2);
     assert_eq!(stats(&f).side_exits, 2);
@@ -311,7 +311,7 @@ fn trace_overflow_is_transactional() {
         ctx,
         "(function(n){let x=2147483500;for(let i=0;i<n;i++){if(i<2000)x++;else x--;}return x;})",
     );
-    assert_eq!(call(ctx, &f, 1000), 2147484500.);
+    assert_eq!(call(ctx, &f, 1000), 2_147_484_500.);
     let s = stats(&f);
     assert_eq!(s.trace_compilations, 1);
     assert_eq!(s.bailouts, 1);
@@ -399,7 +399,7 @@ fn pressure_respects_payback_and_tier_promotion() {
     assert_eq!(first.color_attempts, 0);
     assert_eq!(first.snakedance_memory_ops, first.linear_memory_ops);
     for _ in 0..17 {
-        assert_eq!(call(ctx, &f, 20000), 199998.);
+        assert_eq!(call(ctx, &f, 20000), 199_998.);
     }
     let s = stats(&f);
     assert_eq!(s.color_attempts + s.color_precheck_skips, 1, "{s:?}");
@@ -412,7 +412,7 @@ fn pressure_respects_payback_and_tier_promotion() {
     }
     assert_eq!(s.side_exits, 17);
     assert!(s.compile_ns[0] >= s.color_ns);
-    #[cfg(feature = "jit-cranelift")]
+    #[cfg(feature = "jit-graviton")]
     assert!(s.iterations[1] > 0);
 }
 
@@ -420,7 +420,7 @@ fn pressure_respects_payback_and_tier_promotion() {
 fn no_recolor_without_spills() {
     let ctx = &mut Context::default();
     let f = function(ctx, COUNT);
-    assert_eq!(call(ctx, &f, 200000), 200000.);
+    assert_eq!(call(ctx, &f, 200_000), 200_000.);
     let s = stats(&f);
     assert_eq!(s.linear_memory_ops, 0);
     assert_eq!(s.color_attempts, 0);
@@ -438,7 +438,7 @@ fn wide_region_matches_interpreter_after_merging_and_promoting() {
         }return a+b*2+c*3+d*4+e*5+x;})",
     );
     for n in [25000, 65535, 65536, 65537, 70003, 12345, 97] {
-        ctx.runtime_limits_mut().set_loop_iteration_limit(100000);
+        ctx.runtime_limits_mut().set_loop_iteration_limit(100_000);
         let reference = call(ctx, &f, n);
         ctx.runtime_limits_mut().set_loop_iteration_limit(u64::MAX);
         assert_eq!(call(ctx, &f, n), reference);
@@ -447,7 +447,7 @@ fn wide_region_matches_interpreter_after_merging_and_promoting() {
     assert_eq!(s.region_compilations, 1, "{s:?}");
     assert_eq!(s.color_attempts + s.color_precheck_skips, 1, "{s:?}");
     assert_eq!(s.side_exits, 4);
-    #[cfg(feature = "jit-cranelift")]
+    #[cfg(feature = "jit-graviton")]
     assert!(s.iterations[1] > 0);
 }
 
@@ -460,7 +460,7 @@ fn spill_overflow_replays_entire_batch() {
         for(let i=0;i<n;i++){a++;b++;c++;d++;e++;f++;x++;}
         return a+b+c+d+e+f+x;})",
     );
-    assert_eq!(call(ctx, &f, 1000), 2147490500.);
+    assert_eq!(call(ctx, &f, 1000), 2_147_490_500.);
     let s = stats(&f);
     assert!(s.linear_memory_ops > 0, "{s:?}");
     assert_eq!(s.bailouts, 1);
@@ -772,7 +772,7 @@ fn inline_global_and_lexical_targets_require_plain_functions() {
             ctx,
             &format!("{def} (function(n){{let s=0;for(let i=0;i<n;i++)s+=twice(i);return s;}})"),
         );
-        assert_eq!(call(ctx, &f, 500), 249500.);
+        assert_eq!(call(ctx, &f, 500), 249_500.);
         assert!(stats(&f).number_iterations > 400, "{def} {:?}", stats(&f));
         ctx.eval(Source::from_bytes(
             "let calls=0;twice=new Proxy(twice,{apply(t,r,a){calls++;return 2;}})",
@@ -794,7 +794,7 @@ fn inline_throw_and_recursion_limit() {
         "(function(f){let s=0;for(let i=0;i<500;i++)s+=f(i);return s;})",
     );
     let fast = function(ctx, "(x=>x+2)");
-    assert_eq!(call(ctx, &f, fast.clone()), 125750.);
+    assert_eq!(call(ctx, &f, fast.clone()), 125_750.);
     let bad = function(
         ctx,
         "let invoked=0;(x=>{invoked++;if(x===57)throw Error('boom');return x;})",
@@ -826,7 +826,7 @@ fn bounded_admission_and_lazy_inspection() {
     if policy() == Policy::Adaptive {
         assert_eq!(cold.forecast.unwrap().0, 11);
     }
-    assert_eq!(call(ctx, &f, 1000), 499500.);
+    assert_eq!(call(ctx, &f, 1000), 499_500.);
     assert!(stats(&f).iterations[0] > 0);
     assert_eq!(
         block.structure_map.full().is_some(),
@@ -849,7 +849,7 @@ fn reverse_literal_budget_and_variable_direction() {
         "(function(n){let s=0;for(let i=1;n>=i;i++)s+=i;return s;})",
     ] {
         let f = function(ctx, src);
-        assert_eq!(call(ctx, &f, 10000), 50005000.);
+        assert_eq!(call(ctx, &f, 10000), 50_005_000.);
         let s = stats(&f);
         if policy() == Policy::Adaptive {
             assert_eq!(s.forecast.unwrap().0, 9995);
@@ -860,7 +860,7 @@ fn reverse_literal_budget_and_variable_direction() {
     }
 }
 
-#[cfg(all(feature = "jit-cranelift", not(feature = "jit-number-bench")))]
+#[cfg(all(feature = "jit-graviton", not(feature = "jit-number-bench")))]
 #[test]
 fn promoted_number_retains_inline_target_and_array_guards() {
     let ctx = &mut Context::default();
@@ -880,9 +880,9 @@ fn promoted_number_retains_inline_target_and_array_guards() {
     let s = stats(&f);
     assert_eq!(s.number_compilations, 1, "{s:?}");
     assert_eq!(s.inlined_calls, 1);
-    assert_eq!(s.tier_reuses, [1, u32::from(cfg!(feature = "jit-llvm"))]);
+    assert_eq!(s.tier_reuses, [1, u32::from(cfg!(feature = "jit-inferno"))]);
     assert!(s.iterations[1] > 0);
-    if cfg!(feature = "jit-llvm") {
+    if cfg!(feature = "jit-inferno") {
         assert!(s.iterations[2] > 0);
     }
     assert!(s.region_decodes <= 1);
@@ -891,4 +891,39 @@ fn promoted_number_retains_inline_target_and_array_guards() {
     let sparse = ctx.eval(Source::from_bytes("[1.5,,]")).unwrap();
     assert!(run(ctx, g, sparse, 1024).is_nan());
     assert!(stats(&f).bailouts > s.bailouts);
+}
+
+#[test]
+fn number_reused_index_checks_each_view() {
+    let ctx = &mut Context::default();
+    let f = function(
+        ctx,
+        "(function(a,b,n){let s=0;for(let i=0;i<n;i++)s+=a[i]*b[i];return s;})",
+    );
+    let mut args = [
+        ctx.eval(Source::from_bytes("new Float64Array(16384).fill(2)"))
+            .unwrap(),
+        ctx.eval(Source::from_bytes("new Float32Array(16384).fill(6)"))
+            .unwrap(),
+        16_384.into(),
+    ];
+    let run = |ctx: &mut Context, args: &[JsValue]| {
+        f.call(&JsValue::undefined(), args, ctx)
+            .unwrap()
+            .as_number()
+            .unwrap()
+    };
+    for _ in 0..550 {
+        assert_eq!(run(ctx, &args), 16_384. * 12.);
+    }
+    let before = stats(&f);
+    assert!(before.number_iterations > 8_990_000, "{before:?}");
+    #[cfg(all(feature = "jit-inferno", not(feature = "jit-number-bench")))]
+    assert!(before.iterations[2] > 0);
+    args[1] = ctx
+        .eval(Source::from_bytes("new Float32Array([1,2])"))
+        .unwrap();
+    args[2] = 1000.into();
+    assert!(run(ctx, &args).is_nan());
+    assert!(stats(&f).bailouts > before.bailouts);
 }

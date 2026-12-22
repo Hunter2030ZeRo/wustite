@@ -15,7 +15,7 @@
 **Wustite** is an experimental JavaScript engine written in Rust 🦀 and forked from [Boa](https://github.com/boa-dev/boa).
 It starts in Boa's bytecode interpreter. When the projected savings on a loop cover the cost of compilation,
 **SnakeDance** emits x86-64 machine code directly. A long-running loop can move on to
-**Cranelift** and **LLVM** before the function returns.
+**Graviton** and **Inferno** before the function returns.
 
 ## ⚡️ Quick start
 
@@ -33,7 +33,7 @@ and reports the median and p95 of the last 100 calls. Native builds also print p
 
 > [!NOTE]
 > Native compilation is opt-in on **Linux x86-64**. Other targets use the interpreter.
-> SnakeDance works without Cranelift or LLVM. The final tier needs a linkable `libLLVM.so`.
+> All three native tiers use the built-in x86-64 emitter. No external compiler library is required.
 
 ## 🐍 Inside SnakeDance
 
@@ -58,14 +58,16 @@ If the expected savings cover compilation, SnakeDance can start while the first 
 **As the loop heats up**, the next compiler takes the validated plan, including the branch targets
 and the set of registers to write back. Each backend generates its own code without decoding the loop again.
 
-| Tier | Engine                                               | What happens here                                                | Cargo feature on `boa_engine` |
-| ---- | ---------------------------------------------------- | ---------------------------------------------------------------- | ----------------------------- |
-| 0    | [Boa VM](docs/vm.md)                                 | Executes bytecode and collects loop profiles when JIT is enabled | Default                       |
-| 1    | [SnakeDance](docs/snakedance.md)                     | Emits native code for a trace or a whole loop region             | `snakedance`                  |
-| 2    | [Cranelift](core/engine/src/vm/jit/compiler/clif.rs) | Compiles the same plan after 262,144 committed tier 1 iterations | `jit` or `jit-cranelift`      |
-| 3    | [LLVM](core/engine/src/vm/jit/compiler/llvm.rs)      | Optimizes at O2 after 8,388,608 committed tier 2 iterations      | `jit-llvm`                    |
+| Tier | Engine                                                             | What happens here                                                 | Cargo feature on `boa_engine` |
+| ---- | ------------------------------------------------------------------ | ----------------------------------------------------------------- | ----------------------------- |
+| 0    | [Boa VM](docs/vm.md)                                               | Executes bytecode and collects loop profiles when JIT is enabled  | Default                       |
+| 1    | [SnakeDance](docs/snakedance.md)                                   | Emits native code for a trace or a whole loop region              | `snakedance`                  |
+| 2    | [Graviton](core/engine/src/vm/jit/compiler/snakedance/graviton.rs) | Compiles the same plan after 262,144 committed tier 1 iterations  | `jit` or `jit-graviton`       |
+| 3    | [Inferno](core/engine/src/vm/jit/compiler/snakedance/inferno.rs)   | Specializes hot loops after 8,388,608 committed tier 2 iterations | `jit-inferno`                 |
 
 Selecting a native tier also enables all lower tiers. Promotion happens at the next eligible entry.
+Graviton balances compilation cost and generated code quality with local optimizations.
+Inferno spends more time on [loop and array optimizations](docs/snakedance.md#optimizing-tiers).
 The thresholds are experimental. If a promotion fails, the current code stays in use.
 
 ### 🔬 Watch the handoff
@@ -74,7 +76,7 @@ Inspect `sum` without calling it, then run it with all three native compilers en
 
 ```sh
 cargo run --locked -p boa_engine --features structure-map --example structure_map
-cargo run --locked -p boa_engine --features jit-llvm --example snakedance
+cargo run --locked -p boa_engine --features jit-inferno --example snakedance
 ```
 
 The first example finds **20 instructions, 6 basic blocks and 2 regions** in this version of `sum`.
@@ -87,12 +89,12 @@ iterations: [279982, 8399580, 3319834]
 ```
 
 That's one decode of the loop and two successful handoffs. The three entries in `iterations`
-count loop iterations completed by SnakeDance, Cranelift and LLVM, in that order. The exact split can vary.
+count loop iterations completed by SnakeDance, Graviton and Inferno, in that order. The exact split can vary.
 
 ### 🧩 Beyond integer loops
 
 - **Branches.** SnakeDance can trace the path taken through an integer loop. Frequent guard misses can trigger compilation of [both arms and their join](docs/snakedance.md#trace-and-region-selection).
-- **Registers.** Integer plans start with linear scan. Wustite tries [graph coloring](docs/snakedance.md#adaptive-register-allocation) when fewer memory accesses could repay recompilation before Cranelift takes over.
+- **Registers.** Integer plans start with linear scan. Wustite tries [graph coloring](docs/snakedance.md#adaptive-register-allocation) when fewer memory accesses could repay recompilation before Graviton takes over.
 - **JavaScript values.** [Number regions](docs/snakedance.md#javascript-number-regions) handle patterns such as `a[i] * b[i]` on typed arrays, `rows[i].price`, string length and small single-argument calls. A getter, a proxy or a failed type check can send execution back to the interpreter.
 
 ## 📊 Benchmarks

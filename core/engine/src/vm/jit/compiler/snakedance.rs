@@ -1,5 +1,9 @@
 //! Direct x86-64 `SysV` emitter. Spills live in private scratch, never on the VM stack.
 mod allocate;
+#[cfg(feature = "jit-graviton")]
+pub(super) mod graviton;
+#[cfg(feature = "jit-inferno")]
+pub(super) mod inferno;
 pub(super) mod number;
 use super::super::lowering::{LIMIT, MAX_OPS, Op, Plan, SIDE_UNIT, SLOTS, Target};
 use allocate::Allocation;
@@ -9,6 +13,18 @@ use memmap2::{Mmap, MmapMut};
 // No stack use, callee-saved registers, runtime calls or absolute addresses.
 const _: () = assert!((SLOTS - 1) * 4 <= i8::MAX as usize);
 const R: [u8; 6] = [2, 6, 8, 9, 10, 11];
+
+/// Complete position-independent `SysV` function. Entry is at byte zero.
+/// Producing an image requires neither executable memory nor a live VM.
+pub(super) struct Image(Vec<u8>);
+
+impl Image {
+    pub(super) fn install(&self) -> Option<Mmap> {
+        let mut page = MmapMut::map_anon(self.0.len()).ok()?;
+        page.copy_from_slice(&self.0);
+        page.make_exec().ok()
+    }
+}
 
 #[derive(Default)]
 struct Writer(Vec<u8>);
@@ -64,6 +80,58 @@ impl Writer {
         }
     }
 
+    fn arithmetic(&mut self, a: &Allocation, op: Op, traps: &mut Vec<usize>) {
+        match op {
+            Op::Set(d, imm) => {
+                let out = a.regs[d].unwrap_or(0);
+                self.rex(0, out);
+                self.0.push(0xb8 + (out & 7));
+                self.0.extend(imm.to_le_bytes());
+                self.save(a, d, out);
+            }
+            Op::Mov(d, s) => {
+                let out = a.regs[d].unwrap_or(0);
+                self.load(a, out, s);
+                self.save(a, d, out);
+            }
+            Op::Step(d, s, step) => {
+                let out = a.regs[d].unwrap_or(0);
+                self.load(a, out, s);
+                self.rex(0, out);
+                if let Ok(imm) = i8::try_from(step) {
+                    self.0.extend([0x83, 0xc0 | (out & 7), imm as u8]);
+                } else {
+                    self.0.extend([0x81, 0xc0 | (out & 7)]);
+                    self.0.extend(step.to_le_bytes());
+                }
+                traps.push(self.jcc(0x80));
+                self.save(a, d, out);
+            }
+            Op::Add(d, lhs, rhs) | Op::Sub(d, lhs, rhs) => {
+                // EAX preserves an aliased RHS and also handles memory-to-memory operations.
+                let out = if d == rhs && d != lhs {
+                    0
+                } else {
+                    a.regs[d].unwrap_or(0)
+                };
+                self.load(a, out, lhs);
+                self.binary(
+                    a,
+                    if matches!(op, Op::Add(..)) {
+                        0x01
+                    } else {
+                        0x29
+                    },
+                    out,
+                    rhs,
+                );
+                traps.push(self.jcc(0x80));
+                self.save(a, d, out);
+            }
+            Op::Jump(_) | Op::Branch { .. } => unreachable!(),
+        }
+    }
+
     fn jcc(&mut self, condition: u8) -> usize {
         self.0.extend([0x0f, condition, 0, 0, 0, 0]);
         self.0.len() - 4
@@ -106,64 +174,23 @@ pub(super) fn recolor(
 }
 
 fn emit(plan: &Plan, a: &Allocation) -> Option<(Mmap, u16)> {
+    Some((generate(plan, a)?.install()?, a.memory_ops))
+}
+
+fn generate(plan: &Plan, a: &Allocation) -> Option<Image> {
     let mut w = Writer(Vec::with_capacity(80 + 16 * plan.ops.len()));
     let mut traps = Vec::new();
     let mut done = None;
     let mut labels = [0; MAX_OPS + 1];
     let mut links = Vec::new();
     let mut guards = Vec::new();
-    w.0.extend([0xf3, 0x0f, 0x1e, 0xfa, 0x31, 0xc9]); // endbr64, xor ecx,ecx
-    for (s, &r) in a.regs[..plan.regs.len()].iter().enumerate() {
-        if let Some(r) = r
-            && a.entry & (1 << s) != 0
-        {
-            w.mem(0x8b, r, s);
-        }
-    }
+    w.enter(plan, a);
     let head = w.0.len();
     for (i, &op) in plan.ops.iter().enumerate() {
         labels[i] = w.0.len();
         match op {
-            Op::Set(d, imm) => {
-                let out = a.regs[d].unwrap_or(0);
-                w.rex(0, out);
-                w.0.push(0xb8 + (out & 7));
-                w.0.extend(imm.to_le_bytes());
-                w.save(a, d, out);
-            }
-            Op::Mov(d, s) => {
-                let out = a.regs[d].unwrap_or(0);
-                w.load(a, out, s);
-                w.save(a, d, out);
-            }
-            Op::Step(d, s, step) => {
-                let out = a.regs[d].unwrap_or(0);
-                w.load(a, out, s);
-                w.rex(0, out);
-                w.0.extend([0x83, 0xc0 | (out & 7), step as u8]);
-                traps.push(w.jcc(0x80));
-                w.save(a, d, out);
-            }
-            Op::Add(d, lhs, rhs) | Op::Sub(d, lhs, rhs) => {
-                // EAX preserves an aliased RHS and also handles memory-to-memory operations.
-                let out = if d == rhs && d != lhs {
-                    0
-                } else {
-                    a.regs[d].unwrap_or(0)
-                };
-                w.load(a, out, lhs);
-                w.binary(
-                    a,
-                    if matches!(op, Op::Add(..)) {
-                        0x01
-                    } else {
-                        0x29
-                    },
-                    out,
-                    rhs,
-                );
-                traps.push(w.jcc(0x80));
-                w.save(a, d, out);
+            Op::Set(..) | Op::Mov(..) | Op::Step(..) | Op::Add(..) | Op::Sub(..) => {
+                w.arithmetic(a, op, &mut traps);
             }
             Op::Jump(target) => links.push((w.jump(), target)),
             Op::Branch {
@@ -194,15 +221,7 @@ fn emit(plan: &Plan, a: &Allocation) -> Option<(Mmap, u16)> {
     w.bind(again, head);
     let commit = w.0.len();
     w.bind(done?, commit);
-    for (s, &r) in a.regs[..plan.regs.len()].iter().enumerate() {
-        if let Some(r) = r
-            && a.shared & (1 << s) == 0
-            && plan.writes & (1 << s) != 0
-        {
-            w.mem(0x89, r, s);
-        }
-    }
-    w.0.extend([0x89, 0xc8, 0xc3]); // mov eax,ecx; ret
+    w.commit(plan, a);
     for (at, id) in guards {
         w.bind(at, w.0.len());
         w.0.extend([0x81, 0xc9]); // or ecx, exit tag
@@ -210,13 +229,40 @@ fn emit(plan: &Plan, a: &Allocation) -> Option<(Mmap, u16)> {
         let resume = w.jump();
         w.bind(resume, commit);
     }
-    for trap in traps {
-        w.bind(trap, w.0.len());
+    Some(w.finish(traps))
+}
+
+impl Writer {
+    fn enter(&mut self, plan: &Plan, a: &Allocation) {
+        self.0.extend([0xf3, 0x0f, 0x1e, 0xfa, 0x31, 0xc9]); // endbr64, xor ecx,ecx
+        for (s, &r) in a.regs[..plan.regs.len()].iter().enumerate() {
+            if let Some(r) = r
+                && a.entry & (1 << s) != 0
+            {
+                self.mem(0x8b, r, s);
+            }
+        }
     }
-    w.0.extend([0xb8, 0xff, 0xff, 0xff, 0xff, 0xc3]); // return -1
-    let mut page = MmapMut::map_anon(w.0.len()).ok()?;
-    page.copy_from_slice(&w.0);
-    Some((page.make_exec().ok()?, a.memory_ops))
+
+    fn commit(&mut self, plan: &Plan, a: &Allocation) {
+        for (s, &r) in a.regs[..plan.regs.len()].iter().enumerate() {
+            if let Some(r) = r
+                && a.shared & (1 << s) == 0
+                && plan.writes & (1 << s) != 0
+            {
+                self.mem(0x89, r, s);
+            }
+        }
+        self.0.extend([0x89, 0xc8, 0xc3]); // mov eax,ecx; ret
+    }
+
+    fn finish(mut self, traps: Vec<usize>) -> Image {
+        for trap in traps {
+            self.bind(trap, self.0.len());
+        }
+        self.0.extend([0xb8, 0xff, 0xff, 0xff, 0xff, 0xc3]); // return -1
+        Image(self.0)
+    }
 }
 
 #[cfg(test)]
@@ -224,12 +270,18 @@ mod tests {
     use super::*;
     use crate::vm::jit::{compiler::Code, lowering::Frame};
 
-    fn versions(plan: &Plan) -> [Code; 2] {
+    fn versions(plan: &Plan) -> Vec<Code> {
         // Force both emitters even when the runtime would reject a tie.
-        [allocate::linear(plan), allocate::color(plan)].map(|a| {
+        let mut versions = Vec::new();
+        for a in [allocate::linear(plan), allocate::color(plan)] {
             let (page, cost) = emit(plan, &a).unwrap();
-            Code::SnakeDance(page, cost)
-        })
+            versions.push(Code::SnakeDance(page, cost));
+        }
+        #[cfg(feature = "jit-graviton")]
+        versions.push(versions[0].promote(plan).unwrap());
+        #[cfg(feature = "jit-inferno")]
+        versions.push(versions[2].promote(plan).unwrap());
+        versions
     }
 
     #[test]

@@ -97,21 +97,17 @@ xsum = ["dep:xsum"]
 native-backtrace = []
 
 # Enable support for JIT compilation
-jit = ["jit-cranelift"]
-jit-llvm = ["jit-cranelift"]
+jit = ["jit-graviton"]
+jit-graviton = ["snakedance"]
+jit-inferno = ["jit-graviton"]
+# Compatibility for downstream feature selections.
+jit-cranelift = ["jit-graviton"]
+jit-llvm = ["jit-inferno"]
 # Experimental, explicitly pinned Number backends for js_workloads.
-jit-number-bench = ["jit-llvm"]
+jit-number-bench = ["jit-inferno"]
 # Controlled eager metadata vs local bytecode decode experiment.
 jit-map-bench = ["snakedance"]
 snakedance = ["structure-map", "dep:memmap2"]
-jit-cranelift = [
-    "snakedance",
-    "dep:cranelift-codegen",
-    "dep:cranelift-frontend",
-    "dep:cranelift-module",
-    "dep:cranelift-jit",
-    "dep:cranelift-native",
-]
 
 structure-map = []
 
@@ -218,12 +214,6 @@ iana-time-zone = { workspace = true, optional = true }
 
 [target.'cfg(all(target_arch = "x86_64", target_os = "linux"))'.dependencies]
 memmap2 = { version = "0.9", optional = true }
-# JIT deps
-cranelift-codegen = { workspace = true, optional = true }
-cranelift-frontend = { workspace = true, optional = true }
-cranelift-module = { workspace = true, optional = true }
-cranelift-jit = { workspace = true, optional = true }
-cranelift-native = { workspace = true, optional = true }
 
 [target.'cfg(all(target_family = "wasm", not(any(target_os = "emscripten", target_os = "wasi"))))'.dependencies]
 web-time = { workspace = true, optional = true }

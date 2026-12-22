@@ -42,9 +42,9 @@ fn main() -> io::Result<()> {
         writeln!(out, "{stats:?}")?;
         if !cfg!(feature = "fuzz") {
             assert!(stats.iterations[0] > 0);
-            #[cfg(feature = "jit-cranelift")]
+            #[cfg(feature = "jit-graviton")]
             assert!(stats.iterations[1] > 0);
-            #[cfg(feature = "jit-llvm")]
+            #[cfg(feature = "jit-inferno")]
             assert!(stats.iterations[2] > 0);
         }
     }

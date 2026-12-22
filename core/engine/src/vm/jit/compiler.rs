@@ -1,8 +1,4 @@
 use super::lowering::{Frame, Plan};
-#[cfg(feature = "jit-cranelift")]
-mod clif;
-#[cfg(feature = "jit-llvm")]
-mod llvm;
 mod snakedance;
 pub(super) use snakedance::number::NumberCode;
 
@@ -12,10 +8,10 @@ type Entry = unsafe extern "C" fn(*mut i32) -> i32;
 
 pub(super) enum Code {
     SnakeDance(memmap2::Mmap, u16),
-    #[cfg(feature = "jit-cranelift")]
-    Cranelift(Box<clif::Compiled>),
-    #[cfg(feature = "jit-llvm")]
-    Llvm(llvm::Compiled),
+    #[cfg(feature = "jit-graviton")]
+    Graviton(memmap2::Mmap),
+    #[cfg(feature = "jit-inferno")]
+    Inferno(memmap2::Mmap),
 }
 
 impl Code {
@@ -27,7 +23,7 @@ impl Code {
     pub(super) fn memory_ops(&self) -> u16 {
         match self {
             Self::SnakeDance(_, cost) => *cost,
-            #[cfg(feature = "jit-cranelift")]
+            #[cfg(feature = "jit-graviton")]
             _ => 0,
         }
     }
@@ -40,19 +36,23 @@ impl Code {
     pub(super) fn tier(&self) -> usize {
         match self {
             Self::SnakeDance(..) => 1,
-            #[cfg(feature = "jit-cranelift")]
-            Self::Cranelift(_) => 2,
-            #[cfg(feature = "jit-llvm")]
-            Self::Llvm(_) => 3,
+            #[cfg(feature = "jit-graviton")]
+            Self::Graviton(_) => 2,
+            #[cfg(feature = "jit-inferno")]
+            Self::Inferno(_) => 3,
         }
     }
 
-    #[cfg(feature = "jit-cranelift")]
+    #[cfg(feature = "jit-graviton")]
     pub(super) fn promote(&self, plan: &Plan) -> Option<Self> {
         match self {
-            Self::SnakeDance(..) => clif::compile(plan).map(Box::new).map(Self::Cranelift),
-            #[cfg(feature = "jit-llvm")]
-            Self::Cranelift(_) => llvm::compile(plan).map(Self::Llvm),
+            Self::SnakeDance(..) => Some(Self::Graviton(
+                snakedance::graviton::compile(plan)?.install()?,
+            )),
+            #[cfg(feature = "jit-inferno")]
+            Self::Graviton(_) => Some(Self::Inferno(
+                snakedance::inferno::compile(plan)?.install()?,
+            )),
             _ => None,
         }
     }
@@ -60,10 +60,10 @@ impl Code {
     pub(super) fn run(&self, frame: &mut Frame) -> i32 {
         let ptr = match self {
             Self::SnakeDance(map, _) => map.as_ptr(),
-            #[cfg(feature = "jit-cranelift")]
-            Self::Cranelift(c) => c.entry,
-            #[cfg(feature = "jit-llvm")]
-            Self::Llvm(c) => c.entry,
+            #[cfg(feature = "jit-graviton")]
+            Self::Graviton(c) => c.as_ptr(),
+            #[cfg(feature = "jit-inferno")]
+            Self::Inferno(c) => c.as_ptr(),
         };
         // SAFETY: all emitters implement Entry; self owns the executable memory
         // for the duration of this call. All indices are bounded by Plan::read.

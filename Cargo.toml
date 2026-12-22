@@ -189,13 +189,6 @@ float16 = { version = "0.1" }
 xsum = { version = "0.1.6" }
 walkdir = { version = "3" }
 
-# JIT compiler dependencies
-cranelift-codegen = "0.137"
-cranelift-frontend = "0.137"
-cranelift-module = "0.137"
-cranelift-jit = "0.137"
-cranelift-native = "0.137"
-
 [workspace.metadata.workspaces]
 allow_branch = "main"
 
