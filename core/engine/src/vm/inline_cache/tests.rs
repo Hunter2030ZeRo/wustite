@@ -390,7 +390,6 @@ fn test_polymorphic_inline_cache() -> JsResult<()> {
 
     assert_eq!(code.ic.len(), 1);
     assert_eq!(code.ic[0].entries.borrow().len(), 0);
-    assert!(!code.ic[0].megamorphic.get());
 
     let shapes = vec![
         ObjectInitializer::new(context)
@@ -415,7 +414,6 @@ fn test_polymorphic_inline_cache() -> JsResult<()> {
     }
 
     assert_eq!(code.ic[0].entries.borrow().len(), 4);
-    assert!(!code.ic[0].megamorphic.get());
 
     Ok(())
 }
@@ -426,43 +424,24 @@ fn test_megamorphic_inline_cache() -> JsResult<()> {
     let function = context.eval(Source::from_bytes("(function (o) { return o.test; })"))?;
     let (function, code) = get_codeblock(&function).unwrap();
 
-    let shapes = vec![
-        ObjectInitializer::new(context)
-            .property(js_string!("test"), 1, Attribute::all())
-            .build(),
-        ObjectInitializer::new(context)
-            .property(js_string!("a"), 1, Attribute::all())
-            .property(js_string!("test"), 1, Attribute::all())
-            .build(),
-        ObjectInitializer::new(context)
-            .property(js_string!("b"), 1, Attribute::all())
-            .property(js_string!("test"), 1, Attribute::all())
-            .build(),
-        ObjectInitializer::new(context)
-            .property(js_string!("c"), 1, Attribute::all())
-            .property(js_string!("test"), 1, Attribute::all())
-            .build(),
-        ObjectInitializer::new(context)
-            .property(js_string!("d"), 1, Attribute::all())
-            .property(js_string!("test"), 1, Attribute::all())
-            .build(),
-    ];
-
-    for o in &shapes {
-        function.call(&JsValue::undefined(), &[o.clone().into()], context)?;
+    let mut shapes = Vec::new();
+    for i in 0..=super::PIC_CAPACITY {
+        let o = ObjectInitializer::new(context)
+            .property(crate::JsString::from(format!("p{i}")), 0, Attribute::all())
+            .property(js_string!("test"), i, Attribute::all())
+            .build();
+        let value = function.call(&JsValue::undefined(), &[o.clone().into()], context)?;
+        assert_eq!(value.as_number(), Some(i as f64));
+        shapes.push(o);
     }
-
-    assert_eq!(code.ic[0].entries.borrow().len(), 0);
-    assert!(code.ic[0].megamorphic.get());
-
-    // Regression check: repeated miss should remain empty
-    let o6 = ObjectInitializer::new(context)
-        .property(js_string!("e"), 1, Attribute::all())
-        .property(js_string!("test"), 1, Attribute::all())
-        .build();
-    function.call(&JsValue::undefined(), &[o6.clone().into()], context)?;
-    assert_eq!(code.ic[0].entries.borrow().len(), 0);
-    assert!(code.ic[0].megamorphic.get());
+    let cache = &code.ic[0];
+    assert_eq!(cache.entries.borrow().len(), super::PIC_CAPACITY);
+    assert!(cache.get(shapes[0].borrow().shape()).is_none());
+    for o in &shapes[1..] {
+        assert!(cache.get(o.borrow().shape()).is_some());
+    }
+    function.call(&JsValue::undefined(), &[shapes[0].clone().into()], context)?;
+    assert!(cache.get(shapes[0].borrow().shape()).is_some());
 
     Ok(())
 }

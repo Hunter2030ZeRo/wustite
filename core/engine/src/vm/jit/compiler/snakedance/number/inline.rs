@@ -31,7 +31,8 @@ impl Key {
 // Only shared shapes are immutable. The rows remain rooted by the borrowed
 // array, and no JS runs during this scan. Discard the cache after each view.
 pub(super) fn project(rows: &[JsValue], key: &PropertyKey) -> Option<Vec<f64>> {
-    let mut slots = [None; 4];
+    let mut slots = [(0usize, 0u32); crate::vm::inline_cache::PIC_CAPACITY];
+    let mut used = 0;
     let mut replace = 0;
     let mut values = Vec::with_capacity(rows.len());
     for row in rows {
@@ -40,10 +41,9 @@ pub(super) fn project(rows: &[JsValue], key: &PropertyKey) -> Option<Vec<f64>> {
             let obj = o.try_borrow().ok()?;
             let shape = obj.shape();
             let id = shape.to_addr_usize();
-            let cached = slots
+            let cached = slots[..used]
                 .iter()
-                .flatten()
-                .find_map(|&(shape, idx)| (shape == id).then_some(idx));
+                .find_map(|&(shape, index)| (id == shape).then_some(index));
             let index = if let Some(idx) = cached {
                 Some(idx)
             } else if let Some(slot) = shape.lookup(key) {
@@ -51,7 +51,8 @@ pub(super) fn project(rows: &[JsValue], key: &PropertyKey) -> Option<Vec<f64>> {
                     return None;
                 }
                 if shape.is_shared() {
-                    slots[replace] = Some((id, slot.index));
+                    slots[replace] = (id, slot.index);
+                    used = (used + 1).min(slots.len());
                     replace = (replace + 1) % slots.len();
                 }
                 Some(slot.index)
