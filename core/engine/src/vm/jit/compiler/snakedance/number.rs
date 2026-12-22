@@ -1,7 +1,8 @@
-//! Read-only Number regions. Each batch borrows its indexed inputs only
+//! Transactional Number regions. Each batch borrows its indexed inputs only
 //! during the native call. The executable never embeds GC addresses.
 mod inline;
 mod numeric;
+mod stores;
 use super::{Image, LIMIT, MAX_OPS, Mmap, Writer};
 #[cfg(all(feature = "jit-graviton", not(feature = "jit-number-bench")))]
 use crate::vm::jit::runtime::Promotion;
@@ -19,6 +20,7 @@ use crate::{
 };
 use inline::{Guard, Key};
 use std::mem::{offset_of, size_of};
+use stores::Sink;
 
 const N: usize = 14; // XMM14 and XMM15 are scratch.
 const VIEWS: usize = 4;
@@ -42,6 +44,8 @@ struct Frame {
     fields: [f64; FIELDS],
     views: [View; VIEWS],
     last: [u32; VIEWS],
+    scratch: View,
+    property: f64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -54,6 +58,7 @@ enum Kind {
     U16,
     I8,
     U8,
+    Scratch,
     Latin1,
     Utf16,
     Records(Key),
@@ -71,12 +76,35 @@ enum Inst {
     Move(u8, u8),
     Project(u8, u8),
     Field(u8, u8),
+    ReadBack(u8),
+    StoreField(u8),
+    StoreIndex(u8, u8, u8),
     Index(u8, u8, u8),
     Rem(u8, u8, i32),
     Math(O, u8, u8, u8),
     Unless(u8, u8, bool, usize),
     Jump(usize),
     Nop,
+}
+
+impl Inst {
+    fn destination(self) -> Option<u8> {
+        match self {
+            Self::Boolean(d, _)
+            | Self::CopyPrimitive(d, _)
+            | Self::Compare(_, d, ..)
+            | Self::CompareUnits(_, d, ..)
+            | Self::Set(d, _)
+            | Self::Move(d, _)
+            | Self::ReadBack(d)
+            | Self::Field(d, _)
+            | Self::Index(d, ..)
+            | Self::Math(_, d, ..)
+            | Self::Rem(d, ..)
+            | Self::Project(d, _) => Some(d),
+            _ => None,
+        }
+    }
 }
 
 // Freeze the mixed-slot checks and output tag once, after inlining and
@@ -94,6 +122,8 @@ impl Checks {
                 [Some(a), (a != b).then_some(b)]
             }
             Inst::Move(_, s) if roots & (1 << s) == 0 => [Some(s), None],
+            Inst::StoreField(v) => [Some(v), None],
+            Inst::StoreIndex(v, _, k) => [Some(v), Some(k)],
             Inst::Rem(_, k, _) | Inst::Index(_, _, k) => [Some(k), None],
             _ => [None, None],
         }
@@ -110,6 +140,7 @@ impl Checks {
             Inst::Move(d, _)
             | Inst::Index(d, ..)
             | Inst::Set(d, _)
+            | Inst::ReadBack(d)
             | Inst::Field(d, _)
             | Inst::Project(d, _)
             | Inst::Math(_, d, ..)
@@ -130,6 +161,7 @@ pub(in crate::vm::jit) struct Plan {
     ops: Vec<Inst>,
     fields: Vec<(u8, Key)>,
     guard: Option<Guard>,
+    sink: Option<Sink>,
     width: usize,
     arrays: Vec<(u8, Kind)>,
     bindings: Vec<(u8, u32)>,
@@ -188,6 +220,7 @@ impl Plan {
         let mut fields = Vec::new();
         let mut arrays: Vec<(u8, Kind)> = Vec::new();
         let mut bindings = Vec::new();
+        let mut sink = None;
         let (mut roots, mut writes) = (0u16, 0u16);
         let (mut tested, mut counted, mut special) = (false, false, false);
         for (pos, f) in body.iter().enumerate() {
@@ -206,6 +239,51 @@ impl Plan {
                     writes |= 1 << d;
                     special = true;
                     Inst::Nop
+                }
+                Action::StoreNamed { object, value, .. }
+                | Action::StoreElement { object, value, .. }
+                    if counted && sink.is_none() && call.is_none() =>
+                {
+                    ctx?;
+                    let mut root = slot(object)?;
+                    // A temporary base may be a copy of the loop-invariant receiver.
+                    // Only accept straight-line control leading to the store.
+                    if ops.iter().any(|i| {
+                        matches!(
+                            i,
+                            Inst::Jump(_)
+                                | Inst::Truth(.., 0..=MAX_OPS)
+                                | Inst::Unless(.., 0..=MAX_OPS)
+                        )
+                    }) {
+                        return None;
+                    }
+                    if writes & (1 << root) != 0 {
+                        let Inst::Move(_, src) = ops
+                            .iter()
+                            .rev()
+                            .copied()
+                            .find(|op| op.destination() == Some(root))?
+                        else {
+                            return None;
+                        };
+                        root = src;
+                    }
+                    roots |= 1 << root;
+                    special = true;
+                    let src = slot(value)?;
+                    match f.action {
+                        Action::StoreNamed { name, .. } => {
+                            sink = Some(Sink::Field(root as usize, name));
+                            Inst::StoreField(src)
+                        }
+                        Action::StoreElement { key, .. } if arrays.len() < VIEWS => {
+                            sink = Some(Sink::Array(root as usize));
+                            arrays.push((root, Kind::Scratch));
+                            Inst::StoreIndex(src, (arrays.len() - 1) as u8, slot(key)?)
+                        }
+                        _ => return None,
+                    }
                 }
                 Action::Count if tested && !counted => {
                     counted = true;
@@ -397,6 +475,9 @@ impl Plan {
         if !counted || roots & writes != 0 || !special || ops.len() > MAX_OPS + 1 {
             return None;
         }
+        if let Some(target) = sink {
+            target.bind(ctx?, &mut ops, &fields, &mut arrays)?;
+        }
         // Never treat an object alias as an IEEE value. Numeric writes
         // clear the tag and every numeric use of a mixed slot checks it.
         let mut tagged = roots;
@@ -456,6 +537,7 @@ impl Plan {
             ops,
             fields,
             guard,
+            sink,
             width,
             arrays,
             bindings,
@@ -607,10 +689,15 @@ impl NumberCode {
                 Executable::Inferno(c) => c.as_ptr(),
             };
             // SAFETY: All views have been checked for type, byte extent and
-            // lifetime. Their read borrows are held in the enclosing calls.
+            // lifetime. Only scratch owned by Pending is writable. The enclosing
+            // calls keep every other view borrowed until native return.
             // The emitter bounds checks every index and makes no calls.
             return Some(unsafe { std::mem::transmute::<*const u8, Entry>(ptr)(frame) });
         };
+        if view_kind == Kind::Scratch {
+            frame.views[view_index] = frame.scratch;
+            return self.run_views(ctx, frame, view_index + 1);
+        }
         let base = ctx.vm.get_register(self.plan.regs[slot as usize]);
         let mut run = |data: *const u8, len: usize| {
             frame.views[view_index] = View {
@@ -682,7 +769,9 @@ impl NumberCode {
         let view = bytes.get(start..start.checked_add(length)?)?;
         let size = match view_kind {
             Kind::F64 => 8,
-            Kind::Records(_) | Kind::Column(_) | Kind::Latin1 | Kind::Utf16 => return None,
+            Kind::Scratch | Kind::Records(_) | Kind::Column(_) | Kind::Latin1 | Kind::Utf16 => {
+                return None;
+            }
             Kind::F32 | Kind::I32 | Kind::U32 => 4,
             Kind::I16 | Kind::U16 => 2,
             Kind::I8 | Kind::U8 => 1,
@@ -744,6 +833,10 @@ impl NumberCode {
                 f.fields[i] = field(base, &op.resolve(ctx, p.guard.as_ref())?)?;
             }
         }
+        let pending = match p.sink {
+            Some(sink) => Some(sink.prepare(ctx, p, &mut f)?),
+            None => None,
+        };
         let n = self.run_views(ctx, &mut f, 0)?;
         if !(0..=LIMIT).contains(&n) {
             return None;
@@ -771,6 +864,11 @@ impl NumberCode {
                     .clone()
             };
             out[i] = (r, v);
+        }
+        if n > 0
+            && let Some(pending) = pending
+        {
+            pending.commit(f.property)?;
         }
         Some((n as u32, out, p.regs.len()))
     }
@@ -957,6 +1055,14 @@ fn generate(kernel: &Kernel<'_>) -> Option<Image> {
                 writer.scalar(0x10, dst, offset_of!(Frame, fields) + 8 * k as usize);
                 dst
             }
+            Inst::ReadBack(dst) => {
+                writer.scalar(0x10, dst, offset_of!(Frame, property));
+                dst
+            }
+            Inst::StoreField(src) => {
+                writer.scalar(0x11, src, offset_of!(Frame, property));
+                continue;
+            }
             Inst::Project(dst, s) => {
                 // The preceding load placed the projected field in this XMM
                 // slot. The VM tag still denotes the original row object.
@@ -1024,7 +1130,7 @@ fn generate(kernel: &Kernel<'_>) -> Option<Image> {
                 }
                 dst
             }
-            Inst::Index(dst, view, key) => {
+            Inst::Index(dst, view, key) | Inst::StoreIndex(dst, view, key) => {
                 if kernel.reuse_index & (1 << i) == 0 {
                     // Round-trip to an exact signed index. Reject NaN, negative
                     // values, fractional and oversized keys before dereferencing.
@@ -1052,6 +1158,18 @@ fn generate(kernel: &Kernel<'_>) -> Option<Image> {
                     2
                 };
                 let kind = kernel.arrays[view as usize].1;
+                if matches!(op, Inst::StoreIndex(..)) {
+                    if kind != Kind::Scratch {
+                        return None;
+                    }
+                    // movsd [data + rax*8], xmm. Only the private copy is writable.
+                    writer.0.push(0xf2);
+                    writer.rex(dst, data);
+                    writer
+                        .0
+                        .extend([0x0f, 0x11, 0x04 | ((dst & 7) << 3), 0xc0 | (data & 7)]);
+                    continue;
+                }
                 writer.load_element(kind, dst, data);
                 if matches!(kind, Kind::Records(_)) {
                     writer.0.extend([0x89, 0x87]); // mov [rdi+last], eax

@@ -65,6 +65,8 @@ impl Recording {
             Action::Call
                 | Action::CallOne
                 | Action::Opaque
+                | Action::StoreNamed { .. }
+                | Action::StoreElement { .. }
                 | Action::Push(_)
                 | Action::Pop(_)
                 | Action::Result(_)

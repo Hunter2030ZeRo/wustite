@@ -98,7 +98,7 @@ fn side_effects_never_replayed() {
         "(function(n){let o={a:0};for(let i=0;i<n;i++)o.a++;return o.a;})",
     );
     assert_eq!(call(ctx, &f, 2000), 2000.);
-    assert_eq!(stats(&f).compile_ns, [0; 3]);
+    assert!(stats(&f).number_iterations > 1900);
 }
 
 #[test]
@@ -1172,4 +1172,66 @@ fn string_views_compare_code_units_and_preserve_coercions() {
         ))
         .unwrap();
     assert_eq!(ok.as_boolean(), Some(true));
+}
+
+#[test]
+fn transactional_numeric_stores() {
+    for (source, input, want) in [
+        (
+            "(function(a){for(let i=0;i<a.length;i++)a[i]=i*2;return a[499];})",
+            "Array(500).fill(0)",
+            998.,
+        ),
+        (
+            "(function(a){for(let i=0;i<a.length;i++)a[i]=a[i]+0.5;return a[499];})",
+            "Array(500).fill(4)",
+            4.5,
+        ),
+        (
+            "(function(o){for(let i=0;i<500;i++)o.x=i*2;return o.x;})",
+            "({x:1})",
+            998.,
+        ),
+        (
+            "(function(o){for(let i=0;i<500;i++)o.x+=i;return o.x;})",
+            "({x:1})",
+            124751.,
+        ),
+    ] {
+        let ctx = &mut Context::default();
+        let f = function(ctx, source);
+        let arg = ctx.eval(Source::from_bytes(input)).unwrap();
+        assert_eq!(call(ctx, &f, arg), want);
+        assert!(
+            stats(&f).number_iterations > 0,
+            "{source} {:?} {}",
+            stats(&f),
+            f.downcast_ref::<OrdinaryFunction>().unwrap().codeblock()
+        );
+    }
+}
+
+#[test]
+fn stores_replay_once_after_late_failure_and_respect_descriptors() {
+    let ctx = &mut Context::default();
+    let f = function(
+        ctx,
+        "(function(a){for(let i=0;i<501;i++)a[i]=a[i]+1;return a[210];})",
+    );
+    let arg = ctx.eval(Source::from_bytes("Array(500).fill(0)")).unwrap();
+    assert_eq!(call(ctx, &f, arg), 1.);
+    assert!(stats(&f).bailouts > 0);
+    let f = function(
+        ctx,
+        "(function(o){for(let i=0;i<500;i++)o.x=i;return o.count;})",
+    );
+    let arg = ctx
+        .eval(Source::from_bytes("({count:0,set x(v){this.count++}})"))
+        .unwrap();
+    assert_eq!(call(ctx, &f, arg), 500.);
+    assert_eq!(stats(&f).number_iterations, 0);
+    let arg = ctx
+        .eval(Source::from_bytes("Object.freeze({x:3,count:1})"))
+        .unwrap();
+    assert_eq!(call(ctx, &f, arg), 1.);
 }

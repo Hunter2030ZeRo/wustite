@@ -119,7 +119,12 @@ impl Writer {
                     self.xmm(0xf2, 0x2a, dst, 0);
                 }
             }
-            Kind::F64 | Kind::Records(_) | Kind::Column(_) | Kind::F32 | Kind::I32 => {
+            Kind::Scratch
+            | Kind::F64
+            | Kind::Records(_)
+            | Kind::Column(_)
+            | Kind::F32
+            | Kind::I32 => {
                 let (prefix, opcode, scale) = match kind {
                     Kind::F32 => (0xf3, 0x5a, 0x80),
                     Kind::I32 => (0xf2, 0x2a, 0x80),

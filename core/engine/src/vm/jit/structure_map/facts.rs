@@ -206,6 +206,24 @@ pub enum Action {
     Define(ValueId),
     /// Arithmetic or conditional comparison, potentially invoking JS coercion.
     Compute(OperationSiteId),
+    /// Write an own or inherited property. The runtime must validate the descriptor.
+    StoreNamed {
+        /// Base register.
+        object: u32,
+        /// Inline cache index.
+        name: u32,
+        /// Value register.
+        value: u32,
+    },
+    /// Computed property assignment with identical receiver and base.
+    StoreElement {
+        /// Base register.
+        object: u32,
+        /// Key register.
+        key: u32,
+        /// Value register.
+        value: u32,
+    },
     /// Loop iteration check.
     Count,
     /// Unconditional jump.
@@ -493,6 +511,29 @@ impl Facts {
             I::Div { dst, lhs, rhs } => {
                 return self.compute(pc, O::Div, lhs.into(), Some(rhs.into()), Some(dst.into()));
             }
+            I::SetPropertyByName {
+                value,
+                object,
+                ic_index,
+            } => {
+                return Action::StoreNamed {
+                    object: object.into(),
+                    name: ic_index.into(),
+                    value: value.into(),
+                };
+            }
+            I::SetPropertyByValue {
+                value,
+                key,
+                receiver,
+                object,
+            } if u32::from(object) == u32::from(receiver) => {
+                return Action::StoreElement {
+                    object: object.into(),
+                    key: key.into(),
+                    value: value.into(),
+                };
+            }
             I::GetLengthProperty {
                 dst,
                 value,
@@ -658,6 +699,8 @@ impl Facts {
                     site.output
                 }
                 Action::Opaque
+                | Action::StoreNamed { .. }
+                | Action::StoreElement { .. }
                 | Action::Call
                 | Action::CallOne
                 | Action::Return

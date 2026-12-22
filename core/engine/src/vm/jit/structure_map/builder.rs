@@ -256,6 +256,8 @@ pub(super) fn tally(
         }
         Action::Jump(_)
         | Action::Opaque
+        | Action::StoreNamed { .. }
+        | Action::StoreElement { .. }
         | Action::Push(_)
         | Action::Pop(_)
         | Action::Result(_)

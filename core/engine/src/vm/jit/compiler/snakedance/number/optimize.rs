@@ -33,25 +33,6 @@ impl Executable {
     }
 }
 
-impl Inst {
-    fn destination(self) -> Option<u8> {
-        match self {
-            Self::Boolean(d, _)
-            | Self::CopyPrimitive(d, _)
-            | Self::Compare(_, d, ..)
-            | Self::CompareUnits(_, d, ..)
-            | Self::Set(d, _)
-            | Self::Move(d, _)
-            | Self::Field(d, _)
-            | Self::Index(d, ..)
-            | Self::Math(_, d, ..)
-            | Self::Rem(d, ..)
-            | Self::Project(d, _) => Some(d),
-            _ => None,
-        }
-    }
-}
-
 fn joins(ops: &[Inst]) -> u128 {
     let mut mask = 0;
     for &op in ops {
@@ -156,6 +137,9 @@ pub(super) fn inferno(kernel: Kernel<'_>) -> Option<Image> {
     for (i, op) in ops.iter_mut().enumerate() {
         if joins & (1 << i) != 0 {
             available.fill(None);
+            eax = None;
+        }
+        if matches!(op, Inst::StoreIndex(..)) {
             eax = None;
         }
         let Some(d) = op.destination() else { continue };
