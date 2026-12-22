@@ -250,7 +250,7 @@ pub(super) fn tally(
                 total[2] += 1;
             }
         }
-        Action::Call | Action::CallOne => {
+        Action::Call | Action::CallOne | Action::CallTwo => {
             total[1] += 1;
             total[2] += 1;
         }

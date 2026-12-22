@@ -197,7 +197,7 @@ impl Plan {
             return None;
         }
         let call = if site.summary.calls > 0 {
-            Some(map.unary_call()?)
+            Some(map.leaf_call()?)
         } else {
             None
         };
@@ -231,11 +231,14 @@ impl Plan {
                 facts.binary_search_by_key(&pc, |x| x.pc).ok()
             };
             let inst = match f.action {
-                Action::Push(_) | Action::CallOne if call.is_some() => Inst::Nop,
+                Action::Push(_) | Action::CallOne | Action::CallTwo if call.is_some() => Inst::Nop,
                 Action::Pop(r) if call.is_some_and(|c| c.result_at == pos) => {
                     let c = call?;
                     let d = slot(r)?;
                     slot(c.argument)?;
+                    if let Some(second) = c.second {
+                        slot(second)?;
+                    }
                     writes |= 1 << d;
                     special = true;
                     Inst::Nop

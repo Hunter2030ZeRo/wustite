@@ -298,6 +298,17 @@ pub struct UnaryCall {
     pub result: u32,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct LeafCall {
+    pub callee_at: usize,
+    pub callee: u32,
+    pub first_at: usize,
+    pub argument: u32,
+    pub second: Option<u32>,
+    pub result_at: usize,
+    pub result: u32,
+}
+
 impl StructureMap {
     /// Recognize one balanced, unconditional call after the loop check. No
     /// incoming transfer may skip a push or enter the body of this sequence.
@@ -307,7 +318,14 @@ impl StructureMap {
         if site.kind != RegionKind::Loop || site.summary.calls != 1 {
             return None;
         }
-        self.input(id)?.unary_call()
+        let c = self.input(id)?.leaf_call()?;
+        c.second.is_none().then_some(UnaryCall {
+            callee_at: c.callee_at,
+            callee: c.callee,
+            argument: c.argument,
+            result_at: c.result_at,
+            result: c.result,
+        })
     }
     /// Return the expression and register feeding an ordinary return.
     #[must_use]
@@ -359,7 +377,7 @@ impl<'a> Input<'a> {
     pub(crate) fn operation_site(&self, id: OperationSiteId) -> Option<&'a OperationSite> {
         self.sites.get(id.0 as usize)
     }
-    pub(crate) fn unary_call(&self) -> Option<UnaryCall> {
+    pub(crate) fn leaf_call(&self) -> Option<LeafCall> {
         if self.summary.calls != 1 {
             return None;
         }
@@ -367,22 +385,27 @@ impl<'a> Input<'a> {
         debug_assert_eq!(code.first().map(|f| f.pc), Some(self.head));
         debug_assert_eq!(code.last().map(|f| f.pc), Some(self.tail));
         debug_assert!(self.tail < self.end);
-        let mut pushes = [(0, 0); 3];
+        let mut pushes = [(0, 0); 4];
         let mut depth = 0;
         let mut call = None;
         let mut counted = false;
         for (i, f) in code.iter().enumerate() {
             match f.action {
                 Action::Count if !counted => counted = true,
-                Action::Push(r) if counted && depth < 3 && call.is_none() => {
+                Action::Push(r) if counted && depth < pushes.len() && call.is_none() => {
                     pushes[depth] = (i, r);
                     depth += 1;
                 }
-                Action::CallOne if depth == 3 && pushes[2].0 + 1 == i => {
+                Action::CallOne | Action::CallTwo
+                    if depth == (if f.action == Action::CallOne { 3 } else { 4 })
+                        && pushes[depth - 1].0 + 1 == i =>
+                {
                     let Action::Pop(result) = code.get(i + 1)?.action else {
                         return None;
                     };
-                    call = Some(UnaryCall {
+                    call = Some(LeafCall {
+                        first_at: pushes[2].0,
+                        second: (depth == 4).then_some(pushes[3].1),
                         callee_at: pushes[1].0,
                         callee: pushes[1].1,
                         argument: pushes[2].1,
@@ -443,7 +466,7 @@ impl<'a> Input<'a> {
                 Action::Define(v)
                     if matches!(
                         self.value(v)?.origin,
-                        ValueOrigin::Argument(0)
+                        ValueOrigin::Argument(0 | 1)
                             | ValueOrigin::Integer(_)
                             | ValueOrigin::NumberBits(_)
                             | ValueOrigin::Move(_)

@@ -234,6 +234,8 @@ pub enum Action {
     Pop(u32),
     /// Call with one explicit positional argument.
     CallOne,
+    /// Call with two explicit positional arguments.
+    CallTwo,
     /// Set the function return accumulator from this register.
     Result(u32),
     /// Check for a legal function return.
@@ -505,6 +507,7 @@ impl Facts {
             I::CheckReturn => return Action::CheckReturn,
             I::Return => return Action::Return,
             I::Call { argument_count } if u32::from(argument_count) == 1 => return Action::CallOne,
+            I::Call { argument_count } if u32::from(argument_count) == 2 => return Action::CallTwo,
             I::Mul { dst, lhs, rhs } => {
                 return self.compute(pc, O::Mul, lhs.into(), Some(rhs.into()), Some(dst.into()));
             }
@@ -703,6 +706,7 @@ impl Facts {
                 | Action::StoreElement { .. }
                 | Action::Call
                 | Action::CallOne
+                | Action::CallTwo
                 | Action::Return
                 | Action::Result(_)
                 | Action::CheckReturn

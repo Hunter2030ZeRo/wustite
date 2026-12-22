@@ -5,7 +5,7 @@ use crate::{
     JsObject, JsString,
     builtins::function::OrdinaryFunction,
     property::PropertyKey,
-    vm::jit::structure_map::{Input, InstructionFact, UnaryCall},
+    vm::jit::structure_map::{Input, InstructionFact, LeafCall},
 };
 use boa_ast::scope::BindingLocatorScope;
 use {crate::vm::jit::structure_map::Maps, std::rc::Rc};
@@ -120,13 +120,16 @@ pub(super) struct Guard {
     target: Target,
     map: Rc<Maps>,
     names: Vec<JsString>,
+    arity: usize,
 }
 
 impl Guard {
     pub(super) fn check(&self, ctx: &Context) -> Option<()> {
         // The interpreter checks limits with this, function and argument pushed.
         ctx.check_runtime_limits().ok()?;
-        if ctx.vm.stack.stack.len().checked_add(3)? >= ctx.vm.runtime_limits.stack_size_limit() {
+        if ctx.vm.stack.stack.len().checked_add(2 + self.arity)?
+            >= ctx.vm.runtime_limits.stack_size_limit()
+        {
             return None;
         }
         let object = self.target.load(ctx)?;
@@ -162,7 +165,7 @@ impl Expansion<'_> {
             .map(|x| x as u8)
     }
 
-    fn target(&self, c: UnaryCall) -> Option<Target> {
+    fn target(&self, c: LeafCall) -> Option<Target> {
         let map = self.input;
         if let Action::Define(v) = self.body[c.callee_at - 1].action
             && map.value(v)?.register == c.callee
@@ -179,6 +182,7 @@ impl Expansion<'_> {
                         }
                         def.register
                     }
+                    Action::Push(r) if r != c.callee => continue,
                     Action::Compute(s) => {
                         let op = map.operation_site(s)?;
                         if op.lhs.register == c.callee
@@ -219,7 +223,7 @@ impl Expansion<'_> {
         Some((*self.width - 1) as u8)
     }
 
-    pub(super) fn expand(&mut self, call: UnaryCall) -> Option<Guard> {
+    pub(super) fn expand(&mut self, call: LeafCall) -> Option<Guard> {
         let target = self.target(call)?;
         let obj = target.load(self.ctx)?;
         let fun = obj.downcast_ref::<OrdinaryFunction>()?;
@@ -242,7 +246,21 @@ impl Expansion<'_> {
             return None;
         }
         let (expr, result) = map.leaf_expression()?;
-        let arg = self.slot(call.argument)?;
+        let mut arg = self.slot(call.argument)?;
+        // The second expression may overwrite the register used by the first
+        // push. Preserve its numeric value at exactly that push, before any
+        // reuse. The final argument is immediately followed by Call and Pop.
+        let second = if let Some(reg) = call.second {
+            if *self.roots & (1 << arg) != 0 {
+                return None;
+            }
+            let saved = self.scratch()?;
+            self.ops[call.first_at] = Inst::Math(O::Pos, saved, arg, arg);
+            arg = saved;
+            Some(self.slot(reg)?)
+        } else {
+            None
+        };
         let dst = self.slot(call.result)?;
         let mut out = Vec::new();
         let mut slots = [None; 24];
@@ -256,6 +274,7 @@ impl Expansion<'_> {
                     let def = map.value(id)?;
                     let value = match def.origin {
                         V::Argument(0) => arg,
+                        V::Argument(1) => second?,
                         V::Move(src) => slots[src.register as usize]?,
                         V::Integer(_) | V::NumberBits(_) => {
                             let bits = match def.origin {
@@ -277,14 +296,17 @@ impl Expansion<'_> {
                     // The call pop kills its old destination. Emit the final
                     // computation directly there when it cannot alias the argument.
                     let target = map.value(op.output?)?.register;
-                    let output_slot =
-                        if target == result && dst != arg && expr.last()?.pc == fact.pc {
-                            dst
-                        } else {
-                            self.scratch()?
-                        };
+                    let output_slot = if target == result
+                        && dst != arg
+                        && Some(dst) != second
+                        && expr.last()?.pc == fact.pc
+                    {
+                        dst
+                    } else {
+                        self.scratch()?
+                    };
                     match op.kind {
-                        O::Named(ic) if a == arg => {
+                        O::Named(ic) if a == arg && second.is_none() => {
                             let key = names.len() as u32;
                             names.push(code.ic.get(ic as usize)?.name.clone());
                             match self.ops[source] {
@@ -352,6 +374,7 @@ impl Expansion<'_> {
             target,
             map: Rc::clone(&code.structure_map),
             names,
+            arity: 1 + usize::from(second.is_some()),
         })
     }
 }

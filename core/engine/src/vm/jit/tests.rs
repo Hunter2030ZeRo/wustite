@@ -1235,3 +1235,32 @@ fn stores_replay_once_after_late_failure_and_respect_descriptors() {
         .unwrap();
     assert_eq!(call(ctx, &f, arg), 1.);
 }
+
+#[test]
+fn inline_binary_callback_preserves_push_order_and_guards() {
+    let src = "(function(f){let s=0;for(let i=0;i<500;i++)s+=f(i+1,i*2);return s;})";
+    for callee in ["((x,y)=>x*3-y)", "(function(x,y){return x+y*2;})"] {
+        let s = differential_number(src, callee);
+        assert!(
+            s.number_iterations > 800 && s.inlined_calls == 1,
+            "{callee} {s:?}"
+        );
+    }
+    let ctx = &mut Context::default();
+    let f = function(ctx, src);
+    let fast = function(ctx, "((a,b)=>a+b)");
+    assert_eq!(call(ctx, &f, fast), 374750.);
+    let changed = function(ctx, "let calls=0;((a,b)=>{calls++;return b-a;})");
+    assert_eq!(call(ctx, &f, changed), 124250.);
+    assert_eq!(
+        ctx.eval(Source::from_bytes("calls")).unwrap().as_i32(),
+        Some(500)
+    );
+    assert!(stats(&f).bailouts > 0);
+    let global = function(
+        ctx,
+        "function combine(a,b){return a-b;} (function(n){let s=0;for(let i=0;i<n;i++)s+=combine(i+1,i*2);return s;})",
+    );
+    assert_eq!(call(ctx, &global, 500), -124250.);
+    assert_eq!(stats(&global).inlined_calls, 1);
+}
