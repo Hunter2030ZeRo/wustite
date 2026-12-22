@@ -1467,3 +1467,35 @@ fn typed_length_tracks_views_and_respects_replaced_accessors() {
     );
     assert!(stats(&f).bailouts > 0);
 }
+
+#[test]
+fn compare_single_unit_literals_and_recover_strings() {
+    for (literal, input) in [
+        ("'x'", "'abcx'.repeat(500)"),
+        ("'가'", "'가😀a'.repeat(500)"),
+        ("'\\ud83d'", "'가😀a'.repeat(500)"),
+        ("'\\0'", "'a\\0'.repeat(500)"),
+    ] {
+        for compare in [format!("s[i]==={literal}"), format!("{literal}<=s[i]")] {
+            let src = format!(
+                "(function(s){{let n=0;for(let i=0;i<s.length;i++){{if({compare})n++;}}return n;}})"
+            );
+            let result = differential_number(&src, input);
+            assert!(result.number_iterations > 1500, "{src} {result:?}");
+        }
+    }
+    let ctx = &mut Context::default();
+    let f = function(
+        ctx,
+        "(function(s){let last='';for(let i=0;i<s.length;i++){let ch=s[i];if(ch!=='a')last=ch;}return last;})",
+    );
+    let s = ctx.eval(Source::from_bytes("'ab가a'.repeat(500)")).unwrap();
+    let actual = f.call(&JsValue::undefined(), &[s], ctx).unwrap();
+    assert_eq!(actual.as_string(), Some(crate::js_string!("가")));
+    assert!(stats(&f).number_iterations > 1500, "{:?}", stats(&f));
+    let bad = differential_number(
+        "(function(s){let n=0;for(let i=0;i<s.length;i++){if(s[i]==='ab')n++;}return n;})",
+        "'abc'.repeat(300)",
+    );
+    assert_eq!(bad.number_iterations, 0);
+}

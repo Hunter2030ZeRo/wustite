@@ -36,7 +36,10 @@ impl Executable {
 fn joins(ops: &[Inst]) -> u128 {
     let mut mask = 0;
     for &op in ops {
-        if let Inst::Jump(t) | Inst::Truth(_, _, t) | Inst::Unless(_, _, _, t) = op
+        if let Inst::Jump(t)
+        | Inst::Truth(_, _, t)
+        | Inst::Unless(_, _, _, t)
+        | Inst::UnlessUnits(_, _, _, t) = op
             && t != usize::MAX
         {
             mask |= 1 << t;
@@ -180,6 +183,7 @@ pub(super) fn inferno(kernel: Kernel<'_>) -> Option<Image> {
             Inst::Compare(..)
             | Inst::CompareUnits(..)
             | Inst::Boolean(..)
+            | Inst::Unit(..)
             | Inst::Set(..)
             | Inst::Math(super::O::Rem, ..) => None,
             Inst::Math(kind, ..) if kind.is_numeric_transform() => None,

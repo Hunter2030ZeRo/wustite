@@ -70,6 +70,7 @@ enum Kind {
 enum Inst {
     Set(u8, u64),
     Boolean(u8, bool),
+    Unit(u8, u16),
     CompareUnits(O, u8, u8, u8),
     Compare(O, u8, u8, u8),
     Truth(u8, bool, usize),
@@ -84,14 +85,26 @@ enum Inst {
     Rem(u8, u8, i32),
     Math(O, u8, u8, u8),
     Unless(u8, u8, bool, usize),
+    UnlessUnits(u8, u8, bool, usize),
     Jump(usize),
     Nop,
 }
 
 impl Inst {
+    fn unit_output(self, views: &[(u8, Kind)]) -> Option<u8> {
+        match self {
+            Self::Unit(d, _) => Some(d),
+            Self::Index(d, v, _) if matches!(views[v as usize].1, Kind::Latin1 | Kind::Utf16) => {
+                Some(d)
+            }
+            _ => None,
+        }
+    }
+
     fn destination(self) -> Option<u8> {
         match self {
             Self::Boolean(d, _)
+            | Self::Unit(d, _)
             | Self::CopyPrimitive(d, _)
             | Self::Compare(_, d, ..)
             | Self::CompareUnits(_, d, ..)
@@ -131,6 +144,7 @@ impl Checks {
         .map(|r| r.filter(|s| tagged & (1 << s) != 0));
         let tag = match op {
             Inst::Compare(..) | Inst::CompareUnits(..) | Inst::Boolean(..) => Some(BOOLEAN),
+            Inst::Unit(..) => Some(UNIT),
             Inst::Index(_, v, _) if matches!(arrays[v as usize].1, Kind::Latin1 | Kind::Utf16) => {
                 Some(UNIT)
             }
@@ -258,6 +272,7 @@ impl Plan {
                             Inst::Jump(_)
                                 | Inst::Truth(.., 0..=MAX_OPS)
                                 | Inst::Unless(.., 0..=MAX_OPS)
+                                | Inst::UnlessUnits(.., 0..=MAX_OPS)
                         )
                     }) {
                         return None;
@@ -321,6 +336,19 @@ impl Plan {
                     writes |= 1 << d;
                     match v.origin {
                         V::Move(src) => Inst::Move(d, slot(src.register)?),
+                        V::Literal(index) => {
+                            // Constants outside the bytecode are not covered by the scalar AOT identity.
+                            let crate::vm::Constant::String(text) =
+                                ctx?.vm.frame().code_block.constants.get(index as usize)?
+                            else {
+                                return None;
+                            };
+                            if text.len() != 1 {
+                                return None;
+                            }
+                            special = true;
+                            Inst::Unit(d, text.code_unit_at(0)?)
+                        }
                         V::Boolean(value) => {
                             special = true;
                             Inst::Boolean(d, value)
@@ -340,6 +368,10 @@ impl Plan {
                         Some(reg) => Some(slot(reg.register)?),
                         None => None,
                     };
+                    let unit_comparison = ops
+                        .last()
+                        .and_then(|i| i.unit_output(&arrays))
+                        .is_some_and(|d| d == lhs || Some(d) == rhs);
                     if let Some(v) = op.output {
                         let dst = slot(map.value(v)?.register)?;
                         writes |= 1 << dst;
@@ -392,10 +424,7 @@ impl Plan {
                             }
                             kind if kind.is_comparison() => {
                                 special = true;
-                                if let Some(Inst::Index(d, v, _)) = ops.last()
-                                    && (*d == lhs || Some(*d) == rhs)
-                                    && matches!(arrays[*v as usize].1, Kind::Latin1 | Kind::Utf16)
-                                {
+                                if unit_comparison {
                                     Inst::CompareUnits(kind, dst, lhs, rhs?)
                                 } else {
                                     Inst::Compare(kind, dst, lhs, rhs?)
@@ -451,7 +480,11 @@ impl Plan {
                         } else {
                             return None;
                         };
-                        Inst::Unless(x, y, equal, t)
+                        if unit_comparison {
+                            Inst::UnlessUnits(x, y, equal, t)
+                        } else {
+                            Inst::Unless(x, y, equal, t)
+                        }
                     }
                 }
                 _ => return None,
@@ -487,14 +520,18 @@ impl Plan {
         let mut tagged = roots;
         // A temporary in the untaken arm may still contain undefined at
         // the next function entry. Its first numeric write clears the tag.
-        if ops
-            .iter()
-            .any(|i| matches!(i, Inst::Jump(_) | Inst::Unless(_, _, _, 0..=MAX_OPS)))
-        {
+        if ops.iter().any(|i| {
+            matches!(
+                i,
+                Inst::Jump(_)
+                    | Inst::Unless(_, _, _, 0..=MAX_OPS)
+                    | Inst::UnlessUnits(.., 0..=MAX_OPS)
+            )
+        }) {
             tagged |= writes;
         }
         for &op in &ops {
-            if let Inst::CompareUnits(_, _, a, b) = op {
+            if let Inst::CompareUnits(_, _, a, b) | Inst::UnlessUnits(a, b, ..) = op {
                 tagged |= (1 << a) | (1 << b);
             }
             if let Inst::Index(d, v, _) = op
@@ -516,7 +553,11 @@ impl Plan {
         if ops.iter().any(|i| {
             matches!(
                 i,
-                Inst::Truth(..) | Inst::Compare(..) | Inst::CompareUnits(..) | Inst::Boolean(..)
+                Inst::Truth(..)
+                    | Inst::Compare(..)
+                    | Inst::CompareUnits(..)
+                    | Inst::Boolean(..)
+                    | Inst::Unit(..)
             )
         }) {
             tagged |= writes;
@@ -1034,12 +1075,19 @@ fn generate(kernel: &Kernel<'_>) -> Option<Image> {
     for (i, &op) in kernel.ops.iter().enumerate() {
         labels[i] = writer.0.len();
         let checks = kernel.checks[i];
-        for s in checks.inputs.into_iter().flatten() {
+        // Numeric ordering matches lexical ordering only for two single units.
+        let (inputs, expected) = match op {
+            Inst::CompareUnits(_, _, a, b) | Inst::UnlessUnits(a, b, ..) => {
+                ([Some(a), Some(b)], UNIT)
+            }
+            _ => (checks.inputs, 0),
+        };
+        for s in inputs.into_iter().flatten() {
             writer.0.extend([0x80, 0xbf]);
             writer
                 .0
                 .extend(((offset_of!(Frame, tags) + s as usize) as u32).to_le_bytes());
-            writer.0.push(0);
+            writer.0.push(expected);
             fail.push(writer.jcc(0x85));
         }
         let dst = match op {
@@ -1061,6 +1109,10 @@ fn generate(kernel: &Kernel<'_>) -> Option<Image> {
                 }
                 continue;
             }
+            Inst::Unit(dst, unit) => {
+                writer.literal(dst, f64::from(unit).to_bits());
+                dst
+            }
             Inst::Boolean(dst, value) => {
                 writer.literal(dst, f64::from(u8::from(value)).to_bits());
                 dst
@@ -1070,24 +1122,11 @@ fn generate(kernel: &Kernel<'_>) -> Option<Image> {
                 writer.copy_number(dst, src);
                 continue;
             }
-            Inst::CompareUnits(kind, dst, a, b) => {
-                // Numeric ordering matches lexicographic order only for two single units.
-                for r in [a, b] {
-                    writer.0.extend([0x80, 0xbf]);
-                    writer
-                        .0
-                        .extend(((offset_of!(Frame, tags) + r as usize) as u32).to_le_bytes());
-                    writer.0.push(UNIT);
-                    fail.push(writer.jcc(0x85));
-                }
+            Inst::CompareUnits(kind, dst, a, b) | Inst::Compare(kind, dst, a, b) => {
                 writer.compare_numbers(kind, dst, a, b)?;
                 dst
             }
-            Inst::Compare(kind, dst, a, b) => {
-                writer.compare_numbers(kind, dst, a, b)?;
-                dst
-            }
-            Inst::Unless(a, b, equal, t) => {
+            Inst::Unless(a, b, equal, t) | Inst::UnlessUnits(a, b, equal, t) => {
                 writer.xmm(0x66, 0x2e, a, b); // unordered is neither above nor above/equal
                 let at = writer.jcc(if equal { 0x82 } else { 0x86 });
                 if t == usize::MAX {

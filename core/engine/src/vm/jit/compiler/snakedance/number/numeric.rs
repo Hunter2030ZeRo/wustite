@@ -217,17 +217,19 @@ impl Writer {
 }
 
 impl Writer {
-    // Only tags 0 and 255 (Number and Boolean) wrap into the range 0..=1.
+    // Moves can also carry tag 254 (one UTF-16 unit). Numeric truth
+    // checks must reject that tag, since even the NUL string is truthy.
     // Use DL so a proven array index in EAX survives a primitive copy.
     pub(super) fn primitive_tag(&mut self, src: u8, dst: Option<u8>, fail: &mut Vec<usize>) {
         let offset =
             |r: u8| (std::mem::offset_of!(super::Frame, tags) as u32 + u32::from(r)).to_le_bytes();
         self.0.extend([0x8a, 0x97]);
         self.0.extend(offset(src));
-        self.0.extend([0xfe, 0xc2, 0x80, 0xfa, 1]); // inc dl; cmp dl,1
+        let bias = if dst.is_some() { 2 } else { 1 };
+        self.0.extend([0x80, 0xc2, bias, 0x80, 0xfa, bias]); // add dl,bias; cmp dl,bias
         fail.push(self.jcc(0x87));
         if let Some(d) = dst {
-            self.0.extend([0xfe, 0xca, 0x88, 0x97]); // dec dl; mov [tag],dl
+            self.0.extend([0x80, 0xea, bias, 0x88, 0x97]); // sub dl,bias; mov [tag],dl
             self.0.extend(offset(d));
         }
     }

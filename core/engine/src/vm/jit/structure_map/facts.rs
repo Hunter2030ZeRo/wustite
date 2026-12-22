@@ -54,6 +54,8 @@ pub enum ValueOrigin {
     NumberBits(u64),
     /// Boolean constant.
     Boolean(bool),
+    /// Constant pool entry. Check its type and contents against the live block.
+    Literal(u32),
     /// Other primitive constant.
     Primitive,
     /// Binding table index. Resolution can have observable effects.
@@ -325,6 +327,7 @@ impl Facts {
         use SlotType as T;
         use ValueOrigin as V;
         let (dst, origin, ty) = match *inst {
+            I::StoreLiteral { dst, index } => (dst, V::Literal(index.into()), Fact::Unknown),
             I::StoreZero { dst } => (dst, V::Integer(0), Fact::Proven(T::Int32)),
             I::StoreOne { dst } => (dst, V::Integer(1), Fact::Proven(T::Int32)),
             I::StoreInt8 { dst, value } => (dst, V::Integer(value.into()), Fact::Proven(T::Int32)),
