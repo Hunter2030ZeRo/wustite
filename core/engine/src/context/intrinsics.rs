@@ -1097,6 +1097,9 @@ pub struct IntrinsicObjects {
     /// [`%Array.prototype.values%`](https://tc39.es/ecma262/#sec-array.prototype.values)
     array_prototype_values: JsFunction,
 
+    /// Original getter for %TypedArray%.prototype.length.
+    typed_array_length: JsFunction,
+
     /// [`%Array.prototype.toString%`](https://tc39.es/ecma262/#sec-array.prototype.tostring)
     array_prototype_to_string: JsFunction,
 
@@ -1171,6 +1174,7 @@ impl IntrinsicObjects {
             json: JsObject::with_null_proto(),
             throw_type_error: JsFunction::empty_intrinsic_function(false),
             array_prototype_values: JsFunction::empty_intrinsic_function(false),
+            typed_array_length: JsFunction::empty_intrinsic_function(false),
             array_prototype_to_string: JsFunction::empty_intrinsic_function(false),
             iterator_prototypes: IteratorPrototypes::default(),
             generator: JsObject::with_null_proto(),
@@ -1204,6 +1208,10 @@ impl IntrinsicObjects {
     #[must_use]
     pub fn throw_type_error(&self) -> JsFunction {
         self.throw_type_error.clone()
+    }
+
+    pub(crate) fn typed_array_length(&self) -> JsFunction {
+        self.typed_array_length.clone()
     }
 
     /// Gets the [`%Array.prototype.values%`][spec] intrinsic function.

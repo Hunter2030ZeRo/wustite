@@ -569,6 +569,36 @@ fn field(base: &JsValue, key: &crate::property::PropertyKey) -> Option<f64> {
     None
 }
 
+// Typed array length is a configurable accessor. Follow only ordinary
+// prototypes, and never invoke a replacement getter while native state is live.
+fn typed_length(ctx: &Context, base: &crate::JsObject) -> Option<f64> {
+    let array = base.downcast_ref::<TypedArray>()?;
+    let BufferObject::Buffer(buffer) = array.viewed_array_buffer() else {
+        return None;
+    };
+    let key = crate::property::PropertyKey::from(boa_string::StaticJsStrings::LENGTH);
+    let mut holder = base.clone();
+    for depth in 0..=16 {
+        if depth > 0 && !holder.is_ordinary() {
+            return None;
+        }
+        let obj = holder.try_borrow().ok()?;
+        if let Some(property) = obj.properties().get(&key) {
+            let getter = property.get()?;
+            if !crate::JsObject::equals(getter, &ctx.intrinsics().objects().typed_array_length()) {
+                return None;
+            }
+            let buf = buffer.try_borrow().ok()?;
+            let len = buf.data().data()?.len();
+            return (!array.is_out_of_bounds(len)).then(|| array.array_length(len) as f64);
+        }
+        let next = obj.prototype()?;
+        drop(obj);
+        holder = next;
+    }
+    None
+}
+
 fn kind(base: &JsValue) -> Option<Kind> {
     if let Some(s) = base.as_string() {
         return Some(match s.variant() {
@@ -836,6 +866,11 @@ impl NumberCode {
                 && let Some(text) = base.as_string()
             {
                 f.fields[i] = text.len() as f64;
+            } else if let Key::Caller(O::Length(_)) = op
+                && let Some(obj) = base.as_object()
+                && obj.is::<TypedArray>()
+            {
+                f.fields[i] = typed_length(ctx, &obj)?;
             } else {
                 f.fields[i] = field(base, &op.resolve(ctx, p.guard.as_ref())?)?;
             }

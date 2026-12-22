@@ -1438,3 +1438,32 @@ fn typed_store_checks_destination_layout_and_bails_out_on_nonfinite_integer_conv
     );
     assert!(s.recovered_iterations > 300 && s.bailouts > 0, "{s:?}");
 }
+
+#[test]
+fn typed_length_tracks_views_and_respects_replaced_accessors() {
+    let ctx = &mut Context::default();
+    let f = function(
+        ctx,
+        "(function(a){let sum=0;for(let i=0;i<a.length;i++){a[i]=a[i]+1;sum+=a[i];}return sum;})",
+    );
+    let a = ctx
+        .eval(Source::from_bytes(
+            "let a=new Uint8Array(530).subarray(9,521);a",
+        ))
+        .unwrap();
+    assert_eq!(call(ctx, &f, a.clone()), 512.);
+    let before = stats(&f);
+    assert!(before.number_iterations > 450, "{before:?}");
+    let b = ctx
+        .eval(Source::from_bytes("new Uint8Array(300).fill(2)"))
+        .unwrap();
+    assert_eq!(call(ctx, &f, b), 900.);
+    assert!(stats(&f).number_iterations > before.number_iterations);
+    ctx.eval(Source::from_bytes("let reads=0;Object.defineProperty(Uint8Array.prototype,'length',{get(){reads++;return 200;}})")).unwrap();
+    assert_eq!(call(ctx, &f, a), 400.);
+    assert_eq!(
+        ctx.eval(Source::from_bytes("reads")).unwrap().as_i32(),
+        Some(201)
+    );
+    assert!(stats(&f).bailouts > 0);
+}
