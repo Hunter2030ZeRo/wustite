@@ -1195,7 +1195,7 @@ fn transactional_numeric_stores() {
         (
             "(function(o){for(let i=0;i<500;i++)o.x+=i;return o.x;})",
             "({x:1})",
-            124751.,
+            124_751.,
         ),
     ] {
         let ctx = &mut Context::default();
@@ -1249,9 +1249,9 @@ fn inline_binary_callback_preserves_push_order_and_guards() {
     let ctx = &mut Context::default();
     let f = function(ctx, src);
     let fast = function(ctx, "((a,b)=>a+b)");
-    assert_eq!(call(ctx, &f, fast), 374750.);
+    assert_eq!(call(ctx, &f, fast), 374_750.);
     let changed = function(ctx, "let calls=0;((a,b)=>{calls++;return b-a;})");
-    assert_eq!(call(ctx, &f, changed), 124250.);
+    assert_eq!(call(ctx, &f, changed), 124_250.);
     assert_eq!(
         ctx.eval(Source::from_bytes("calls")).unwrap().as_i32(),
         Some(500)
@@ -1261,7 +1261,7 @@ fn inline_binary_callback_preserves_push_order_and_guards() {
         ctx,
         "function combine(a,b){return a-b;} (function(n){let s=0;for(let i=0;i<n;i++)s+=combine(i+1,i*2);return s;})",
     );
-    assert_eq!(call(ctx, &global, 500), -124250.);
+    assert_eq!(call(ctx, &global, 500), -124_250.);
     assert_eq!(stats(&global).inlined_calls, 1);
 }
 

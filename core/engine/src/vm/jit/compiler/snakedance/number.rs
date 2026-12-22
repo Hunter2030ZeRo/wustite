@@ -1,6 +1,7 @@
 //! Transactional Number regions. Each batch borrows its indexed inputs only
 //! during the native call. The executable never embeds GC addresses.
 mod inline;
+mod math;
 mod numeric;
 mod stores;
 use super::{Image, LIMIT, MAX_OPS, Mmap, Writer};
@@ -73,6 +74,8 @@ enum Inst {
     Boolean(u8, bool),
     Not(u8, u8),
     Unit(u8, u16),
+    Intrinsic(u8, u8),
+    Abs(u8, u8),
     NumberLiteral(u8),
     TypeOfNumber(u8),
     CompareNames(bool, u8, u8, u8),
@@ -110,6 +113,8 @@ impl Inst {
     fn destination(self) -> Option<u8> {
         match self {
             Self::Boolean(d, _)
+            | Self::Intrinsic(d, _)
+            | Self::Abs(d, _)
             | Self::NumberLiteral(d)
             | Self::TypeOfNumber(d)
             | Self::CompareNames(_, d, ..)
@@ -146,13 +151,14 @@ impl Checks {
                 [Some(a), (a != b).then_some(b)]
             }
             Inst::Move(_, s) if roots & (1 << s) == 0 => [Some(s), None],
-            Inst::TypeOfNumber(v) | Inst::StoreField(v) => [Some(v), None],
+            Inst::Abs(_, v) | Inst::TypeOfNumber(v) | Inst::StoreField(v) => [Some(v), None],
             Inst::StoreIndex(v, _, k) => [Some(v), Some(k)],
             Inst::Rem(_, k, _) | Inst::Index(_, _, k) => [Some(k), None],
             _ => [None, None],
         }
         .map(|r| r.filter(|s| tagged & (1 << s) != 0));
         let tag = match op {
+            Inst::Intrinsic(_, tag) => Some(tag),
             Inst::NumberLiteral(_) | Inst::TypeOfNumber(_) => Some(NUMBER_NAME),
             Inst::CompareNames(..)
             | Inst::Compare(..)
@@ -167,7 +173,8 @@ impl Checks {
             Inst::Index(_, v, _) if matches!(arrays[v as usize].1, Kind::Records(_)) => {
                 Some(N as u8 + 1 + v)
             }
-            Inst::Move(d, _)
+            Inst::Abs(d, _)
+            | Inst::Move(d, _)
             | Inst::Index(d, ..)
             | Inst::Set(d, _)
             | Inst::ReadBack(d)
@@ -191,6 +198,7 @@ pub(in crate::vm::jit) struct Plan {
     ops: Vec<Inst>,
     fields: Vec<(u8, Key)>,
     guard: Option<Guard>,
+    math: Option<math::Guard>,
     sink: Option<Sink>,
     width: usize,
     arrays: Vec<(u8, Kind)>,
@@ -226,11 +234,6 @@ impl Plan {
         if site.summary.calls > 0 && std::env::var_os("WUSTITE_NO_INLINE").is_some() {
             return None;
         }
-        let call = if site.summary.calls > 0 {
-            Some(map.leaf_call()?)
-        } else {
-            None
-        };
         let mut regs = Vec::new();
         let mut slot = |r: u32| -> Option<u8> {
             if r >= register_count {
@@ -246,6 +249,18 @@ impl Plan {
             regs.push(r);
             Some((regs.len() - 1) as u8)
         };
+        let mut replacements = Vec::new();
+        let mut math = None;
+        let mut call = None;
+        if site.summary.calls > 0 {
+            let ctx = ctx?;
+            if let Some(calls) = math::Calls::read(ctx, map) {
+                replacements = calls.lower(body.len(), &mut slot)?;
+                math = Some(calls.guard);
+            } else {
+                call = Some(map.leaf_call()?);
+            }
+        }
         let mut ops = Vec::with_capacity(body.len());
         let mut fields = Vec::new();
         let mut arrays: Vec<(u8, Kind)> = Vec::new();
@@ -259,6 +274,14 @@ impl Plan {
             // Every entry replays the unfinished iteration in the interpreter.
             if pos < return_end {
                 ops.push(Inst::Exit);
+                continue;
+            }
+            if let Some(Some(inst)) = replacements.get(pos) {
+                if let Some(dst) = inst.destination() {
+                    writes |= 1 << dst;
+                }
+                special = true;
+                ops.push(*inst);
                 continue;
             }
             let forward = |pc: u32| {
@@ -282,7 +305,7 @@ impl Plan {
                 }
                 Action::StoreNamed { object, value, .. }
                 | Action::StoreElement { object, value, .. }
-                    if counted && sink.is_none() && call.is_none() =>
+                    if counted && sink.is_none() && call.is_none() && math.is_none() =>
                 {
                     ctx?;
                     let mut root = slot(object)?;
@@ -433,11 +456,24 @@ impl Plan {
                                 let base = ctx?.vm.get_register(root as usize);
                                 if op.kind == O::Element {
                                     let element_kind = kind(base)?;
-                                    let view_index = arrays.len();
-                                    arrays.push((reg, element_kind));
-                                    if view_index >= VIEWS {
-                                        return None;
-                                    }
+                                    // A later field projection changes the view kind.
+                                    // Only share raw numeric reads that cannot be fused.
+                                    let projection = matches!(facts[pos+1].action, Action::Compute(s)
+                                        if map.operation_site(s).is_some_and(|op| matches!(op.kind,O::Named(_))));
+                                    let existing = if projection || call.is_some() {
+                                        None
+                                    } else {
+                                        arrays.iter().position(|v| *v == (reg, element_kind))
+                                    };
+                                    let view_index = if let Some(i) = existing {
+                                        i
+                                    } else {
+                                        if arrays.len() >= VIEWS {
+                                            return None;
+                                        }
+                                        arrays.push((reg, element_kind));
+                                        arrays.len() - 1
+                                    };
                                     Inst::Index(dst, view_index as u8, rhs?)
                                 } else {
                                     if fields.len() >= FIELDS {
@@ -607,7 +643,8 @@ impl Plan {
         if ops.iter().any(|i| {
             matches!(
                 i,
-                Inst::NumberLiteral(_)
+                Inst::Intrinsic(..)
+                    | Inst::NumberLiteral(_)
                     | Inst::TypeOfNumber(_)
                     | Inst::Truth(..)
                     | Inst::Compare(..)
@@ -639,6 +676,7 @@ impl Plan {
             ops,
             fields,
             guard,
+            math,
             sink,
             width,
             arrays,
@@ -798,7 +836,11 @@ impl NumberCode {
         let stats = LoopStats {
             region_compilations: 1,
             number_compilations: 1,
-            inlined_calls: u32::from(plan.guard.is_some()),
+            inlined_calls: if plan.math.is_some() {
+                input.summary.calls
+            } else {
+                u32::from(plan.guard.is_some())
+            },
             ..Default::default()
         };
         Some(Self {
@@ -913,6 +955,9 @@ impl NumberCode {
 
     fn run_batch(&self, ctx: &Context, limit: i32) -> Option<BatchResult> {
         let p = &self.plan;
+        if let Some(math) = &p.math {
+            math.check(ctx)?;
+        }
         if let Some(guard) = &p.guard {
             guard.check(ctx)?;
         }
@@ -999,6 +1044,8 @@ impl NumberCode {
                 crate::js_string!([f.values[i] as u16].as_slice()).into()
             } else if f.tags[i] == BOOLEAN {
                 JsValue::from(f.values[i] != 0.)
+            } else if let Some(object) = math::restore(ctx, f.tags[i]) {
+                object.into()
             } else if f.tags[i] as usize > N {
                 let view = f.tags[i] as usize - N - 1;
                 let (root, _) = *p.arrays.get(view)?;
@@ -1156,7 +1203,13 @@ fn generate(kernel: &Kernel<'_>) -> Option<Image> {
                 fail.push(writer.jump());
                 continue;
             }
-            Inst::NumberLiteral(d) | Inst::TypeOfNumber(d) => d,
+            Inst::Intrinsic(d, _) | Inst::NumberLiteral(d) | Inst::TypeOfNumber(d) => d,
+            Inst::Abs(d, src) => {
+                writer.literal(15, (-0.0f64).to_bits());
+                writer.xmm(0x66, 0x55, 15, src); // andnpd: clear only the sign bit
+                writer.copy_number(d, 15);
+                d
+            }
             Inst::Jump(t) => {
                 links.push((writer.jump(), t));
                 continue;

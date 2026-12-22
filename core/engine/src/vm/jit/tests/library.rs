@@ -80,3 +80,110 @@ fn cold_return_replays_once() {
     assert_eq!(eval(ctx, "exits").as_number(), Some(1.));
     assert!(stats(&f).recovered_iterations > 1900);
 }
+
+#[test]
+fn compensated_sum_and_rms() {
+    let ctx = &mut library();
+    let sum = function(ctx, "ss.sum");
+    let rms = function(ctx, "ss.rootMeanSquare");
+    let data = eval(ctx, "Array.from({length:3072},(_,i)=>[1e16,1,-1e16][i%3])");
+    assert_eq!(call(ctx, &sum, data), 1024.);
+    let data = eval(ctx, "Array.from({length:2048},(_,i)=>i%2 ? -3 : 4)");
+    assert_eq!(call(ctx, &rms, data), 12.5f64.sqrt());
+    for (f, calls) in [(&sum, 2), (&rms, 1)] {
+        let s = stats(f);
+        assert!(s.number_iterations > 1900, "{s:?}");
+        assert_eq!(s.inlined_calls, calls);
+    }
+}
+
+#[test]
+fn math_identity_checked_again_after_warmup() {
+    let ctx = &mut library();
+    let data = eval(ctx, "Array(1024).fill(-3)");
+    let sum = function(ctx, "ss.sum");
+    let rms = function(ctx, "ss.rootMeanSquare");
+    assert_eq!(call(ctx, &sum, data.clone()), -3072.);
+    assert_eq!(call(ctx, &rms, data.clone()), 3.);
+    let before = [stats(&sum).number_iterations, stats(&rms).number_iterations];
+    assert!(before.iter().all(|&n| n > 900));
+    eval(
+        ctx,
+        "let gets=0, calls=0, original=Math, abs=Math.abs;
+        Object.defineProperty(Math,'abs',{configurable:true,get(){gets++;return abs}});
+        Math.pow=function(x,y){if(this!==original||x!==-3||y!==2)throw Error(); calls++;return 16}",
+    );
+    assert_eq!(call(ctx, &sum, data.clone()), -3072.);
+    assert_eq!(call(ctx, &rms, data.clone()), 4.);
+    assert_eq!(eval(ctx, "gets").as_number(), Some(2046.));
+    assert_eq!(eval(ctx, "calls").as_number(), Some(1024.));
+    assert_eq!(stats(&sum).number_iterations, before[0]);
+    assert_eq!(stats(&rms).number_iterations, before[1]);
+    eval(ctx, "Math={abs(){throw Error('new global')}}");
+    assert!(sum.call(&JsValue::undefined(), &[data], ctx).is_err());
+}
+
+#[test]
+fn library_matches_vm_across_numeric_inputs() {
+    let ctx = &mut library();
+    for name in [
+        "sum",
+        "sumSimple",
+        "rootMeanSquare",
+        "min",
+        "max",
+        "product",
+    ] {
+        let f = function(ctx, &format!("ss.{name}"));
+        for input in [
+            "Array.from({length:1024},(_,i)=>((37*i)%101-50)/7)",
+            "Array(512).fill(-0)",
+            "Array(512).fill(2).concat(Infinity,-Infinity)",
+            "Array(512).fill(3).concat(NaN)",
+            "Array(512).fill(0.25).concat('1')",
+            "Array(512).fill(1).concat([,1])",
+        ] {
+            let data = eval(ctx, input);
+            ctx.runtime_limits_mut().set_loop_iteration_limit(10000);
+            let run = |ctx: &mut Context| {
+                f.call(&JsValue::undefined(), std::slice::from_ref(&data), ctx)
+                    .unwrap()
+            };
+            let expected = run(ctx);
+            ctx.runtime_limits_mut().set_loop_iteration_limit(u64::MAX);
+            let result = run(ctx);
+            // Extrema may return a string from mixed arrays. SameValue also
+            // distinguishes signed zero and treats all NaNs as equal.
+            assert!(
+                JsValue::same_value(&result, &expected),
+                "{name} {input}: {result:?} vs {expected:?}"
+            );
+        }
+        assert!(stats(&f).number_iterations > 900, "{name}");
+    }
+}
+
+#[test]
+fn math_specialization_requires_original_methods_and_literal_two() {
+    let ctx = &mut Context::default();
+    let data = eval(ctx, "Array(1024).fill(-2.5)");
+    for (expr, expected, inlined) in [
+        ("Math.abs(a[i])", 2560., 1),
+        ("Math.pow(a[i],2)", 6400., 1),
+        ("Math.pow(a[i],3)", -16000., 0),
+        ("Math.pow(a[i],i%2)", -768., 0),
+    ] {
+        let f = function(
+            ctx,
+            &format!("(function(a){{let s=0;for(let i=0;i<a.length;i++)s+={expr};return s}})"),
+        );
+        assert_eq!(call(ctx, &f, data.clone()), expected, "{expr}");
+        assert_eq!(stats(&f).inlined_calls, inlined, "{expr}");
+    }
+    let f = function(
+        ctx,
+        "(function(a){const Math={abs(){return 7}};let s=0;for(let i=0;i<a.length;i++)s+=Math.abs(a[i]);return s})",
+    );
+    assert_eq!(call(ctx, &f, data), 7168.);
+    assert_eq!(stats(&f).inlined_calls, 0);
+}

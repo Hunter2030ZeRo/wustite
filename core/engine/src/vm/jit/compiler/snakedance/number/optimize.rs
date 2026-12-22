@@ -181,6 +181,7 @@ pub(super) fn inferno(kernel: Kernel<'_>) -> Option<Image> {
             }
             Inst::Rem(_, _, k) => (k as u32).is_power_of_two().then_some(d),
             Inst::Compare(..)
+            | Inst::Abs(..)
             | Inst::CompareNames(..)
             | Inst::CompareUnits(..)
             | Inst::Boolean(..)

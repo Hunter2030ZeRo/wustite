@@ -69,12 +69,12 @@ pub(super) fn project(rows: &[JsValue], key: &PropertyKey) -> Option<Vec<f64>> {
     Some(values)
 }
 
-enum Target {
+pub(super) enum Target {
     Register(u32),
     Binding(u32, Option<u32>),
 }
 impl Target {
-    fn load(&self, ctx: &Context) -> Option<JsObject> {
+    pub(super) fn load(&self, ctx: &Context) -> Option<JsObject> {
         match *self {
             Target::Register(r) => ctx.vm.get_register(r as usize).as_object(),
             Target::Binding(i, live) => {

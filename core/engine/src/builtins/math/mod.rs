@@ -29,6 +29,23 @@ pub(crate) struct Math;
 impl IntrinsicObject for Math {
     fn init(realm: &Realm) {
         let attribute = Attribute::READONLY | Attribute::NON_ENUMERABLE | Attribute::PERMANENT;
+        let method = Attribute::WRITABLE | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE;
+        let abs = BuiltInBuilder::callable_with_object(
+            realm,
+            realm.intrinsics().objects().math_abs().into(),
+            Self::abs,
+        )
+        .name(js_string!("abs"))
+        .length(1)
+        .build();
+        let pow = BuiltInBuilder::callable_with_object(
+            realm,
+            realm.intrinsics().objects().math_pow().into(),
+            Self::pow,
+        )
+        .name(js_string!("pow"))
+        .length(2)
+        .build();
         let builder = BuiltInBuilder::with_intrinsic::<Self>(realm)
             .static_property(js_string!("E"), std::f64::consts::E, attribute)
             .static_property(js_string!("LN10"), std::f64::consts::LN_10, attribute)
@@ -42,7 +59,7 @@ impl IntrinsicObject for Math {
                 attribute,
             )
             .static_property(js_string!("SQRT2"), std::f64::consts::SQRT_2, attribute)
-            .static_method(Self::abs, js_string!("abs"), 1)
+            .static_property(js_string!("abs"), abs, method)
             .static_method(Self::acos, js_string!("acos"), 1)
             .static_method(Self::acosh, js_string!("acosh"), 1)
             .static_method(Self::asin, js_string!("asin"), 1)
@@ -67,7 +84,7 @@ impl IntrinsicObject for Math {
             .static_method(Self::log2, js_string!("log2"), 1)
             .static_method(Self::max, js_string!("max"), 2)
             .static_method(Self::min, js_string!("min"), 2)
-            .static_method(Self::pow, js_string!("pow"), 2)
+            .static_property(js_string!("pow"), pow, method)
             .static_method(Self::random, js_string!("random"), 0)
             .static_method(Self::round, js_string!("round"), 1)
             .static_method(Self::sign, js_string!("sign"), 1)
@@ -769,6 +786,11 @@ impl Math {
             return Ok(f64::NAN.into());
         }
 
+        // Use one IEEE multiplication for squares in both the VM and JIT.
+        // Both ToNumber calls above must still run, in order.
+        if y == 2.0 {
+            return Ok((x * x).into());
+        }
         Ok(x.powf(y).into())
     }
 
