@@ -100,6 +100,8 @@ native-backtrace = []
 jit = ["jit-graviton"]
 jit-graviton = ["snakedance"]
 jit-inferno = ["jit-graviton"]
+# Explicit ahead-of-time compilation and trusted local loading of scalar loops.
+inferno-aot = ["jit-inferno", "dep:crc32fast"]
 # Compatibility for downstream feature selections.
 jit-cranelift = ["jit-graviton"]
 jit-llvm = ["jit-inferno"]
@@ -214,6 +216,7 @@ iana-time-zone = { workspace = true, optional = true }
 
 [target.'cfg(all(target_arch = "x86_64", target_os = "linux"))'.dependencies]
 memmap2 = { version = "0.9", optional = true }
+crc32fast = { version = "1.5", optional = true }
 
 [target.'cfg(all(target_family = "wasm", not(any(target_os = "emscripten", target_os = "wasi"))))'.dependencies]
 web-time = { workspace = true, optional = true }

@@ -115,7 +115,7 @@ impl Checks {
     }
 }
 
-struct Plan {
+pub(in crate::vm::jit) struct Plan {
     checks: Box<[Checks]>,
     regs: Vec<usize>,
     ops: Vec<Inst>,
@@ -139,8 +139,12 @@ pub(in crate::vm::jit) struct NumberCode {
 }
 
 impl Plan {
-    fn read(ctx: &Context, map: Input<'_>) -> Option<Self> {
-        let block = &ctx.vm.frame().code_block;
+    // Without a live frame only scalar operations can be specialized.
+    pub(in crate::vm::jit) fn read(
+        register_count: u32,
+        map: Input<'_>,
+        ctx: Option<&Context>,
+    ) -> Option<Self> {
         let site = &map;
         let facts = map.instructions;
         let (tail, body) = facts.split_last()?;
@@ -158,7 +162,7 @@ impl Plan {
         };
         let mut regs = Vec::new();
         let mut slot = |r: u32| -> Option<u8> {
-            if r >= block.register_count {
+            if r >= register_count {
                 return None;
             }
             let r = r as usize;
@@ -217,6 +221,7 @@ impl Plan {
                     if let V::Binding(index) = v.origin {
                         // GetName can be elided only when the register already
                         // contains the exact lexical value at every entry.
+                        ctx?; // AOT has no binding guard.
                         bindings.push((d, index));
                         roots |= 1 << d;
                         ops.push(Inst::Nop);
@@ -277,7 +282,7 @@ impl Plan {
                                 };
                                 let reg = slot(root)?;
                                 roots |= 1 << reg;
-                                let base = ctx.vm.get_register(root as usize);
+                                let base = ctx?.vm.get_register(root as usize);
                                 if op.kind == O::Element {
                                     let element_kind = kind(base)?;
                                     let view_index = arrays.len();
@@ -359,7 +364,7 @@ impl Plan {
         let guard = if let Some(c) = call {
             let mut expansion = inline::Expansion {
                 input: map,
-                ctx,
+                ctx: ctx?,
                 body,
                 regs: &regs,
                 ops: &mut ops,
@@ -487,7 +492,25 @@ enum Executable {
     Inferno(Mmap),
 }
 
+#[cfg(feature = "inferno-aot")]
+impl Plan {
+    pub(in crate::vm::jit) fn inferno_text(&self) -> Option<Vec<u8>> {
+        Some(optimize::inferno(Kernel::baseline(self))?.0)
+    }
+}
+
 impl NumberCode {
+    #[cfg(feature = "inferno-aot")]
+    pub(in crate::vm::jit) fn from_aot(plan: Plan, page: Mmap, stats: &LoopStats) -> Self {
+        Self {
+            plan,
+            executable: Executable::Inferno(page),
+            #[cfg(not(feature = "jit-number-bench"))]
+            frozen: true,
+            stats: *stats,
+        }
+    }
+
     #[cfg(all(feature = "jit-graviton", not(feature = "jit-number-bench")))]
     pub(in crate::vm::jit) fn promote(&mut self) {
         let tier = self.tier();
@@ -526,7 +549,7 @@ impl NumberCode {
     }
 
     pub(in crate::vm::jit) fn compile(ctx: &Context, input: Input<'_>) -> Option<Self> {
-        let plan = Plan::read(ctx, input)?;
+        let plan = Plan::read(ctx.vm.frame().code_block.register_count, input, Some(ctx))?;
         #[cfg(feature = "jit-number-bench")]
         let executable = Executable::pinned(&plan)?;
         #[cfg(not(feature = "jit-number-bench"))]

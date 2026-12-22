@@ -449,6 +449,7 @@ dependencies = [
  "bytemuck",
  "cfg-if",
  "cow-utils",
+ "crc32fast",
  "criterion",
  "dashmap",
  "data-encoding",

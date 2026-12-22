@@ -53,6 +53,8 @@ pub(crate) mod jit;
 pub use jit::LoopStats;
 #[cfg(feature = "structure-map")]
 pub use jit::structure_map;
+#[cfg(all(feature = "inferno-aot", target_arch = "x86_64", target_os = "linux"))]
+pub use jit::{AotError, InfernoAot};
 mod runtime_limits;
 
 pub(crate) mod opcode;

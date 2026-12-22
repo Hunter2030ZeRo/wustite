@@ -16,14 +16,18 @@ const R: [u8; 6] = [2, 6, 8, 9, 10, 11];
 
 /// Complete position-independent `SysV` function. Entry is at byte zero.
 /// Producing an image requires neither executable memory nor a live VM.
-pub(super) struct Image(Vec<u8>);
+pub(super) struct Image(pub(super) Vec<u8>);
 
 impl Image {
     pub(super) fn install(&self) -> Option<Mmap> {
-        let mut page = MmapMut::map_anon(self.0.len()).ok()?;
-        page.copy_from_slice(&self.0);
-        page.make_exec().ok()
+        install_text(&self.0)
     }
+}
+
+pub(in crate::vm::jit) fn install_text(text: &[u8]) -> Option<Mmap> {
+    let mut page = MmapMut::map_anon(text.len()).ok()?;
+    page.copy_from_slice(text);
+    page.make_exec().ok()
 }
 
 #[derive(Default)]

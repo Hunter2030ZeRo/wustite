@@ -1,4 +1,6 @@
 mod admission;
+#[cfg(feature = "inferno-aot")]
+pub(super) mod aot;
 mod payback;
 use super::structure_map::local::{Decoded, Policy, policy};
 use super::structure_map::{RegionId, RegionSummary};
@@ -52,6 +54,11 @@ impl std::fmt::Debug for State {
 pub(crate) struct Profile(OnceCell<Box<[State]>>);
 
 impl Profile {
+    fn states(&self, len: usize) -> &[State] {
+        self.0
+            .get_or_init(|| (0..len).map(|_| State::default()).collect())
+    }
+
     pub(super) fn region(&self, id: RegionId) -> Option<&Decoded> {
         self.0
             .get()?
@@ -98,6 +105,9 @@ struct Active {
 /// `SnakeDance`, Graviton and Inferno. Times include executable memory setup.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LoopStats {
+    /// An ahead-of-time Inferno image is installed at this site.
+    #[cfg(feature = "inferno-aot")]
+    pub aot_loaded: bool,
     /// Estimated (iterations remaining, ns saved per iteration, compilation cost in ns).
     pub forecast: Option<(u32, u32, u32)>,
     /// First backedge selected for admission, counting from one.
@@ -323,10 +333,7 @@ pub(in crate::vm) fn on_backedge(ctx: &mut Context, tail: u32, recorder: &mut Op
     if head != ctx.vm.frame().pc {
         return;
     }
-    let states = block
-        .jit_profile
-        .0
-        .get_or_init(|| (0..len).map(|_| State::default()).collect());
+    let states = block.jit_profile.states(len);
     let state = &states[id.0 as usize];
     let hits = state.hits.get();
     if hits == u32::MAX {

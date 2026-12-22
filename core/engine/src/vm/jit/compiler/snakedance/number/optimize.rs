@@ -144,7 +144,7 @@ fn hoist(width: usize, ops: &mut [Inst]) -> Vec<Inst> {
 }
 
 #[cfg(feature = "jit-inferno")]
-fn inferno(kernel: Kernel<'_>) -> Option<Image> {
+pub(super) fn inferno(kernel: Kernel<'_>) -> Option<Image> {
     let joins = joins(kernel.ops);
     let checks = reduce_checks(kernel, joins);
     let mut ops = kernel.ops.to_vec();

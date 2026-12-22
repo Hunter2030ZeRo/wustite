@@ -1,5 +1,12 @@
 use super::lowering::{Frame, Plan};
 mod snakedance;
+#[cfg(feature = "inferno-aot")]
+pub(super) use snakedance::{install_text, number::Plan as NumberPlan};
+
+#[cfg(feature = "inferno-aot")]
+pub(super) fn integer_text(plan: &Plan) -> Option<Vec<u8>> {
+    Some(snakedance::inferno::compile(plan)?.0)
+}
 pub(super) use snakedance::number::NumberCode;
 
 /// `SysV`: a private array of i32 values, never an address into the GC heap.

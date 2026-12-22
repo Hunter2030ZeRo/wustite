@@ -1063,3 +1063,6 @@ fn truth_guards_preserve_types_on_joins_and_bail_out_for_objects() {
     );
     assert!(stats.number_iterations > 300, "{stats:?}");
 }
+
+#[cfg(feature = "inferno-aot")]
+mod aot;
