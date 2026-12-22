@@ -298,27 +298,42 @@ pub struct UnaryCall {
     pub result: u32,
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct LeafCall {
+/// One balanced call eligible for leaf analysis. This describes only the
+/// caller. The target and its expression must be checked separately.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LeafCall {
+    /// Position of the callee push in the region.
     pub callee_at: usize,
+    /// Callee register at that push.
     pub callee: u32,
+    /// Position of the first argument push, before any second expression.
     pub first_at: usize,
+    /// First argument register at that push.
     pub argument: u32,
+    /// Optional second argument register immediately before the call.
     pub second: Option<u32>,
+    /// Position of the result pop.
     pub result_at: usize,
+    /// VM register receiving the result.
     pub result: u32,
 }
 
 impl StructureMap {
-    /// Recognize one balanced, unconditional call after the loop check. No
-    /// incoming transfer may skip a push or enter the body of this sequence.
+    /// Recognize a single unconditional unary or binary call after the loop check.
+    /// No incoming transfer may skip a push or enter the argument sequence.
     #[must_use]
-    pub fn unary_call(&self, id: RegionId) -> Option<UnaryCall> {
+    pub fn leaf_call(&self, id: RegionId) -> Option<LeafCall> {
         let site = self.region(id)?;
         if site.kind != RegionKind::Loop || site.summary.calls != 1 {
             return None;
         }
-        let c = self.input(id)?.leaf_call()?;
+        self.input(id)?.leaf_call()
+    }
+
+    /// Return a leaf call candidate only when it takes one explicit argument.
+    #[must_use]
+    pub fn unary_call(&self, id: RegionId) -> Option<UnaryCall> {
+        let c = self.leaf_call(id)?;
         c.second.is_none().then_some(UnaryCall {
             callee_at: c.callee_at,
             callee: c.callee,

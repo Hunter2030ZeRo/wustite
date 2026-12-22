@@ -185,3 +185,17 @@ fn resolve_leaf_and_call_without_crossing_control_edges() {
         assert!(compile(src).unary_call(RegionId(0)).is_none());
     }
 }
+
+#[test]
+fn binary_calls_retain_both_argument_pushes() {
+    let m = compile("(function(f,n){let s=0;for(let i=0;i<n;i++)s+=f(i+1,i*2);return s;})");
+    let c = m.leaf_call(RegionId(0)).unwrap();
+    let facts = m.region_instructions(RegionId(0)).unwrap();
+    assert!(m.unary_call(RegionId(0)).is_none());
+    assert_eq!(facts[c.first_at].action, Action::Push(c.argument));
+    assert_eq!(
+        facts[c.result_at - 2].action,
+        Action::Push(c.second.unwrap())
+    );
+    assert_eq!(facts[c.result_at - 1].action, Action::CallTwo);
+}
