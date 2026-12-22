@@ -480,3 +480,58 @@ The other three runs pin the current Number emitters. Each case must match
 the interpreter and the expected native tier. Map bytes, instruction counts
 and operation sites cover only the measured function, excluding callees,
 profiles and executable memory. Map construction precedes the call timer.
+
+### Extended workload comparison
+
+Pass `--extended` to `js_workloads` to prepend five 16,384-iteration cases
+to the original suite. They cover eight receiver shapes, single UTF-16
+code-unit comparisons, numeric array writes, own property writes and a
+binary callback. The store cases overwrite existing slots with deterministic
+values so every timed call has the same expected result.
+
+For a before/after comparison, copy the current example into the baseline
+checkout and build it there with `jit-inferno`. Save that executable as
+`$PREVIOUS`. Use the release settings above in both checkouts. Then run
+the following in the current checkout.
+
+```sh
+cargo build --locked --release -p boa_engine --features jit-inferno --example js_workloads
+cp target/release/examples/js_workloads target/js_adaptive
+cargo build --locked --release -p boa_engine --features jit-number-bench --example js_workloads
+taskset -c 2 python3 benches/compare_extended.py "$PREVIOUS" target/js_adaptive target/release/examples/js_workloads
+```
+
+The driver rotates the starting binary through five rounds, checks results
+against the same interpreter references, and reports medians of warm
+per-process medians in nanoseconds. Ratios above one favor the new adaptive
+build. The three pinned columns include all entry guards and writeback.
+The string concatenation script runs in the VM in every configuration.
+
+#### Linux x86-64 results for the extended suite
+
+[Per-case medians](measurements/jit-extended.csv) compare the adaptive
+engine at `cbed3aa5` with `b3666146` on an Intel Core Ultra 9 185H using
+CPU 2, rustc 1.100.1, release mode, LTO disabled and 16 codegen units.
+The table shows microseconds per warm call. Each of the 25 processes
+checked all 18 results against the interpreter. The driver verified matching
+checksums across binaries.
+
+| Case | Previous | Adaptive | SnakeDance | Graviton | Inferno |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Eight shapes | 612.6 | 226.6 | 225.7 | 232.5 | 223.4 |
+| UTF-16 comparison | 5,785.6 | 105.8 | 132.1 | 106.1 | 101.7 |
+| Array writes | 2,570.9 | 38.5 | 39.4 | 38.4 | 38.5 |
+| Object writes | 1,786.6 | 15.0 | 14.9 | 14.9 | 14.9 |
+| Binary callback | 4,989.4 | 22.4 | 28.6 | 21.9 | 21.8 |
+
+The geometric mean of previous time divided by current time was 2.95
+across the 18 cases and 1.01 across the original 13 alone. Four added
+cases previously ran entirely in the interpreter. All five new cases
+now exceeded 99% native iterations without bailouts. Across the 18 cases
+the same ratios for pinned SnakeDance, Graviton and Inferno were 2.75,
+2.96 and 3.09. The pinned results include VM costs. The eight-shape case
+exercises the JIT projection cache. It does not isolate interpreter PIC cost.
+The VM concatenation script went from 5.98 to 5.56 ms. The adaptive
+pixel loop regressed from 53.4 to 56.2 µs and transform from 18.7 to
+19.4 µs. These are local microbenchmarks with no statistical significance
+test or application-level performance claim.
