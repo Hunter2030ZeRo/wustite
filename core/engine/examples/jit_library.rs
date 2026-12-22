@@ -1,5 +1,15 @@
 //! Run the unmodified simple-statistics UMD library in a fresh realm.
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+const EXPORTS: [&str; 6] = [
+    "sumSimple",
+    "sum",
+    "rootMeanSquare",
+    "max",
+    "min",
+    "product",
+];
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     use boa_engine::{Context, Source, builtins::function::OrdinaryFunction};
     use std::{
@@ -12,6 +22,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ctx.eval(Source::from_bytes(include_str!(
         "../tests/assets/simple-statistics/simple-statistics.min.js"
     )))?;
+    if std::env::args().any(|arg| arg == "--peers") {
+        return compare_peers(ctx);
+    }
     let receiver = ctx.eval(Source::from_bytes("ss"))?;
     let data = ctx.eval(Source::from_bytes(
         "Array.from({length:16384},(_,i)=>((i*37)%101-50)/7)",
@@ -21,14 +34,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         out,
         "function,reference_ns,cold_ns,warm_ns,sd_iters,graviton_iters,inferno_iters,bailouts,checksum"
     )?;
-    for name in [
-        "sumSimple",
-        "sum",
-        "rootMeanSquare",
-        "max",
-        "min",
-        "product",
-    ] {
+    for name in EXPORTS {
         let f = ctx
             .eval(Source::from_bytes(&format!("ss.{name}")))?
             .as_object()
@@ -84,6 +90,51 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             stats.bailouts
         )?;
         ctx.runtime_limits_mut().set_loop_iteration_limit(1_000_000);
+    }
+    Ok(())
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+fn compare_peers(ctx: &mut boa_engine::Context) -> Result<(), Box<dyn std::error::Error>> {
+    use boa_engine::{NativeFunction, Source, builtins::function::OrdinaryFunction, js_string};
+    use std::{
+        io::{self, Write as _},
+        time::Instant,
+    };
+
+    ctx.runtime_limits_mut().set_loop_iteration_limit(u64::MAX);
+    let epoch = Instant::now();
+    ctx.register_global_builtin_callable(
+        js_string!("monotonicMillis"),
+        0,
+        NativeFunction::from_copy_closure(move |_, _, _| {
+            Ok((epoch.elapsed().as_secs_f64() * 1000.).into())
+        }),
+    )?;
+    let json = ctx.eval(Source::from_bytes(include_str!("jit_library.js")))?;
+    let mut out = io::stdout().lock();
+    writeln!(
+        out,
+        "{}",
+        json.as_string()
+            .ok_or("missing benchmark results")?
+            .to_std_string_escaped()
+    )?;
+    for name in EXPORTS {
+        let f = ctx
+            .eval(Source::from_bytes(&format!("ss.{name}")))?
+            .as_object()
+            .ok_or("missing export")?;
+        let fun = f
+            .downcast_ref::<OrdinaryFunction>()
+            .ok_or("not an ordinary function")?;
+        let stats = fun
+            .codeblock()
+            .jit_loop_stats()
+            .next()
+            .ok_or("missing loop")?;
+        let [sd, g, i] = stats.iterations;
+        writeln!(out, "{name},{sd},{g},{i},{}", stats.bailouts)?;
     }
     Ok(())
 }
