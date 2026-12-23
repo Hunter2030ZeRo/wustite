@@ -1,5 +1,8 @@
 //! Boa's implementation of ECMAScript's bigint primitive type.
 
+#[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
+mod adx;
+
 use crate::{JsData, JsResult, JsString, builtins::Number, error::JsNativeError};
 use boa_gc::{Finalize, Trace};
 use num_bigint::Sign;
@@ -294,6 +297,10 @@ impl JsBigInt {
     #[inline]
     #[must_use]
     pub fn mul(x: &Self, y: &Self) -> Self {
+        #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
+        if let Some(product) = adx::multiply(&x.inner, &y.inner) {
+            return Self::new(product);
+        }
         Self::new(x.inner.as_ref().clone().mul(y.inner.as_ref()))
     }
 
