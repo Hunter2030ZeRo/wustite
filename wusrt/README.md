@@ -38,6 +38,57 @@ are snapshots of simple top-level assignments and object literal keys.
 Use dynamic import for ES modules from CommonJS. Synchronous require of
 ES modules, loader hooks and Node native addons are unsupported.
 
+## Node.js built-ins
+
+The built-in registry serves ES modules and CommonJS. For example, the
+default export of `node:os` is also returned by `require("os")`. Check
+availability with `isBuiltin` from `node:module`. Modules implement subsets
+of Node.js. The primary test environment is Linux x86-64.
+
+```js
+import { availableParallelism, cpus, totalmem } from "node:os";
+import { open } from "node:fs/promises";
+import { createHash } from "node:crypto";
+
+console.log(availableParallelism(), cpus().length, totalmem());
+const file = await open(new URL(import.meta.url), "r");
+try {
+  const bytes = await file.readFile();
+  console.log(bytes.length, createHash("sha256").update(bytes).digest("hex"));
+} finally {
+  await file.close();
+}
+```
+
+| Module | Available operations and limits |
+| --- | --- |
+| `os` | Host identity, architecture, byte order, memory, uptime, load, CPU model and times, available parallelism, network interfaces, user information, home and temporary directories, process priority and selected constants. Linux uses system calls and procfs. Results depend on permissions and namespace visibility. |
+| `path`, `path/posix`, `path/win32` | Parse, format, normalize, join, resolve, relative paths, basename, dirname, extension, root and namespace handling. Windows paths work lexically on Linux. Glob matching is unavailable. |
+| `events` | EventEmitter, prepended and one-shot listeners, symbols, error monitoring, rejection capture, promise-based once and cancellable async iteration. Listener limits are stored without warning emission. |
+| `buffer` | Global Buffer, allocation, encoding, concatenation, search, slicing, copying, fixed-width integer and floating point access. Unsafe allocation methods return zeroed storage. Slices share bytes and typed array inputs to Buffer.from copy elements. |
+| `fs`, `fs/promises` | File and directory operations listed below. Async work uses the Tokio blocking pool. |
+| `crypto` | SHA-256/384/512, incremental hashing, HMAC, timingSafeEqual, random bytes, random integers, UUIDs and random filling. The Web Crypto subset exposes getRandomValues and randomUUID. |
+| `util`, `util/types`, `console` | Callback and promise adapters, inheritance, common type tests, text codecs, basic inspection and formatting, ANSI stripping and Console instances with separate writable output and error targets. Inspection and color options are partial. |
+
+### Files and buffers
+
+Use `readFile`, `writeFile`, `appendFile`, `stat`, `lstat`, `readdir`,
+`access`, `realpath`, `readlink`, `mkdir`, `rename`, `copyFile`, `unlink`,
+`rmdir` and `rm` through callbacks, the corresponding Sync methods, or
+`fs.promises`. Paths can be strings, UTF-8 buffers or file URL objects.
+A read without an encoding returns a Buffer. Directory listings support
+`withFileTypes`. Use `COPYFILE_EXCL` to reject an existing destination.
+An already aborted signal rejects a file read or write before dispatch.
+Cancellation of running disk operations is unavailable.
+
+`fs.promises.open` returns a handle supporting read, write, readFile,
+writeFile, appendFile, stat, truncate, sync, datasync and close. Use an
+append mode for appending. Close waits for operations in progress.
+Positioned I/O uses Unix file operations. Check the byte count from
+individual reads and writes. Reads may return at most 1 MiB per call.
+Whole-file APIs buffer their input. Streams, watchers, numeric descriptor
+APIs, recursive directory listings and BigInt stats remain unsupported.
+
 ## Native libraries
 
 `wrt run --allow-ffi app.mjs` enables synchronous C ABI
@@ -118,7 +169,7 @@ through the supported interfaces. It does not change package resolution.
 - Boa supplies console, timers, URL, encoding and Fetch API objects. HTTP
   work runs on Tokio workers. Responses are buffered. The event loop uses
   Boa's simple executor and polls active child processes every 16 ms.
-- `process` and `node:process` expose argv, env and cwd. The small `Bun`
+- `process` and `node:process` expose argv, env, cwd, pid, platform and arch. The small `Bun`
   compatibility object exposes argv, env, which, stringWidth and a subprocess
   API for captured UTF-8 stdout. `node:child_process.spawn` supports only
   line-oriented duplex IPC on Unix file descriptor 3.
@@ -136,7 +187,15 @@ The function returns null when built without JIT support.
 
 ```sh
 cargo test --locked -p wusrt
+cargo build --locked --release -p wusrt
+python3 wusrt/tests/node_compat.py target/release/wrt
 ```
+
+The comparison runs the same fixtures on the installed Node.js and WusRT.
+Use Linux with glibc, a loopback interface and Node.js 26 for the full set.
+The FFI comparison is skipped if Node.js lacks `node:ffi`. Only the FFI
+fixture receives `--allow-ffi`. Volatile values such as free memory and
+random data are checked against expected ranges and formats.
 
 The separate `tests/opentermu.py` integration test exercises an external
 application. Its UI and artwork checks remain unsupported while the
