@@ -109,6 +109,8 @@ pub(super) enum Inst {
     StoreIndex(u8, u8, u8),
     Index(u8, u8, u8),
     Rem(u8, u8, i32),
+    // The other operand has a singleton range in the structure map.
+    Word(O, u8, u8, i32),
     Math(O, u8, u8, u8),
     Unless(u8, u8, bool, usize),
     UnlessUnits(u8, u8, bool, usize),
@@ -147,6 +149,7 @@ impl Inst {
             | Self::Field(d, _)
             | Self::Index(d, ..)
             | Self::Math(_, d, ..)
+            | Self::Word(_, d, ..)
             | Self::Rem(d, ..)
             | Self::Project(d, _) => Some(d),
             _ => None,
@@ -172,7 +175,7 @@ impl Checks {
             Inst::Move(_, s) if roots & (1 << s) == 0 => [Some(s), None],
             Inst::Unary(_, _, v) | Inst::TypeOfNumber(v) | Inst::StoreField(v) => [Some(v), None],
             Inst::StoreIndex(v, _, k) => [Some(v), Some(k)],
-            Inst::Rem(_, k, _) | Inst::Index(_, _, k) => [Some(k), None],
+            Inst::Word(_, _, k, _) | Inst::Rem(_, k, _) | Inst::Index(_, _, k) => [Some(k), None],
             _ => [None, None],
         }
         .map(|r| r.filter(|s| tagged & (1 << s) != 0));
@@ -201,6 +204,7 @@ impl Checks {
             | Inst::Field(d, _)
             | Inst::Project(d, _)
             | Inst::Math(_, d, ..)
+            | Inst::Word(_, d, ..)
             | Inst::Rem(d, ..)
                 if tagged & (1 << d) != 0 =>
             {
@@ -638,7 +642,23 @@ impl Plan {
                             }
                             kind if kind.is_numeric_transform() => {
                                 special = true;
-                                Inst::Math(kind, dst, lhs, rhs.unwrap_or(lhs))
+                                let constant = |v: crate::vm::jit::structure_map::ValueUse| {
+                                    map.value(v.value?)?.int32?.singleton()
+                                };
+                                let immediate = match kind {
+                                    O::BitAnd | O::BitOr | O::BitXor => constant(op.rhs?)
+                                        .map(|x| (lhs, x))
+                                        .or_else(|| Some((rhs?, constant(op.lhs)?))),
+                                    O::ShiftLeft | O::ShiftRight | O::UnsignedShiftRight => {
+                                        constant(op.rhs?).map(|x| (lhs, x))
+                                    }
+                                    _ => None,
+                                };
+                                if let Some((src, imm)) = immediate {
+                                    Inst::Word(kind, dst, src, imm)
+                                } else {
+                                    Inst::Math(kind, dst, lhs, rhs.unwrap_or(lhs))
+                                }
                             }
                             O::Inc | O::Dec => Inst::Math(op.kind, dst, lhs, lhs),
                             O::Add | O::Sub | O::Mul | O::Div => {

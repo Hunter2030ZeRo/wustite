@@ -150,6 +150,10 @@ pub(in crate::vm::jit::compiler) fn compile(kernel: Kernel<'_>) -> Option<Image>
                 writer.scalar_binary(opcode, dst, a, b);
                 dst
             }
+            Inst::Word(kind, dst, src, imm) => {
+                writer.word_immediate(kind, dst, src, imm, &mut fail)?;
+                dst
+            }
             Inst::Rem(dst, key, divisor) => {
                 writer.positive_remainder(dst, key, divisor, &mut fail);
                 dst

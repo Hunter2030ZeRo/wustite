@@ -394,6 +394,15 @@ impl Reduction {
                     continue;
                 }
                 Inst::Field(_, f) => Value::Number(self.define(Expr::Field(f))),
+                // The prefix guards a nonnegative i32 counter and the live
+                // view length. Only a contiguous low mask wraps like modulo.
+                Inst::Word(O::BitAnd, _, key, mask)
+                    if (0..i32::MAX).contains(&mask)
+                        && ((mask + 1) as u32).is_power_of_two()
+                        && matches!(get(key), Value::Index) =>
+                {
+                    Value::Modulo(mask + 1)
+                }
                 Inst::Rem(_, key, divisor) if divisor > 0 && matches!(get(key), Value::Index) => {
                     Value::Modulo(divisor)
                 }

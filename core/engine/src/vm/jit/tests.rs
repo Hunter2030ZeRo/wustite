@@ -947,8 +947,26 @@ fn number_reused_index_checks_each_view() {
 #[test]
 fn number_bitwise_and_unary_match_interpreter() {
     for expr in [
-        "~x & i", "i & ~x", "x & i", "x | i", "x ^ i", "x << i", "x >> i", "x >>> i", "x | 0",
-        "~x", "-x", "+x",
+        "~x & i",
+        "i & ~x",
+        "x & i",
+        "x | i",
+        "x ^ i",
+        "x << i",
+        "x >> i",
+        "x >>> i",
+        "x | 0",
+        "~x",
+        "-x",
+        "+x",
+        "x & 255",
+        "255 & x",
+        "x | 128",
+        "x ^ 12345",
+        "x << 33",
+        "x >> 31",
+        "x >>> 32",
+        "x >>> 5",
     ] {
         for input in ["-1.75", "4294967297.25", "-0", "2147483648"] {
             let source =

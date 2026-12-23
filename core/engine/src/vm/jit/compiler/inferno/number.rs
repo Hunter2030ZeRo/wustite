@@ -59,8 +59,10 @@ pub(in crate::vm::jit::compiler) fn compile(kernel: Kernel<'_>) -> Option<Image>
                     ))
                 .then_some(key)
             }
+            Inst::Word(O::BitAnd, _, _, mask) if mask >= 0 => Some(d),
             Inst::Rem(_, _, k) => (k as u32).is_power_of_two().then_some(d),
-            Inst::Compare(..)
+            Inst::Word(..)
+            | Inst::Compare(..)
             | Inst::Binary(..)
             | Inst::Unary(..)
             | Inst::CompareNames(..)
@@ -107,6 +109,7 @@ enum Machine {
     Not(u8, u8, u8),
     Compare(O, u8, u8, u8),
     Remainder(u8, u8, u8),
+    Word(O, u8, u8, i32),
     Modulo(u8, u8, i32),
     Index(u8),
     ZeroIndex,
@@ -216,6 +219,7 @@ fn select(k: Kernel<'_>, entries: u128, reuse_index: u128) -> Option<Vec<Machine
             Inst::Compare(kind, d, a, b) | Inst::CompareUnits(kind, d, a, b) => {
                 out.push(M::Compare(kind, d, reg(a), reg(b)));
             }
+            Inst::Word(kind, d, src, imm) => out.push(M::Word(kind, d, reg(src), imm)),
             Inst::Rem(d, key, n) => out.push(M::Modulo(d, reg(key), n)),
             Inst::Index(d, v, key) => {
                 if reuse_index & (1 << i) == 0 {
@@ -360,6 +364,7 @@ fn emit(
             M::Not(d, slot, s) => w.logical_not(d, slot, s, &mut fail),
             M::Compare(op, d, a, b) => w.compare_numbers(op, d, a, b)?,
             M::Remainder(d, a, b) => w.remainder(d, a, b, &mut fail),
+            M::Word(kind, d, src, imm) => w.word_immediate(kind, d, src, imm, &mut fail)?,
             M::Modulo(d, key, n) => w.positive_remainder(d, key, n, &mut fail),
             M::ZeroIndex => w.rr(0x31, 0, 0),
             M::Index(key) => w.exact_index(key, &mut fail),

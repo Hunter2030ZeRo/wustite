@@ -234,6 +234,7 @@ pub(in crate::vm::jit::compiler) fn compile(kernel: Kernel<'_>) -> Option<Image>
                     w.store_element(format, r, base, &mut fail)?;
                 }
             }
+            Inst::Word(kind, d, src, imm) => w.word_immediate(kind, d, src, imm, &mut fail)?,
             Inst::Rem(d, key, n) if indices.modulo & (1 << i) != 0 => {
                 Indices::remainder(&mut w, d, key, n, &mut fail);
             }

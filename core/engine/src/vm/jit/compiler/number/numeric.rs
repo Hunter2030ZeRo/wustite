@@ -25,6 +25,50 @@ impl Writer {
         fail.push(self.jcc(0x80));
     }
 
+    pub(in crate::vm::jit::compiler) fn word_immediate(
+        &mut self,
+        kind: O,
+        dst: u8,
+        src: u8,
+        imm: i32,
+        fail: &mut Vec<usize>,
+    ) -> Option<()> {
+        self.truncate_word(0, src, fail);
+        match kind {
+            O::BitAnd | O::BitOr | O::BitXor => {
+                self.0.push(match kind {
+                    O::BitAnd => 0x25,
+                    O::BitOr => 0x0d,
+                    _ => 0x35,
+                });
+                self.0.extend(imm.to_le_bytes());
+            }
+            O::ShiftLeft | O::ShiftRight | O::UnsignedShiftRight => {
+                let count = imm as u8 & 31;
+                if count != 0 {
+                    self.0.extend([
+                        0xc1,
+                        match kind {
+                            O::ShiftLeft => 0xe0,
+                            O::ShiftRight => 0xf8,
+                            _ => 0xe8,
+                        },
+                        count,
+                    ]);
+                } else if kind == O::UnsignedShiftRight {
+                    self.rr(0x89, 0, 0); // clear bits 32..63 for >>> 0
+                }
+            }
+            _ => return None,
+        }
+        if kind == O::UnsignedShiftRight {
+            self.unsigned_to_number(dst);
+        } else {
+            self.xmm(0xf2, 0x2a, dst, 0);
+        }
+        Some(())
+    }
+
     pub(in crate::vm::jit::compiler) fn transform(
         &mut self,
         kind: O,
