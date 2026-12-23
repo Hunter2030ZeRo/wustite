@@ -288,5 +288,8 @@ fn fs_sync_callbacks_and_promises_share_binary_files() {
     assert_eq!(values[19][0], "EEXIST");
     assert_eq!(values[20][0], "ENOENT");
     assert_eq!(values[23], "00ff74657374");
+    assert_eq!(values[30], "00ff6f6b");
+    assert_eq!(values[31], "EBADF");
+    assert_eq!(values[34], "234bc");
     assert!(temp.path().read_dir().unwrap().next().is_none());
 }

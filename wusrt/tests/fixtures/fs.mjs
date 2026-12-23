@@ -60,6 +60,26 @@ for (const f of [
   }
 }
 out.push(readFileSync(file, "hex"));
+const h = await promises.open(file, "r+");
+const buf = Buffer.alloc(6, 255);
+const { bytesRead, buffer } = await h.read(buf, 1, 3, 1);
+out.push(h.fd >= 0, bytesRead, buf === buffer, buf.toString("hex"));
+out.push((await h.write("ok", 2, "utf8")).bytesWritten, (await h.stat()).size);
+await h.truncate(4);
+await h.sync();
+out.push(await promises.readFile(h, "hex"));
+await h.close();
+await h.close();
+try {
+  await h.readFile();
+} catch (e) {
+  out.push(e.code, h.fd);
+}
+const w = await promises.open(file, "w");
+await w.writeFile(Buffer.from("1234").subarray(1));
+const write = w.write(Buffer.from("abcd"), 1, 2, null);
+await w.close();
+out.push((await write).bytesWritten, readFileSync(file, "utf8"));
 await promises.unlink(file);
 await promises.rm(file, { force: true });
 fs.rmSync(path.join(root, "work"), { recursive: true });

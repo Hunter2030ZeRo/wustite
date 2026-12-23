@@ -155,6 +155,8 @@
       return finish(req, sync(...req));
     };
     promises[op] = async (...args) => {
+      if (args[0] instanceof FileHandle && ["readFile", "writeFile", "appendFile"].includes(op))
+        return args[0][op](...args.slice(1));
       const req = prepare(op, ...args);
       return finish(req, await asyncIO(...req));
     };
@@ -167,6 +169,105 @@
       );
     };
   }
+  function size(n) {
+    if (!Number.isSafeInteger(n) || n < 0) throw RangeError("invalid byte count or offset");
+    return n;
+  }
+  function region(view, offset = 0, length) {
+    if (!ArrayBuffer.isView(view)) throw TypeError("expected an ArrayBuffer view");
+    const start = size(offset);
+    const count = size(length ?? view.byteLength - start);
+    if (start + count > view.byteLength) throw RangeError("view out of bounds");
+    return new Uint8Array(view.buffer, view.byteOffset + start, count);
+  }
+  class FileHandle {
+    #token;
+    #pending = new Set();
+    #closing;
+    #path;
+    constructor(path, token) {
+      this.#path = path;
+      this.#token = token;
+    }
+    get fd() {
+      return this.#closing ? -1 : this.#token.fd;
+    }
+    async #call(op, opts = {}, data) {
+      if (this.#closing) throw Object.assign(Error("file closed"), { code: "EBADF", syscall: op });
+      const job = asyncIO(op, this.#token, opts, data);
+      this.#pending.add(job);
+      try {
+        return finish([op, this.#path, opts], await job);
+      } finally {
+        this.#pending.delete(job);
+      }
+    }
+    close() {
+      return (this.#closing ??= Promise.allSettled([...this.#pending]).then(() =>
+        asyncIO("close", this.#token, {}, undefined),
+      ));
+    }
+    stat(options) {
+      return this.#call("stat", prepare("stat", this.#path, options)[2]);
+    }
+    sync() {
+      return this.#call("sync");
+    }
+    datasync() {
+      return this.#call("datasync");
+    }
+    truncate(length = 0) {
+      return this.#call("truncate", { length: size(length) });
+    }
+    readFile(options) {
+      return this.#call("readFile", prepare("readFile", this.#path, options)[2]);
+    }
+    writeFile(value, options) {
+      const [, , opts, bytes] = prepare("writeFile", this.#path, value, options);
+      return this.#call("writeFile", opts, bytes);
+    }
+    appendFile(value, options) {
+      return this.writeFile(value, options);
+    }
+    async read(buffer, offset, length, position) {
+      if (!ArrayBuffer.isView(buffer)) {
+        const opts = buffer ?? {};
+        buffer = opts.buffer ?? Buffer.alloc(16384);
+        offset = opts.offset;
+        length = opts.length;
+        position = opts.position;
+      } else if (offset && typeof offset === "object") {
+        ({ offset, length, position } = offset);
+      }
+      const target = region(buffer, offset, length);
+      const bytes = await this.#call("read", {
+        length: target.length,
+        position: position == null ? null : size(position),
+      });
+      target.set(bytes);
+      return { bytesRead: bytes.length, buffer };
+    }
+    async write(buffer, offset, length, position) {
+      let bytes;
+      if (typeof buffer === "string") {
+        position = offset;
+        bytes = Buffer.from(buffer, length);
+      } else {
+        if (offset && typeof offset === "object") ({ offset, length, position } = offset);
+        bytes = region(buffer, offset, length);
+      }
+      const bytesWritten = await this.#call(
+        "write",
+        { position: position == null ? null : size(position) },
+        bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength),
+      );
+      return { bytesWritten, buffer };
+    }
+  }
+  promises.open = async (path, flag = "r", permissions) => {
+    const req = ["open", filename(path), { flag, mode: mode(permissions, 0o666) }, undefined];
+    return new FileHandle(req[1], finish(req, await asyncIO(...req)));
+  };
   fs.existsSync = (path) => {
     try {
       fs.accessSync(path);
