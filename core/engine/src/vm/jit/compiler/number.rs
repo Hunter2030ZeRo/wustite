@@ -1016,6 +1016,29 @@ impl NumberCode {
                 ctx.vm.frame().code_block.jit_profile.policy.get(),
                 input.summary,
                 !plan.arrays.is_empty() && plan.guard.is_none(),
+            )
+            .with_setup_cost(
+                4 * plan
+                    .arrays
+                    .iter()
+                    .filter(|(_, kind)| matches!(kind, Kind::Records(_) | Kind::Column(_)))
+                    .count() as u32
+                    + 2 * u32::from(
+                        plan.guard.is_some() || plan.math.is_some() || plan.text.is_some(),
+                    )
+                    + plan.bindings.len() as u32,
+                plan.ops
+                    .iter()
+                    .filter(|op| {
+                        matches!(
+                            op,
+                            Inst::Math(O::Add | O::Mul | O::Sub | O::Div, ..)
+                                | Inst::Unary(..)
+                                | Inst::Compare(..)
+                                | Inst::CompareUnits(..)
+                        )
+                    })
+                    .count() as u32,
             ),
             plan,
             executable,

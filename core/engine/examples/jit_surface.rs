@@ -1,15 +1,6 @@
 //! Compare guarded paths against the same functions with a finite VM budget.
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    use boa_engine::{Context, JsValue, Source, builtins::function::OrdinaryFunction};
-    use std::io::Write as _;
-    use std::time::Instant;
-    let mut out = std::io::stdout().lock();
-    let dump = std::env::args().any(|s| s == "--dump");
-    let ctx = &mut Context::default();
-    ctx.runtime_limits_mut().set_loop_iteration_limit(1_000_000);
-    ctx.eval(Source::from_bytes(
-        r"
+const INPUT: &str = r"
  const text='ab가😀x'.repeat(512), nums=Array.from({length:3072},(_,i)=>i%17);
  const rows=nums.map((x,i)=>i%2?{x,y:2}:{y:1,x});
  const scale=(k=>x=>x*k)(3);
@@ -24,8 +15,42 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
  function reduced(a){return a.reduce((n,x)=>n+x,0)}
  function stack(a){let n=0,b=[];for(let i=0;i<a.length;i++){b.push(a[i]);n+=b.pop()}return n}
  function tiny(a){let n=0;for(let i=0;i<a.length;i++)n+=a[i];return n}
- ",
-    ))?;
+ ";
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    use boa_engine::{Context, JsValue, Source, builtins::function::OrdinaryFunction};
+    use std::io::Write as _;
+    use std::time::Instant;
+    let mut out = std::io::stdout().lock();
+    let dump = std::env::args().any(|s| s == "--dump");
+    let ctx = &mut Context::default();
+    ctx.runtime_limits_mut().set_loop_iteration_limit(1_000_000);
+    ctx.eval(Source::from_bytes(INPUT))?;
+    #[cfg(all(feature = "jit-inferno", not(feature = "jit-number-bench")))]
+    if std::env::args().any(|v| v == "--cost") {
+        let f = ctx.eval(Source::from_bytes("keys"))?.as_object().unwrap();
+        let fun = f.downcast_ref::<OrdinaryFunction>().unwrap();
+        let block = fun.codeblock();
+        if std::env::args().any(|v| v == "--fixed") {
+            assert!(block.set_jit_promotion_policy(boa_engine::vm::PromotionPolicy::Fixed));
+        }
+        let args = [
+            ctx.eval(Source::from_bytes("rows.slice(0,128)"))?,
+            boa_engine::js_string!("x").into(),
+        ];
+        let expected = f.call(&JsValue::undefined(), &args, ctx)?;
+        ctx.runtime_limits_mut().set_loop_iteration_limit(u64::MAX);
+        let start = Instant::now();
+        for _ in 0..140_000 {
+            assert_eq!(f.call(&JsValue::undefined(), &args, ctx)?, expected);
+        }
+        let ns = start.elapsed().as_nanos();
+        let st = block.jit_loop_stats().next().unwrap();
+        let [a, b, c] = st.iterations;
+        writeln!(out, "{ns},{a},{b},{c},{}", st.bailouts)?;
+        return Ok(());
+    }
     if !dump {
         writeln!(
             out,

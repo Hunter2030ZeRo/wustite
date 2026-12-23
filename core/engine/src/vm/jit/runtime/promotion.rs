@@ -39,6 +39,9 @@ pub(in crate::vm::jit) struct Promotion {
     weight: u8,
     shortcut: bool,
     frozen: bool,
+    // Minimum recent batch length for an Inferno attempt. Zero leaves
+    // integer loops, plain numeric views and fixed scheduling unchanged.
+    min_inferno_batch: u32,
 }
 
 impl Promotion {
@@ -77,6 +80,17 @@ impl Promotion {
             shortcut: specialized && region.calls == 0 && cfg!(feature = "jit-inferno"),
             ..Self::default()
         }
+    }
+
+    // Projections, binding checks and call guards run outside generated
+    // code. Estimate their weight relative to useful scalar operations.
+    // Never freeze the site: a later long run can repay compilation.
+    #[cfg(any(not(feature = "jit-number-bench"), test))]
+    pub(in crate::vm::jit) fn with_setup_cost(mut self, setup: u32, arithmetic: u32) -> Self {
+        if self.weight != 0 && setup != 0 {
+            self.min_inferno_batch = (setup * 128 / arithmetic.max(1)).clamp(64, 1024);
+        }
+        self
     }
 
     pub(in crate::vm::jit) fn interrupt(&mut self) {
@@ -157,6 +171,9 @@ impl Promotion {
         if self.frozen || tier >= 2 || (tier == 1 && !cfg!(feature = "jit-inferno")) {
             return None;
         }
+        if tier == 1 && self.batch < self.min_inferno_batch {
+            return None;
+        }
         if tier == 0 && self.shortcut && self.full >= 2 {
             return Some(2);
         }
@@ -196,6 +213,28 @@ impl Promotion {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(feature = "jit-inferno")]
+    fn setup_cost_can_skip_codegen_and_recovers_on_longer_batches() {
+        let mut p = Promotion::new(PromotionPolicy::Adaptive, RegionSummary::default(), true)
+            .with_setup_cost(4, 1);
+        let mut fixed = Promotion::new(PromotionPolicy::Fixed, RegionSummary::default(), true)
+            .with_setup_cost(4, 1);
+        for _ in 0..131_072 {
+            p.record(128, false);
+            fixed.record(128, false);
+        }
+        assert!(
+            p.advance::<()>(1, &mut LoopStats::default(), |_| panic!(
+                "unexpected compilation"
+            ))
+            .is_none()
+        );
+        assert_eq!(fixed.target(1), Some(2));
+        p.record(8192, false);
+        assert_eq!(p.target(1), Some(2));
+    }
 
     #[test]
     fn map_weight_bursts_and_interruptions_change_admission() {
