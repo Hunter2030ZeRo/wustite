@@ -315,3 +315,20 @@ fn incremental_hash_and_random_buffer_ranges() {
     assert_eq!(values[24], true);
     assert_eq!(values[25], -7);
 }
+
+#[test]
+fn utility_adapters_formatting_and_console_streams() {
+    let out = fixture("util.mjs");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let values: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(values[4], 7);
+    assert_eq!(values[5], 42);
+    assert_eq!(values[6], 6);
+    assert_eq!(values[7][0], "ERR_FALSY_VALUE_REJECTION");
+    assert_eq!(values[20], "v=5\ngroup\n  n: 1\n  n: 2\n");
+    assert_eq!(values[21], "warning\nAssertion failed: bad\n");
+}
