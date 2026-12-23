@@ -252,6 +252,10 @@ name = "trace_region"
 required-features = ["structure-map"]
 
 [[example]]
+name = "jit_surface"
+required-features = ["snakedance"]
+
+[[example]]
 name = "jit_library"
 required-features = ["snakedance"]
 
