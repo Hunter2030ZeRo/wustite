@@ -506,6 +506,19 @@ impl Reduction {
     }
 }
 
+fn binary(w: &mut Writer, op: O, d: u8, a: u8, b: u8) -> Option<()> {
+    let opcode = match op {
+        O::Add => 0x58,
+        O::Sub => 0x5c,
+        O::Mul => 0x59,
+        O::Div => 0x5e,
+        _ => return None,
+    };
+    w.copy_number(d, a);
+    w.xmm(0xf2, opcode, d, b);
+    Some(())
+}
+
 // Entry and backedge values keep their XMM homes. Allocate only values
 // reachable from a phi or the branch, recycling temporaries at last use.
 impl Reduction {
@@ -553,7 +566,7 @@ impl Reduction {
         }
         let mut regs: Vec<u8> = (0..N as u8).collect();
         let mut free_at = [0; N];
-        regs.resize(end, 0);
+        regs.resize(end, u8::MAX);
         // Constants survive backedges. Save the live index around MOVABS.
         let mut saved_index = false;
         for (i, node) in self.nodes.iter().enumerate() {
@@ -587,13 +600,37 @@ impl Reduction {
         if saved_index {
             w.mov(0, 8);
         }
+        // Only preloaded operands and unchanged incoming slots are stable.
+        // Keep two temporaries free for the ordinary loop allocator. Never
+        // move a view read, an accumulator update or a property across a poll.
+        for (i, node) in self.nodes.iter().enumerate() {
+            let Expr::Binary(op, a, b) = *node else {
+                continue;
+            };
+            let stable = |id: usize| {
+                if id < N {
+                    (self.inputs & !self.outputs) & (1 << id) != 0
+                } else {
+                    regs[id] != u8::MAX
+                }
+            };
+            if last[N + i] == 0 || !stable(a) || !stable(b) {
+                continue;
+            }
+            let mut free = (0..N).filter(|&r| self.inputs & (1 << r) == 0 && free_at[r] == 0);
+            let Some(r) = free.nth(2) else { break };
+            binary(w, op, r as u8, regs[a], regs[b])?;
+            last[N + i] = end;
+            free_at[r] = end;
+            regs[N + i] = r as u8;
+        }
         let head = w.0.len();
         for (i, node) in self.nodes.iter().enumerate() {
             let id = N + i;
             if last[id] == 0 {
                 continue;
             }
-            if matches!(node, Expr::Constant(_) | Expr::Field(_) | Expr::First(_)) {
+            if regs[id] != u8::MAX {
                 continue;
             }
             if let Expr::Store(view, src) = *node {
@@ -683,19 +720,7 @@ impl Reduction {
                     w.xmm(0x66, 0x55, d, regs[src]);
                 }
                 Expr::Unary(op, src) => w.unary_number(op, d, regs[src]),
-                Expr::Binary(op, a, b) => {
-                    if d != regs[a] {
-                        w.copy_number(d, regs[a]);
-                    }
-                    let opcode = match op {
-                        O::Add => 0x58,
-                        O::Sub => 0x5c,
-                        O::Mul => 0x59,
-                        O::Div => 0x5e,
-                        _ => return None,
-                    };
-                    w.xmm(0xf2, opcode, d, regs[b]);
-                }
+                Expr::Binary(op, a, b) => binary(w, op, d, regs[a], regs[b])?,
             }
             regs[id] = d;
         }
@@ -1211,6 +1236,35 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn invariant_arithmetic_precedes_the_loop_but_accumulation_stays_ordered() {
+        let ops = [
+            STEP,
+            EXIT,
+            Inst::Math(O::Mul, 4, 2, 3),
+            Inst::Math(O::Add, 5, 5, 4),
+        ];
+        with_kernel(&ops, &[], |kernel| {
+            let graph = Reduction::read(kernel).unwrap();
+            let mut w = super::Writer::default();
+            let head = graph.body(&mut w, &[], &mut Vec::new()).unwrap();
+            assert!(w.0[..head].windows(2).any(|v| v == [0x0f, 0x59]));
+            assert!(!w.0[head..].windows(2).any(|v| v == [0x0f, 0x59]));
+            assert!(w.0[head..].windows(2).any(|v| v == [0x0f, 0x58]));
+            let run = compare(kernel);
+            for scale in [0., -0., 0.1, f64::INFINITY, f64::NAN] {
+                for limit in [1, 2, 37, 129] {
+                    let mut f = Frame {
+                        limit,
+                        ..Frame::default()
+                    };
+                    f.values[..6].copy_from_slice(&[0., 100., scale, 1.25, 0., 0.5]);
+                    run(f);
+                }
+            }
+        });
     }
 
     #[test]
