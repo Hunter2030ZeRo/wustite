@@ -379,3 +379,14 @@ fn stdio_streams_preserve_binary_pipe_data() {
     assert!(output.status.success());
     assert_eq!(output.stdout, bytes);
 }
+
+#[test]
+fn abort_deadline_runs_while_active_but_does_not_hold_process_open() {
+    let out = fixture("deadlines.mjs");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "TimeoutError");
+}

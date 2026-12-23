@@ -15,6 +15,22 @@ pub(super) fn call(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult
         .and_then(JsValue::as_string)
         .ok_or_else(|| boa_engine::js_error!(TypeError: "missing host operation"))?
         .to_std_string_escaped();
+    if op == "unrefTimeout" {
+        let callback = args
+            .get(1)
+            .and_then(JsValue::as_callable)
+            .ok_or_else(|| boa_engine::js_error!(TypeError:"missing callback"))?;
+        let millis = args
+            .get(2)
+            .ok_or_else(|| boa_engine::js_error!(TypeError:"missing delay"))?
+            .to_index(ctx)?;
+        let job = boa_engine::job::TimeoutJob::from_duration(
+            move |ctx| callback.call(&JsValue::undefined(), &[], ctx),
+            Duration::from_millis(millis),
+        );
+        ctx.enqueue_job(job.unref().into());
+        return Ok(JsValue::undefined());
+    }
     if op == "jitStats" {
         #[cfg(all(feature = "jit", target_arch = "x86_64", target_os = "linux"))]
         return stats(args, ctx);

@@ -7,7 +7,10 @@
     if (!Number.isSafeInteger(ms) || ms < 0)
       throw new RangeError("invalid timeout");
     const controller = new AbortController();
-    setTimeout(() => controller.abort(new Error("TimeoutError")), ms);
+    host("unrefTimeout", () => {
+      const reason = Object.assign(new Error("The operation was aborted due to timeout"), {name: "TimeoutError"});
+      controller.abort(reason);
+    }, ms);
     return controller.signal;
   };
   function schedule() {

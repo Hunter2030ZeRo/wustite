@@ -268,6 +268,8 @@ impl CancellationToken {
 /// [HostEnqueueTimeoutJob]: https://tc39.es/ecma262/#sec-hostenqueuetimeoutjob
 #[derive(Debug)]
 pub struct TimeoutJob {
+    /// Whether this timer alone keeps the simple job executor running.
+    referenced: bool,
     /// The distance in milliseconds in the future when the job should run.
     /// This will be added to the current time when the job is enqueued.
     timeout: JsDuration,
@@ -288,10 +290,19 @@ impl TimeoutJob {
     #[must_use]
     pub fn new(job: NativeJob, timeout_in_millis: u64) -> Self {
         Self {
+            referenced: true,
             timeout: JsDuration::from_millis(timeout_in_millis),
             job: Some(job),
             cancellation_token: CancellationToken::new(),
         }
+    }
+
+    /// Allow the simple job executor to return when this timeout is the
+    /// only remaining work. It still fires while other work is pending.
+    #[must_use]
+    pub fn unref(mut self) -> Self {
+        self.referenced = false;
+        self
     }
 
     /// Creates a new `TimeoutJob` from a closure and a timeout as [`std::time::Duration`].
@@ -910,7 +921,12 @@ impl SimpleJobExecutor {
         self.promise_jobs.borrow().is_empty()
             && self.async_jobs.borrow().is_empty()
             && self.generic_jobs.borrow().is_empty()
-            && self.clock_jobs.borrow().is_empty()
+            && self
+                .clock_jobs
+                .borrow()
+                .values()
+                .flatten()
+                .all(|job| matches!(job, ClockJob::Timeout(timer) if !timer.referenced))
     }
 }
 
