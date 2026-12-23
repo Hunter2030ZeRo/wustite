@@ -6,6 +6,7 @@ mod math;
 pub(super) use math::Unary;
 mod numeric;
 mod stores;
+mod text;
 #[cfg(all(feature = "jit-inferno", not(feature = "jit-number-bench")))]
 mod trial;
 #[cfg(feature = "jit-graviton")]
@@ -214,6 +215,7 @@ pub(in crate::vm::jit) struct Plan {
     fields: Vec<(u8, Key)>,
     guard: Option<Guard>,
     math: Option<math::Guard>,
+    text: Option<text::Method>,
     sink: Option<Sink>,
     width: usize,
     arrays: Vec<(u8, Kind)>,
@@ -269,21 +271,34 @@ impl Plan {
         let mut replacements = Vec::new();
         let mut math = None;
         let mut call = None;
+        let mut text = None;
+        let mut roots = 0u16;
+        let mut arrays = Vec::new();
         if site.summary.calls > 0 {
             let ctx = ctx?;
             if let Some(calls) = math::Calls::read(ctx, map) {
                 replacements = calls.lower(body.len(), &mut slot)?;
                 math = Some(calls.guard);
             } else {
-                call = Some(map.leaf_call()?);
+                let leaf = map.leaf_call()?;
+                if let Some((method, receiver, kind)) = text::Method::read(ctx, map, leaf) {
+                    let root = slot(receiver)?;
+                    roots |= 1 << root;
+                    arrays.push((root, kind));
+                    replacements.resize(body.len(), None);
+                    method.lower(leaf, &mut replacements, &mut slot)?;
+                    text = Some(method);
+                } else {
+                    call = Some(leaf);
+                }
             }
         }
         let mut ops = Vec::with_capacity(body.len());
         let mut fields = Vec::new();
-        let mut arrays: Vec<(u8, Kind)> = Vec::new();
+
         let mut bindings = Vec::new();
         let mut sink = None;
-        let (mut roots, mut writes) = (0u16, 0u16);
+        let mut writes = 0u16;
         let (mut tested, mut counted, mut special) = (false, false, false);
         let mut return_end = 0;
         for (pos, f) in body.iter().enumerate() {
@@ -706,6 +721,7 @@ impl Plan {
             fields,
             guard,
             math,
+            text,
             sink,
             width,
             arrays,
@@ -918,7 +934,7 @@ impl NumberCode {
         let stats = LoopStats {
             region_compilations: 1,
             number_compilations: 1,
-            inlined_calls: if plan.math.is_some() {
+            inlined_calls: if plan.math.is_some() || plan.text.is_some() {
                 input.summary.calls
             } else {
                 u32::from(plan.guard.is_some())
@@ -1016,13 +1032,15 @@ impl NumberCode {
             };
             self.run_views(ctx, frame, view_index + 1)
         };
-        if matches!(view_kind, Kind::Latin1 | Kind::Utf16) {
+        if matches!(view_kind, Kind::Latin1 | Kind::Utf16)
+            || (view_index == 0 && self.plan.text.is_some())
+        {
             let text = base.as_string()?;
             return match (view_kind, text.variant()) {
-                (Kind::Latin1, boa_string::JsStrVariant::Latin1(bytes)) => {
+                (Kind::Latin1 | Kind::U8, boa_string::JsStrVariant::Latin1(bytes)) => {
                     run(bytes.as_ptr(), bytes.len())
                 }
-                (Kind::Utf16, boa_string::JsStrVariant::Utf16(units)) => {
+                (Kind::Utf16 | Kind::U16, boa_string::JsStrVariant::Utf16(units)) => {
                     run(units.as_ptr().cast(), units.len())
                 }
                 _ => None,
@@ -1074,6 +1092,9 @@ impl NumberCode {
 
     fn run_batch(&self, ctx: &Context, limit: i32) -> Option<BatchResult> {
         let p = &self.plan;
+        if let Some(method) = p.text {
+            method.check(ctx)?;
+        }
         if let Some(math) = &p.math {
             math.check(ctx)?;
         }
@@ -1163,7 +1184,9 @@ impl NumberCode {
                 crate::js_string!([f.values[i] as u16].as_slice()).into()
             } else if f.tags[i] == BOOLEAN {
                 JsValue::from(f.values[i] != 0.)
-            } else if let Some(object) = math::restore(ctx, f.tags[i]) {
+            } else if let Some(object) =
+                math::restore(ctx, f.tags[i]).or_else(|| text::Method::restore(ctx, f.tags[i]))
+            {
                 object.into()
             } else if f.tags[i] as usize > N {
                 let view = f.tags[i] as usize - N - 1;

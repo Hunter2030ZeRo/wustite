@@ -1609,3 +1609,53 @@ fn phase_measurements_count_installed_images_once() {
         assert_eq!(s.installs, stats(&f).installs);
     }
 }
+
+#[test]
+fn string_methods_guard_intrinsics_and_restore_out_of_range() {
+    for body in [
+        "n+=s.charCodeAt(i)",
+        "if(s.charAt(i)==='x')n++",
+        "if(s.substring(i,i+1)==='x')n++",
+    ] {
+        for arg in ["'ax'.repeat(2048)", "'가😀x'.repeat(1024)"] {
+            let src =
+                format!("(function(s){{let n=0;for(let i=0;i<s.length;i++){{{body}}}return n}})");
+            let st = differential_number(&src, arg);
+            assert!(st.number_iterations > 7500, "{body} {st:?}");
+        }
+    }
+    let ctx = &mut Context::default();
+    let f = function(
+        ctx,
+        "(function(s){let n=0;for(let i=0;i<s.length;i++)n+=s.charCodeAt(i);return n})",
+    );
+    let arg = ctx.eval(Source::from_bytes("'a'.repeat(2048)")).unwrap();
+    assert_eq!(call(ctx, &f, arg.clone()), 97. * 2048.);
+    ctx.eval(Source::from_bytes("let hits=0;Object.defineProperty(String.prototype,'charCodeAt',{get(){hits++;return ()=>2}})")).unwrap();
+    assert_eq!(call(ctx, &f, arg), 4096.);
+    assert_eq!(
+        ctx.eval(Source::from_bytes("hits")).unwrap().as_i32(),
+        Some(2048)
+    );
+}
+
+#[test]
+fn string_method_boundaries_and_concat_conversion_order() {
+    let ctx = &mut Context::default();
+    let f = function(
+        ctx,
+        "(function(s){let n=0;for(let i=0;i<2048;i++)n+=s.charCodeAt(i);return n})",
+    );
+    let data = ctx.eval(Source::from_bytes("'x'.repeat(1024)")).unwrap();
+    assert!(call(ctx, &f, data).is_nan());
+    let v = ctx
+        .eval(Source::from_bytes(
+            r"
+ let order='';
+ let a={toString(){order+='a';return '가'}},b={toString(){order+='b';return '😀'}};
+ 'x'.concat(a,b)==='x가😀' && order==='ab' && 'x'.concat('가','😀','')==='x가😀'
+ ",
+        ))
+        .unwrap();
+    assert_eq!(v.as_boolean(), Some(true));
+}

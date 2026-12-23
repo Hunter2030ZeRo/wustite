@@ -95,8 +95,30 @@ impl IntrinsicObject for String {
             .static_method(Self::raw, js_string!("raw"), 1)
             .static_method(Self::from_char_code, js_string!("fromCharCode"), 1)
             .static_method(Self::from_code_point, js_string!("fromCodePoint"), 1)
-            .method(Self::char_at, js_string!("charAt"), 1)
-            .method(Self::char_code_at, js_string!("charCodeAt"), 1)
+            .property(
+                js_string!("charAt"),
+                BuiltInBuilder::callable_with_object(
+                    realm,
+                    realm.intrinsics().objects().string_char_at().into(),
+                    Self::char_at,
+                )
+                .name(js_string!("charAt"))
+                .length(1)
+                .build(),
+                Attribute::WRITABLE | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
+            )
+            .property(
+                js_string!("charCodeAt"),
+                BuiltInBuilder::callable_with_object(
+                    realm,
+                    realm.intrinsics().objects().string_char_code_at().into(),
+                    Self::char_code_at,
+                )
+                .name(js_string!("charCodeAt"))
+                .length(1)
+                .build(),
+                Attribute::WRITABLE | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
+            )
             .method(Self::code_point_at, js_string!("codePointAt"), 1)
             .method(Self::to_string, js_string!("toString"), 0)
             .method(Self::concat, js_string!("concat"), 1)
@@ -127,7 +149,18 @@ impl IntrinsicObject for String {
                 js_string!("toLocaleUpperCase"),
                 0,
             )
-            .method(Self::substring, js_string!("substring"), 2)
+            .property(
+                js_string!("substring"),
+                BuiltInBuilder::callable_with_object(
+                    realm,
+                    realm.intrinsics().objects().string_substring().into(),
+                    Self::substring,
+                )
+                .name(js_string!("substring"))
+                .length(2)
+                .build(),
+                Attribute::WRITABLE | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
+            )
             .method(Self::split, js_string!("split"), 2)
             .method(Self::value_of, js_string!("valueOf"), 0)
             .method(Self::match_all, js_string!("matchAll"), 1)
@@ -654,6 +687,14 @@ impl String {
 
         // 2. Let S be ? ToString(O).
         let mut string = this.to_string(context)?;
+        // Pack primitive fragments in one allocation. Conversions that
+        // can run JS keep their original left-to-right evaluation order.
+        if args.len() >= 2 && args.iter().all(JsValue::is_string) {
+            let mut parts = Vec::with_capacity(args.len() + 1);
+            parts.push(string);
+            parts.extend(args.iter().filter_map(JsValue::as_string));
+            return Ok(JsString::from(parts.as_slice()).into());
+        }
 
         // 3. Let R be S.
         // 4. For each element next of args, do

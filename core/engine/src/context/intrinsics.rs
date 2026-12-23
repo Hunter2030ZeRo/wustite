@@ -1088,6 +1088,9 @@ pub struct IntrinsicObjects {
     /// [`%Math%`](https://tc39.es/ecma262/#sec-math)
     math: JsObject,
     // Keep the original functions alive even after JS replaces Math methods.
+    string_char_at: JsFunction,
+    string_char_code_at: JsFunction,
+    string_substring: JsFunction,
     math_abs: JsFunction,
     math_sqrt: JsFunction,
     math_floor: JsFunction,
@@ -1179,6 +1182,9 @@ impl IntrinsicObjects {
         Some(Self {
             reflect: JsObject::with_null_proto(),
             math: JsObject::with_null_proto(),
+            string_char_at: JsFunction::empty_intrinsic_function(false),
+            string_char_code_at: JsFunction::empty_intrinsic_function(false),
+            string_substring: JsFunction::empty_intrinsic_function(false),
             math_abs: JsFunction::empty_intrinsic_function(false),
             math_sqrt: JsFunction::empty_intrinsic_function(false),
             math_floor: JsFunction::empty_intrinsic_function(false),
@@ -1223,6 +1229,18 @@ impl IntrinsicObjects {
     #[must_use]
     pub fn throw_type_error(&self) -> JsFunction {
         self.throw_type_error.clone()
+    }
+
+    pub(crate) fn string_char_at(&self) -> JsFunction {
+        self.string_char_at.clone()
+    }
+
+    pub(crate) fn string_char_code_at(&self) -> JsFunction {
+        self.string_char_code_at.clone()
+    }
+
+    pub(crate) fn string_substring(&self) -> JsFunction {
+        self.string_substring.clone()
     }
 
     pub(crate) fn math_abs(&self) -> JsFunction {
