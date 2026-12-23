@@ -14,12 +14,16 @@ use {crate::vm::jit::structure_map::Maps, std::rc::Rc};
 pub(in crate::vm::jit::compiler) enum Key {
     Caller(O),
     Callee(u32),
+    Dynamic(u32),
 }
 impl Key {
     pub(super) fn resolve(self, ctx: &Context, guard: Option<&Guard>) -> Option<PropertyKey> {
         let name = match self {
             Self::Caller(O::Named(i) | O::Length(i)) => {
                 &ctx.vm.frame().code_block.ic.get(i as usize)?.name
+            }
+            Self::Dynamic(reg) => {
+                return Some(ctx.vm.get_register(reg as usize).as_string()?.into());
             }
             Self::Callee(i) => guard?.names.get(i as usize)?,
             Self::Caller(_) => return None,
@@ -35,7 +39,14 @@ pub(super) fn project<const C: usize>(
     rows: &[JsValue],
     keys: &[PropertyKey; C],
 ) -> Option<[Vec<f64>; C]> {
-    let mut slots = [(0usize, [0u32; C]); crate::vm::inline_cache::PIC_CAPACITY];
+    // A shared shape fixes the prototype. No JS runs in this scan, so an
+    // inherited number can be reused until the borrowed batch ends.
+    #[derive(Clone, Copy)]
+    enum Slot {
+        Own(u32),
+        Inherited(f64),
+    }
+    let mut slots = [(0usize, [Slot::Own(0); C]); crate::vm::inline_cache::PIC_CAPACITY];
     let mut used = 0;
     let mut replace = 0;
     let mut values = std::array::from_fn::<_, C, _>(|_| Vec::with_capacity(rows.len()));
@@ -50,13 +61,15 @@ pub(super) fn project<const C: usize>(
                 .iter()
                 .find_map(|&(shape, indices)| (id == shape).then_some(indices));
             let indices = cached.or_else(|| {
-                let mut indices = [0; C];
+                let mut indices = [Slot::Own(0); C];
                 for (index, key) in indices.iter_mut().zip(keys) {
-                    let slot = shape.lookup(key)?;
-                    if slot.attributes.is_accessor_descriptor() {
-                        return None;
-                    }
-                    *index = slot.index;
+                    *index = match shape.lookup(key) {
+                        Some(slot) if !slot.attributes.is_accessor_descriptor() => {
+                            Slot::Own(slot.index)
+                        }
+                        Some(_) => return None,
+                        None => Slot::Inherited(field(row, key)?),
+                    };
                 }
                 if shape.is_shared() {
                     slots[replace] = (id, indices);
@@ -68,7 +81,10 @@ pub(super) fn project<const C: usize>(
             if let Some(indices) = indices {
                 let storage = &obj.properties().storage;
                 for (column, index) in values.iter_mut().zip(indices) {
-                    column.push(storage.get(index as usize)?.as_number()?);
+                    column.push(match index {
+                        Slot::Own(i) => storage.get(i as usize)?.as_number()?,
+                        Slot::Inherited(n) => n,
+                    });
                 }
                 continue;
             }

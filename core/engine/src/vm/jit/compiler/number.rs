@@ -462,6 +462,52 @@ impl Plan {
                         match op.kind {
                             O::Named(_) | O::Length(_) | O::Element => {
                                 special = true;
+                                // rows[i][key] or obj[key]. Only accept a direct
+                                // copy from a loop-invariant primitive string.
+                                if op.kind == O::Element
+                                    && let Some(key) =
+                                        op.rhs.and_then(|v| v.value).and_then(|v| map.value(v))
+                                    && let V::Move(source) = key.origin
+                                    && pos > 0
+                                    && key.pc == facts[pos - 1].pc
+                                    && ctx?.vm.get_register(source.register as usize).is_string()
+                                {
+                                    let key_slot = slot(source.register)?;
+                                    roots |= 1 << key_slot;
+                                    let dynamic = Key::Dynamic(source.register);
+                                    if let [.., Inst::Index(row, view, _), Inst::Move(_, _)] =
+                                        ops.as_slice()
+                                        && *row == lhs
+                                        && op
+                                            .lhs
+                                            .value
+                                            .and_then(|v| map.value(v))
+                                            .is_some_and(|v| v.pc == facts[pos - 2].pc)
+                                        && !ops[..pos - 2]
+                                            .iter()
+                                            .any(|i| matches!(i,Inst::Index(_,v,_) if v==view))
+                                        && matches!(arrays[*view as usize].1, Kind::F64)
+                                    {
+                                        arrays[*view as usize].1 = Kind::Records(dynamic);
+                                        ops.push(Inst::Project(dst, lhs));
+                                        continue;
+                                    }
+                                    let receiver = map.value(op.lhs.value?)?;
+                                    let V::Move(base) = receiver.origin else {
+                                        return None;
+                                    };
+                                    if pos < 2
+                                        || receiver.pc != facts[pos - 2].pc
+                                        || fields.len() >= FIELDS
+                                    {
+                                        return None;
+                                    }
+                                    let root = slot(base.register)?;
+                                    roots |= 1 << root;
+                                    fields.push((root, dynamic));
+                                    ops.push(Inst::Field(dst, (fields.len() - 1) as u8));
+                                    continue;
+                                }
                                 // Fuse only a direct element -> field use in one
                                 // basic block. No branch may enter the second op.
                                 if matches!(op.kind, O::Named(_) | O::Length(_))
@@ -639,6 +685,10 @@ impl Plan {
             return None;
         }
         if let Some(target) = sink {
+            // A changing key could alias a transactional write on reentry.
+            if fields.iter().any(|(_, k)| matches!(k, Key::Dynamic(_))) {
+                return None;
+            }
             target.bind(ctx?, &regs, &mut ops, &fields, &mut arrays)?;
         }
         // Never treat an object alias as an IEEE value. Numeric writes

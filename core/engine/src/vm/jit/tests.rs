@@ -1659,3 +1659,37 @@ fn string_method_boundaries_and_concat_conversion_order() {
         .unwrap();
     assert_eq!(v.as_boolean(), Some(true));
 }
+
+#[test]
+fn dynamic_record_keys_refresh_prototype_and_preserve_accessors() {
+    let ctx = &mut Context::default();
+    let f = function(
+        ctx,
+        "function total(rows,k){let n=0;for(let i=0;i<rows.length;i++)n+=rows[i][k];return n} total",
+    );
+    let mut eval = |s: &str| {
+        ctx.eval(Source::from_bytes(s))
+            .unwrap()
+            .as_number()
+            .unwrap()
+    };
+    assert_eq!(
+        eval(
+            "let proto={x:2,y:4}, rows=Array.from({length:2048},(_,i)=>i%2?{x:1,y:2}:Object.create(proto));total(rows,'x')"
+        ),
+        3072.
+    );
+    assert!(stats(&f).number_iterations > 1900, "{:?}", stats(&f));
+    assert_eq!(eval("proto.y=5;total(rows,'y')"), 7168.);
+    assert_eq!(
+        eval(
+            "let calls=0;Object.defineProperty(proto,'y',{get(){calls++;return 3}});total(rows,'y')"
+        ),
+        5120.
+    );
+    assert_eq!(eval("calls"), 1024.);
+    assert_eq!(
+        eval("let keys=0;total(rows,{toString(){keys++;return 'x'}});keys"),
+        2048.
+    );
+}
