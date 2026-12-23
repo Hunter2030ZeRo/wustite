@@ -8,6 +8,7 @@ use super::super::{
     x64::{Image, Writer},
 };
 use std::mem::offset_of;
+mod words;
 
 // Keep the copy's tag effects and both guards. On a guard failure the VM
 // discards this iteration. No branch may enter at the consumer.
@@ -145,7 +146,9 @@ pub(in crate::vm::jit::compiler) fn compile(kernel: Kernel<'_>) -> Option<Image>
         w.scalar(0x10, r, offset_of!(Frame, property));
     }
     w.literal(14, 1f64.to_bits());
+    let mut words = words::Words::default();
     for constant in constants {
+        words.record(constant);
         match constant {
             Inst::Set(d, bits) => w.literal(d, bits),
             Inst::Field(d, f) => w.scalar(0x10, d, offset_of!(Frame, fields) + 8 * f as usize),
@@ -158,6 +161,9 @@ pub(in crate::vm::jit::compiler) fn compile(kernel: Kernel<'_>) -> Option<Image>
         labels.push(w.0.len());
         let check = checks[i];
         w.check_tags(op, check, &mut fail);
+        if entries & (1 << i) != 0 {
+            words.join(kernel.width);
+        }
         match op {
             Inst::Nop | Inst::Intrinsic(..) | Inst::NumberLiteral(..) | Inst::TypeOfNumber(..) => {}
             Inst::Exit => fail.push(w.jump()),
@@ -247,14 +253,17 @@ pub(in crate::vm::jit::compiler) fn compile(kernel: Kernel<'_>) -> Option<Image>
                     w.store_element(format, r, base, &mut fail)?;
                 }
             }
-            Inst::Word(kind, d, src, imm) => w.word_immediate(kind, d, src, imm, &mut fail)?,
+            Inst::Word(..) => words.emit(&mut w, op, &mut fail)?,
             Inst::Rem(d, key, n) if indices.modulo & (1 << i) != 0 => {
                 Indices::remainder(&mut w, d, key, n, &mut fail);
             }
             Inst::Rem(d, key, n) => w.positive_remainder(d, key, n, &mut fail),
             Inst::Math(O::Rem, d, a, b) => w.remainder(d, a, b, &mut fail),
-            Inst::Math(kind, d, a, b) if kind.is_numeric_transform() => {
+            Inst::Math(kind @ (O::Pos | O::Neg), d, a, b) => {
                 w.transform(kind, d, a, b, &mut fail)?;
+            }
+            Inst::Math(kind, ..) if kind.is_numeric_transform() => {
+                words.emit(&mut w, op, &mut fail)?;
             }
             Inst::Math(kind, d, a, b) => {
                 let (opcode, rhs) = match kind {
@@ -268,6 +277,15 @@ pub(in crate::vm::jit::compiler) fn compile(kernel: Kernel<'_>) -> Option<Image>
                 };
                 w.scalar_binary(opcode, d, a, rhs);
             }
+        }
+        match op {
+            Inst::Word(..) => {}
+            Inst::Math(k, ..) if k.is_numeric_transform() && !matches!(k, O::Pos | O::Neg) => {}
+            // A skipped move does not actually transfer the XMM bits.
+            Inst::Move(d, s) if kernel.roots & (1 << s) != 0 || folded & (1 << i) != 0 => {
+                words.forget(d);
+            }
+            _ => words.record(op),
         }
         if let Some(tag) = check.tag {
             w.number_tag(op.destination()?, tag);
@@ -414,6 +432,35 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn word_aliases_overwrites_and_joins_match_checked_execution() {
+        let ops = [
+            STEP,
+            END,
+            Inst::Set(2, (-4_294_967_313.75f64).to_bits()),
+            Inst::Math(O::UnsignedShiftRight, 3, 2, 0),
+            Inst::Move(4, 3),
+            Inst::CopyPrimitive(5, 0),
+            Inst::Word(O::BitAnd, 6, 4, 255),
+            Inst::Math(O::BitXor, 6, 2, 6),
+            Inst::Math(O::ShiftLeft, 5, 6, 5),
+            Inst::Math(O::ShiftRight, 3, 5, 5),
+            Inst::Unless(0, 3, false, 13),
+            Inst::Math(O::BitOr, 6, 0, 3),
+            Inst::Set(2, 73f64.to_bits()),
+            Inst::Math(O::BitXor, 4, 2, 3),
+            Inst::Math(O::Add, 7, 7, 4),
+            Inst::Math(O::Inc, 3, 3, 3),
+            Inst::Math(O::BitAnd, 6, 4, 3),
+        ];
+        compare(&ops, &[], |_| {});
+        for bad in [f64::INFINITY, f64::NAN, i64::MIN as f64, 1e100] {
+            let mut invalid = ops;
+            invalid[2] = Inst::Set(2, bad.to_bits());
+            compare(&invalid, &[], |_| {});
         }
     }
 

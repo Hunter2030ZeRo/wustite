@@ -86,6 +86,12 @@ views. See the [simple-statistics workload](jit-library.md) for examples.
   Proven constant bitwise operands use immediates. Closed signed-word
   recurrences can use a guarded [integer prefix](jit-codegen.md) before
   the ordinary checked iteration.
+  Graviton also tracks which Number slots already have converted low words
+  in EAX and R8D along a straight-line path. Copies can share the result.
+  Writes, clobbering operations and control-flow joins invalidate the
+  affected facts. Tags remain checked and XMM slots stay current for polls.
+  A cached word is never proof that the original Number was integral or
+  that it was a valid array index.
 - For a stable receiver, resolve numeric data properties anew before each
   batch. Follow at most 16 prototype links through ordinary objects or
   arrays. Stop on accessors, exotic receivers or a missing property.

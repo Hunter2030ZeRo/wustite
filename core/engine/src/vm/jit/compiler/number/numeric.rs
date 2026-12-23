@@ -34,6 +34,15 @@ impl Writer {
         fail: &mut Vec<usize>,
     ) -> Option<()> {
         self.truncate_word(0, src, fail);
+        self.word_immediate_eax(kind, dst, imm)
+    }
+
+    pub(in crate::vm::jit::compiler) fn word_immediate_eax(
+        &mut self,
+        kind: O,
+        dst: u8,
+        imm: i32,
+    ) -> Option<()> {
         match kind {
             O::BitAnd | O::BitOr | O::BitXor => {
                 self.0.push(match kind {
@@ -90,11 +99,32 @@ impl Writer {
             return Some(());
         }
         self.truncate_word(0, a, fail);
+        let rhs = match kind {
+            O::BitOr | O::BitXor | O::BitAnd => {
+                self.truncate_word(2, b, fail);
+                2
+            }
+            O::ShiftLeft | O::ShiftRight | O::UnsignedShiftRight if a != b => {
+                self.truncate_word(8, b, fail);
+                8
+            }
+            _ => 0,
+        };
+        self.word_registers(kind, dst, rhs)
+    }
+
+    // EAX holds the checked left operand and receives the result. A shift
+    // without BMI2 also clobbers R8D to preserve the live batch counter.
+    pub(in crate::vm::jit::compiler) fn word_registers(
+        &mut self,
+        kind: O,
+        dst: u8,
+        rhs: u8,
+    ) -> Option<()> {
         match kind {
             O::ToInt32 => {}
             O::BitNot => self.0.extend([0xf7, 0xd0]),
             O::BitOr | O::BitXor | O::BitAnd => {
-                self.truncate_word(2, b, fail);
                 self.rr(
                     match kind {
                         O::BitOr => 0x09,
@@ -102,19 +132,12 @@ impl Writer {
                         _ => 0x21,
                     },
                     0,
-                    2,
+                    rhs,
                 );
             }
             O::ShiftLeft | O::ShiftRight | O::UnsignedShiftRight => {
-                // A self-shift needs only one checked ToUint32 conversion.
-                let count = if a == b {
-                    0
-                } else {
-                    self.truncate_word(8, b, fail);
-                    8
-                };
-                if !self.bmi_shift(kind, 0, 0, count) {
-                    self.mov(8, count);
+                if !self.bmi_shift(kind, 0, 0, rhs) {
+                    self.mov(8, rhs);
                     // CL supplies the low five bits. Preserve the batch count in R8D.
                     self.rr(0x87, 1, 8);
                     self.0.extend([
