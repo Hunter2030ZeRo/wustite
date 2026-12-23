@@ -7,8 +7,9 @@ moves invariant arithmetic ahead of counted loops and specializes dense
 callback kernels. Only an installed Inferno image can run natively during
 [AOT execution](inferno-aot.md). Code without an image interprets.
 
-See the [original cycle profiles](jit-codegen-profile.md) and the
-[follow-up measurements of shifts, array results and executable size](jit-shift-publication.md).
+Measurements cover the [original cycle profiles](jit-codegen-profile.md),
+[shifts, array results and executable size](jit-shift-publication.md),
+and [Graviton word reuse and dense callback memory](jit-register-buffer-reuse.md).
 
 ## x86-64 instruction selection
 

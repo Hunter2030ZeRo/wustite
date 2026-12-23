@@ -26,6 +26,14 @@ LOOPS = {
     "mod3": "s+=a[i%3]",
     "char": "s+=a.charCodeAt(i%5)",
 }
+WORDS = {
+    "chain": "s+=((i^13)<<3)&255",
+    "rhs": "s+=(i^n)+(i&n)+(i|n)",
+    "shift_xor": "s+=((i<<i)^(7>>>i))&65535",
+    "reverse": "s+=(n & (i << 3)) | 1",
+    "join": "s+=(i<100?(i<<i):(i>>>3))^n",
+    "shift_mask": "s+=((i>>>1) | (i<<1)) & 65535",
+}
 EVENTS = (
     "cycles",
     "instructions",
@@ -47,7 +55,7 @@ def source(name):
         "(function(n){"
         + setup
         + "let s=0;for(let i=0;i<n;i++)"
-        + LOOPS[name]
+        + (WORDS[name] if name in WORDS else LOOPS[name])
         + ";return s})"
     )
 
@@ -86,10 +94,25 @@ def measure(args, root):
     os.sched_setaffinity(0, {args.cpu})
     os.environ.pop("WUSTITE_X64_BASELINE", None)
     out = csv.writer(sys.stdout, lineterminator="\n")
-    out.writerow(
-        ["case", "tier", "round", "n", "result", "native", "call_ns", "jit_ns", *EVENTS]
-    )
-    for name in LOOPS:
+    header = [
+        "case",
+        "tier",
+        "round",
+        "n",
+        "result",
+        "native",
+        "call_ns",
+        "jit_ns",
+        *EVENTS,
+    ]
+    versions = [(args.binary, [])]
+    cases = LOOPS
+    if args.compare_words:
+        header.append("version")
+        versions = [(args.binary, ["before"]), (args.compare_words, ["after"])]
+        cases = ["shifts", *WORDS, "bits", "mask"]
+    out.writerow(header)
+    for name in cases:
         path = root / f"{name}.js"
         path.write_text(source(name), encoding="utf-8")
         ref = run(args.binary, "interpret", path, SIZES[0], TIERS[0])["result"]
@@ -100,12 +123,16 @@ def measure(args, root):
             ]
         for r in range(args.rounds):
             start = r % len(TIERS)
-            for tier in TIERS[start:] + TIERS[:start]:
-                for size in SIZES[:: 1 if r % 2 else -1]:
-                    row = count(args.binary, path, tier, size, args.pmu)
-                    if results.setdefault(size, row[0]) != row[0]:
-                        raise ValueError(f"Result mismatch: {name} {tier} {size}")
-                    out.writerow([name, tier, r + 1, size, *row])
+            tiers = (
+                ["graviton"] if args.compare_words else TIERS[start:] + TIERS[:start]
+            )
+            for binary, version in versions[:: -1 if r % 2 else 1]:
+                for tier in tiers:
+                    for size in SIZES[:: 1 if r % 2 else -1]:
+                        row = count(binary, path, tier, size, args.pmu)
+                        if results.setdefault(size, row[0]) != row[0]:
+                            raise ValueError(f"Result mismatch: {name} {tier} {size}")
+                        out.writerow([name, tier, r + 1, size, *row, *version])
             sys.stdout.flush()
 
 
@@ -113,26 +140,36 @@ def summarize(path):
     pairs = defaultdict(dict)
     values = defaultdict(list)
     with path.open() as f:
-        for row in csv.DictReader(f):
-            key = row["case"], row["tier"], row["round"]
-            pairs[key][int(row["n"])] = row
-    for (name, tier, _), pair in pairs.items():
+        rows = csv.DictReader(f)
+        columns = ["case", "tier"]
+        if "version" in (rows.fieldnames or []):
+            columns.append("version")
+        for row in rows:
+            key = tuple(row[col] for col in columns)
+            pairs[key, row["round"]][int(row["n"])] = row
+    for (key, _), pair in pairs.items():
         small, large = (pair[n] for n in SIZES)
         delta = SIZES[1] - SIZES[0]
-        values[name, tier].append(
+        values[key].append(
             [(int(large[k]) - int(small[k])) / delta for k in ("call_ns", *EVENTS)]
         )
     out = csv.writer(sys.stdout, lineterminator="\n")
-    out.writerow(["case", "tier", "pairs", "ns", *EVENTS])
-    for (name, tier), samples in values.items():
+    out.writerow([*columns, "pairs", "ns", *EVENTS])
+    for key, samples in values.items():
         out.writerow(
-            [name, tier, len(samples), *(round(median(v), 6) for v in zip(*samples))]
+            [*key, len(samples), *(round(median(v), 6) for v in zip(*samples))]
         )
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path, nargs="?")
+    parser.add_argument(
+        "--compare-words",
+        type=Path,
+        metavar="AFTER",
+        help="alternate the two builds on Graviton word loops",
+    )
     parser.add_argument("--summarize", type=Path, metavar="CSV")
     parser.add_argument(
         "--verify-long", action="store_true", help="also interpret the larger input"
