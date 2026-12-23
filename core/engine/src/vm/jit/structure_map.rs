@@ -7,6 +7,8 @@ mod builder;
 pub(crate) mod local;
 pub(crate) use local::Maps;
 mod facts;
+mod integer;
+pub use integer::Int32Range;
 #[cfg(test)]
 mod tests;
 mod verify;

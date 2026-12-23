@@ -95,6 +95,11 @@ impl StructureMap {
             if v.register >= self.register_count {
                 return Err("invalid output register");
             }
+            if v.int32.is_some() != (v.ty == super::Fact::Proven(super::SlotType::Int32))
+                || v.int32.is_some_and(|r| r.min > r.max)
+            {
+                return Err("inconsistent integer evidence");
+            }
             let id = ValueId(i as u32);
             let f = self.instruction_fact(v.pc).ok_or("definition PC")?;
             if let ValueOrigin::Operation(op) = v.origin {

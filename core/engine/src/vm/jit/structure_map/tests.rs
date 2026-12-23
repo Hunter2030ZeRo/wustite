@@ -87,7 +87,8 @@ fn block_local_proofs_stop_at_joins_and_calls() {
     b.emit_return();
     let map = StructureMapBuilder::default().finish(&b.into_bytecode(), 3, &[]);
     assert_eq!(map.values()[1].ty, Fact::Proven(SlotType::Int32));
-    assert_eq!(map.values()[2].ty, Fact::Guardable(SlotType::Int32));
+    assert_eq!(map.values()[2].ty, Fact::Proven(SlotType::Int32));
+    assert_eq!(map.values()[2].int32.unwrap().singleton(), Some(2));
     assert_eq!(map.operation_sites()[0].lhs.value, Some(ValueId(0)));
     assert_eq!(
         map.operation_sites()[0].rhs.unwrap().value,
@@ -95,6 +96,8 @@ fn block_local_proofs_stop_at_joins_and_calls() {
     );
     assert_eq!(map.values()[4].ty, Fact::Unknown);
     assert_eq!(map.values()[6].ty, Fact::Unknown);
+    assert_eq!(map.values()[4].int32, None);
+    assert_eq!(map.values()[6].int32, None);
 }
 
 #[test]
@@ -218,4 +221,42 @@ fn ternary_calls_preserve_push_sites() {
     assert_eq!(facts[c.result_at - 1].action, Action::CallThree);
     let m = compile("(function(f,n){let s=0;for(let i=0;i<n;i++)s+=f(i,i,i,i);return s;})");
     assert!(m.leaf_call(RegionId(0)).is_none());
+}
+
+#[test]
+fn integer_evidence_is_definition_local_and_preserves_js_boundaries() {
+    let mut b = BytecodeEmitter::new();
+    let r = RegisterOperand::new;
+    b.emit_store_int32(r(1), 7);
+    b.emit_bit_and(r(2), r(0), r(1));
+    b.emit_move(r(3), r(2));
+    b.emit_add(r(2), r(3), r(1));
+    b.emit_store_int32(r(1), i32::MAX);
+    b.emit_add(r(2), r(1), r(2)); // overflow
+    b.emit_store_double(r(1), -0.0);
+    b.emit_store_double(r(1), 1.25);
+    b.emit_store_double(r(1), 42.);
+    b.emit_store_zero(r(2));
+    b.emit_neg(r(2));
+    b.emit_store_int32(r(1), -1);
+    b.emit_store_zero(r(2));
+    b.emit_mul(r(3), r(1), r(2)); // -0
+    b.emit_unsigned_shift_right(r(3), r(1), r(2)); // u32::MAX
+    b.emit_store_one(r(2));
+    b.emit_unsigned_shift_right(r(3), r(0), r(2));
+    b.emit_bit_and(r(3), r(0), r(4)); // could be BigInt
+    b.emit_to_int32(r(0), r(0));
+    b.emit_return();
+    let map = StructureMapBuilder::default().finish(&b.into_bytecode(), 5, &[]);
+    let range = |i: usize| map.values()[i].int32.map(|r| (r.min, r.max));
+    assert_eq!(range(1), Some((0, 7)));
+    assert_eq!(range(2), Some((0, 7)));
+    assert_eq!(range(3), Some((7, 14)));
+    assert_eq!(range(8), Some((42, 42)));
+    assert_eq!(range(16), Some((0, i32::MAX)));
+    assert_eq!(range(18), Some((i32::MIN, i32::MAX)));
+    for i in [5, 6, 7, 10, 13, 14, 17] {
+        assert_eq!(range(i), None, "definition {i}");
+        assert_ne!(map.values()[i].ty, Fact::Proven(SlotType::Int32));
+    }
 }

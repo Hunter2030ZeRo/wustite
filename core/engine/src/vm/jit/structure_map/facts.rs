@@ -1,4 +1,4 @@
-use super::{OperationSiteId, ValueId};
+use super::{Int32Range, OperationSiteId, ValueId};
 use crate::vm::Instruction as I;
 
 /// A proven result is safe to use on normal completion. A guardable candidate
@@ -81,6 +81,8 @@ pub struct ValueFact {
     pub origin: ValueOrigin,
     /// Type evidence on normal completion.
     pub ty: Fact<SlotType>,
+    /// Proven bounds for this definition only. Guardable values have no bounds.
+    pub int32: Option<Int32Range>,
 }
 
 /// Tracked operation semantics, before specialization.
@@ -284,11 +286,17 @@ impl Facts {
         ty: Fact<SlotType>,
     ) -> ValueId {
         let id = ValueId(self.values.len() as u32);
+        let int32 = Int32Range::literal(origin);
         self.values.push(ValueFact {
             pc,
             register,
             origin,
-            ty,
+            ty: if int32.is_some() {
+                Fact::Proven(SlotType::Int32)
+            } else {
+                ty
+            },
+            int32,
         });
         id
     }
@@ -702,12 +710,14 @@ impl Facts {
                         floor = fact.pc;
                     } else if let ValueOrigin::Move(mut src) = self.values[id.0 as usize].origin {
                         src.value = read(src.register);
-                        let ty = src
-                            .value
-                            .map_or(Fact::Unknown, |v| self.values[v.0 as usize].ty);
+                        let (ty, int32) = src.value.map_or((Fact::Unknown, None), |v| {
+                            let def = &self.values[v.0 as usize];
+                            (def.ty, def.int32)
+                        });
                         let value = &mut self.values[id.0 as usize];
                         value.origin = ValueOrigin::Move(src);
                         value.ty = ty;
+                        value.int32 = int32;
                     }
                     Some(id)
                 }
@@ -716,6 +726,13 @@ impl Facts {
                     site.lhs.value = read(site.lhs.register);
                     if let Some(rhs) = &mut site.rhs {
                         rhs.value = read(rhs.register);
+                    }
+                    if let Some(out) = site.output
+                        && let Some(range) = Int32Range::result(site, &self.values)
+                    {
+                        let value = &mut self.values[out.0 as usize];
+                        value.ty = Fact::Proven(SlotType::Int32);
+                        value.int32 = Some(range);
                     }
                     // Inc/Dec can also replace the source with ToNumeric(src).
                     if matches!(site.kind, Operation::Inc | Operation::Dec) {
