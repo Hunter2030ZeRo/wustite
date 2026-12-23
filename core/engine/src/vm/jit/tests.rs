@@ -1584,3 +1584,28 @@ fn inline_ternary_callbacks_preserve_order_and_target() {
     );
     assert!(stats(&f).bailouts > 0);
 }
+
+#[cfg(feature = "jit-timing")]
+#[test]
+fn phase_measurements_count_installed_images_once() {
+    let ctx = &mut Context::default();
+    for src in [
+        COUNT,
+        "(function(n){let s=0;for(let i=0;i<n;i++)s+=0.25;return s;})",
+    ] {
+        let f = function(ctx, src);
+        call(ctx, &f, 400_000);
+        let s = stats(&f);
+        assert_eq!(
+            s.installs.iter().sum::<u32>(),
+            1 + s.tier_reuses.iter().sum::<u32>()
+        );
+        for i in 0..3 {
+            assert!(s.recycled[i] <= s.installs[i]);
+            let lowering = if i == 0 { s.plan_ns } else { 0 };
+            assert!(lowering + s.emit_ns[i] + s.install_ns[i] <= s.compile_ns[i]);
+        }
+        call(ctx, &f, 128);
+        assert_eq!(s.installs, stats(&f).installs);
+    }
+}

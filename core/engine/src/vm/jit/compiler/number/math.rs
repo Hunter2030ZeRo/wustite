@@ -4,23 +4,68 @@
 use super::{Action, Context, Input, Inst, O, V, inline::Target};
 use crate::{JsObject, js_string};
 
-const MATH: u8 = 250;
-const ABS: u8 = 251;
+const MATH: u8 = 245;
 const POW: u8 = 252;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(in crate::vm::jit::compiler) enum Unary {
+    Abs = 246,
+    Sqrt,
+    Floor,
+    Ceil,
+    Trunc,
+    Fround,
+}
+
+impl Unary {
+    const ALL: [Self; 6] = [
+        Self::Abs,
+        Self::Sqrt,
+        Self::Floor,
+        Self::Ceil,
+        Self::Trunc,
+        Self::Fround,
+    ];
+    fn name(self) -> crate::JsString {
+        match self {
+            Self::Abs => js_string!("abs"),
+            Self::Sqrt => js_string!("sqrt"),
+            Self::Floor => js_string!("floor"),
+            Self::Ceil => js_string!("ceil"),
+            Self::Trunc => js_string!("trunc"),
+            Self::Fround => js_string!("fround"),
+        }
+    }
+
+    fn supported(self) -> bool {
+        !matches!(self, Self::Floor | Self::Ceil | Self::Trunc)
+            || std::is_x86_feature_detected!("sse4.1")
+    }
+}
 
 pub(super) fn restore(ctx: &Context, tag: u8) -> Option<JsObject> {
     let objects = ctx.vm.frame().realm.intrinsics().objects();
     match tag {
         MATH => Some(objects.math()),
-        ABS => Some(objects.math_abs().into()),
         POW => Some(objects.math_pow().into()),
-        _ => None,
+        _ => Some(
+            match Unary::ALL.into_iter().find(|&op| op as u8 == tag)? {
+                Unary::Abs => objects.math_abs(),
+                Unary::Sqrt => objects.math_sqrt(),
+                Unary::Floor => objects.math_floor(),
+                Unary::Ceil => objects.math_ceil(),
+                Unary::Trunc => objects.math_trunc(),
+                Unary::Fround => objects.math_fround(),
+            }
+            .into(),
+        ),
     }
 }
 
 pub(super) struct Guard {
     binding: u32,
-    abs: bool,
+    unary: u8,
     square: bool,
 }
 
@@ -37,16 +82,17 @@ impl Guard {
             return None;
         }
         let math = object.try_borrow().ok()?;
-        for (needed, name, tag) in [
-            (self.abs, js_string!("abs"), ABS),
-            (self.square, js_string!("pow"), POW),
-        ] {
-            if needed {
-                let property = math.properties().get(&name.into())?;
-                if !JsObject::equals(&property.value()?.as_object()?, &restore(ctx, tag)?) {
-                    return None;
-                }
+        let check = |name: crate::JsString, tag| {
+            let property = math.properties().get(&name.into())?;
+            JsObject::equals(&property.value()?.as_object()?, &restore(ctx, tag)?).then_some(())
+        };
+        for op in Unary::ALL {
+            if self.unary & (1 << (op as u8 - MATH)) != 0 {
+                check(op.name(), op as u8)?;
             }
+        }
+        if self.square {
+            check(js_string!("pow"), POW)?;
         }
         Some(())
     }
@@ -60,7 +106,7 @@ struct Site {
     arg: u32,
     end: usize,
     dst: u32,
-    tag: u8,
+    unary: Option<Unary>,
 }
 
 pub(super) struct Calls {
@@ -77,9 +123,9 @@ impl Calls {
         let mut counted = false;
         let mut targets = Vec::new();
         for (i, f) in code.iter().enumerate() {
-            let tag = match f.action {
-                Action::CallOne if counted => ABS,
-                Action::CallTwo if counted => POW,
+            let square = match f.action {
+                Action::CallOne if counted => false,
+                Action::CallTwo if counted => true,
                 Action::Call | Action::CallOne | Action::CallTwo | Action::CallThree => {
                     return None;
                 }
@@ -110,7 +156,7 @@ impl Calls {
             };
             // Only the immediate exponent 2. Its temporary must not clobber
             // the result computed at the first argument push.
-            let first = if tag == POW {
+            let first = if square {
                 let Action::Define(id) = code[i.checked_sub(2)?].action else {
                     return None;
                 };
@@ -163,13 +209,20 @@ impl Calls {
             let O::Named(ic) = op.kind else { return None };
             let receiver = global.register;
             let method = map.value(op.output?)?.register;
-            let name = if tag == ABS {
-                js_string!("abs")
+            let name = &block.ic.get(ic as usize)?.name;
+            let unary = if square {
+                if *name != js_string!("pow") {
+                    return None;
+                }
+                None
             } else {
-                js_string!("pow")
+                Some(
+                    Unary::ALL
+                        .into_iter()
+                        .find(|op| op.name() == *name && op.supported())?,
+                )
             };
-            if block.ic.get(ic as usize)?.name != name
-                || receiver == method
+            if receiver == method
                 || op.lhs.register != receiver
                 || code[start + 2].action != Action::Push(receiver)
                 || code[start + 3].action != Action::Push(method)
@@ -187,13 +240,16 @@ impl Calls {
                 arg,
                 end,
                 dst,
-                tag,
+                unary,
             });
         }
         let guard = Guard {
             binding: binding?,
-            abs: sites.iter().any(|s| s.tag == ABS),
-            square: sites.iter().any(|s| s.tag == POW),
+            unary: sites
+                .iter()
+                .filter_map(|s| s.unary)
+                .fold(0, |mask, op| mask | (1 << (op as u8 - MATH))),
+            square: sites.iter().any(|s| s.unary.is_none()),
         };
         guard.check(ctx)?;
         Some(Self { sites, guard })
@@ -207,12 +263,15 @@ impl Calls {
         let mut ops = vec![None; len];
         for s in &self.sites {
             ops[s.start] = Some(Inst::Intrinsic(slot(s.receiver)?, MATH));
-            ops[s.start + 1] = Some(Inst::Intrinsic(slot(s.method)?, s.tag));
+            ops[s.start + 1] = Some(Inst::Intrinsic(
+                slot(s.method)?,
+                s.unary.map_or(POW, |op| op as u8),
+            ));
             ops[s.start + 2..s.start + 4].fill(Some(Inst::Nop));
             let dst = slot(s.dst)?;
             let arg = slot(s.arg)?;
-            ops[s.first] = Some(if s.tag == ABS {
-                Inst::Abs(dst, arg)
+            ops[s.first] = Some(if let Some(op) = s.unary {
+                Inst::Unary(op, dst, arg)
             } else {
                 ops[s.first + 2] = Some(Inst::Nop);
                 Inst::Math(O::Mul, dst, arg, arg)

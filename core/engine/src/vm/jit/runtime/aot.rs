@@ -46,7 +46,7 @@ pub struct InfernoAot {
 
 enum Scalar {
     Integer(Plan),
-    Number(NumberPlan),
+    Number(Box<NumberPlan>),
 }
 
 impl Scalar {
@@ -61,7 +61,9 @@ impl Scalar {
         if input.summary.barriers == 0 {
             return None;
         }
-        NumberPlan::read(block.register_count, input, None).map(Self::Number)
+        NumberPlan::read(block.register_count, input, None)
+            .map(Box::new)
+            .map(Self::Number)
     }
 
     // Scalar literals are embedded in the bytecode. Compare the whole block
@@ -205,7 +207,7 @@ impl InfernoAot {
             }
             Scalar::Number(plan) => {
                 *state.number.borrow_mut() =
-                    Some(Box::new(NumberCode::from_aot(plan, page, &counters)));
+                    Some(Box::new(NumberCode::from_aot(*plan, page, &counters)));
             }
         }
         state.checked_number.set(true);

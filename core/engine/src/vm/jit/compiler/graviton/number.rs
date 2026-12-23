@@ -3,7 +3,7 @@
 use super::super::{
     number::{
         Frame, Inst, Kernel, Kind, N, O,
-        optimize::{hoist, joins, reduce_checks},
+        optimize::{Indices, hoist, reduce_checks},
     },
     x64::{Image, Writer},
 };
@@ -32,86 +32,7 @@ fn fold_moves(ops: &mut [Inst], entries: u128, roots: u16) -> u128 {
     elided
 }
 
-// One forward scan over the unconditional prefix. A bit describes a use,
-// not a VM slot: later assignments cannot inherit the old index proof.
-#[derive(Default)]
-struct Indices {
-    direct: u128,
-    modulo: u128,
-    zero: u128,
-}
-
 impl Indices {
-    fn scan(k: Kernel<'_>) -> Self {
-        #[derive(Clone, Copy, PartialEq, Eq)]
-        enum Key {
-            Counter,
-            Wrapped,
-            Zero,
-        }
-        let mut result = Self::default();
-        let [Inst::Math(O::Inc, index, src, _), rest @ ..] = k.ops else {
-            return result;
-        };
-        if index != src
-            || *index as usize >= k.slots
-            || k.arrays.is_empty()
-            || rest.iter().any(|op| op.destination() == Some(*index))
-        {
-            return result;
-        }
-        // Each completed iteration executes this increment exactly once.
-        // A jump to the loop header inside the region invalidates that fact.
-        if k.ops.iter().enumerate().any(|(i, op)| match op {
-            Inst::Jump(t)
-            | Inst::Truth(_, _, t)
-            | Inst::Unless(_, _, _, t)
-            | Inst::UnlessUnits(_, _, _, t) => *t <= i,
-            _ => false,
-        }) {
-            return result;
-        }
-        let mut keys = [None; N];
-        keys[*index as usize] = Some(Key::Counter);
-        for (i, &op) in k.ops.iter().enumerate().skip(1) {
-            let bit = 1u128 << i;
-            let key = match op {
-                Inst::Unless(_, _, _, usize::MAX) | Inst::UnlessUnits(_, _, _, usize::MAX) => {
-                    continue;
-                }
-                Inst::Jump(_) | Inst::Truth(..) | Inst::Unless(..) | Inst::UnlessUnits(..) => break,
-                Inst::Move(_, s) | Inst::CopyPrimitive(_, s) if k.roots & (1 << s) == 0 => {
-                    keys[s as usize]
-                }
-                Inst::Set(_, 0) => Some(Key::Zero),
-                Inst::Rem(_, s, n)
-                    if n > 0
-                        && keys[s as usize] == Some(Key::Counter)
-                        && result.direct == 0
-                        && result.modulo == 0
-                        && k.arrays.len() <= 2 =>
-                {
-                    result.modulo |= bit;
-                    Some(Key::Wrapped)
-                }
-                Inst::Index(_, _, s) | Inst::StoreIndex(_, _, s) => {
-                    match keys[s as usize] {
-                        Some(Key::Counter) => result.direct |= bit,
-                        Some(Key::Wrapped) => result.modulo |= bit,
-                        Some(Key::Zero) => result.zero |= bit,
-                        _ => {}
-                    }
-                    None
-                }
-                _ => None,
-            };
-            if let Some(dst) = op.destination() {
-                keys[dst as usize] = key;
-            }
-        }
-        result
-    }
-
     fn start(&self, w: &mut Writer) {
         if (self.direct | self.modulo) != 0 {
             // Negative sentinel takes the checked path at the first actual
@@ -167,9 +88,9 @@ impl Indices {
 }
 
 pub(in crate::vm::jit::compiler) fn compile(kernel: Kernel<'_>) -> Option<Image> {
-    let indices = Indices::scan(kernel);
+    let indices = &kernel.facts.indices;
     let mut ops = kernel.ops.to_vec();
-    let entries = joins(&ops);
+    let entries = kernel.facts.joins;
     let checks = reduce_checks(kernel, &mut ops, entries);
     let constants = hoist(kernel.width, &mut ops);
     let folded = fold_moves(&mut ops, entries, kernel.roots);
@@ -258,7 +179,7 @@ pub(in crate::vm::jit::compiler) fn compile(kernel: Kernel<'_>) -> Option<Image>
             Inst::Set(d, 0) | Inst::Unit(d, 0) => w.xmm(0x66, 0x57, d, d),
             Inst::Set(d, bits) => w.literal(d, bits),
             Inst::Unit(d, v) => w.literal(d, f64::from(v).to_bits()),
-            Inst::Abs(d, s) => w.abs_number(d, s),
+            Inst::Unary(op, d, s) => w.unary_number(op, d, s),
             Inst::Not(d, s) => w.logical_not(d, s, s, &mut fail),
             Inst::Compare(kind, d, a, b) | Inst::CompareUnits(kind, d, a, b) => {
                 w.compare_numbers(kind, d, a, b)?;
@@ -381,6 +302,12 @@ mod tests {
             .map(|&op| Checks::new(op, 0, 255, arrays))
             .collect();
         let kernel = Kernel {
+            facts: &crate::vm::jit::compiler::number::optimize::LoopFacts::from_ops(
+                ops,
+                8,
+                0,
+                arrays.len(),
+            ),
             slots: 8,
             width: 8,
             roots: 0,
@@ -388,7 +315,7 @@ mod tests {
             ops,
             checks: &checks,
         };
-        verify(&Indices::scan(kernel));
+        verify(&kernel.facts.indices);
         let baseline = snakedance::number::compile(kernel)
             .unwrap()
             .install()
@@ -428,7 +355,7 @@ mod tests {
                         let mut after = Frame { ..before };
                         // SAFETY: Both images implement the private Number ABI.
                         // The two live slices cover the declared F64 and F32 views.
-                        let run = |page: &memmap2::Mmap, f: &mut Frame| unsafe {
+                        let run = |page: &[u8], f: &mut Frame| unsafe {
                             std::mem::transmute::<*const u8, unsafe extern "C" fn(*mut Frame) -> i32>(
                                 page.as_ptr(),
                             )(f)

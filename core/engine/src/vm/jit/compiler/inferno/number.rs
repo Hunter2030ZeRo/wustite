@@ -2,8 +2,8 @@
 mod reduction;
 use super::super::{
     number::{
-        Frame, Inst, Kernel, Kind, N, O, VIEWS, View,
-        optimize::{hoist, joins, reduce_checks},
+        Frame, Inst, Kernel, Kind, N, O, Unary, VIEWS, View,
+        optimize::{hoist, reduce_checks},
     },
     x64::{Image, Writer},
 };
@@ -13,7 +13,7 @@ const VIEW_BASE: [u8; VIEWS] = [9, 10, 11, 6];
 
 pub(in crate::vm::jit::compiler) fn compile(kernel: Kernel<'_>) -> Option<Image> {
     let prefix = reduction::prefix(kernel).unwrap_or_default();
-    let joins = joins(kernel.ops);
+    let joins = kernel.facts.joins;
     let mut ops = kernel.ops.to_vec();
     let checks = reduce_checks(kernel, &mut ops, joins);
     let prelude = hoist(kernel.width, &mut ops);
@@ -60,7 +60,7 @@ pub(in crate::vm::jit::compiler) fn compile(kernel: Kernel<'_>) -> Option<Image>
             }
             Inst::Rem(_, _, k) => (k as u32).is_power_of_two().then_some(d),
             Inst::Compare(..)
-            | Inst::Abs(..)
+            | Inst::Unary(..)
             | Inst::CompareNames(..)
             | Inst::CompareUnits(..)
             | Inst::Boolean(..)
@@ -94,12 +94,13 @@ enum Machine {
     Store(u8),
     Binary(u8, u8, u8),
     Transform(O, u8, u8, u8),
-    Abs(u8, u8),
+    Unary(Unary, u8, u8),
     Not(u8, u8, u8),
     Compare(O, u8, u8, u8),
     Remainder(u8, u8, u8),
     Modulo(u8, u8, i32),
     Index(u8),
+    ZeroIndex,
     Read(u8, u8),
     Write(u8, u8),
     Test(u8, u8, bool, usize),
@@ -159,7 +160,7 @@ fn select(k: Kernel<'_>, entries: u128, reuse_index: u128) -> Option<Vec<Machine
             Inst::Field(d, f) => out.push(M::Load(d, offset_of!(Frame, fields) + 8 * f as usize)),
             Inst::ReadBack(d) => out.push(M::Load(d, offset_of!(Frame, property))),
             Inst::StoreField(s) => out.push(M::Store(reg(s))),
-            Inst::Abs(d, s) => out.push(M::Abs(d, reg(s))),
+            Inst::Unary(op, d, s) => out.push(M::Unary(op, d, reg(s))),
             Inst::Not(d, s) => out.push(M::Not(d, s, reg(s))),
             Inst::Math(O::Rem, d, a, b) => out.push(M::Remainder(d, reg(a), reg(b))),
             Inst::Math(kind, d, a, b) if kind.is_numeric_transform() => {
@@ -194,12 +195,20 @@ fn select(k: Kernel<'_>, entries: u128, reuse_index: u128) -> Option<Vec<Machine
             Inst::Rem(d, key, n) => out.push(M::Modulo(d, reg(key), n)),
             Inst::Index(d, v, key) => {
                 if reuse_index & (1 << i) == 0 {
-                    out.push(M::Index(reg(key)));
+                    out.push(if k.facts.indices.zero & (1 << i) != 0 {
+                        M::ZeroIndex
+                    } else {
+                        M::Index(reg(key))
+                    });
                 }
                 out.push(M::Read(d, v));
             }
             Inst::StoreIndex(s, v, key) => {
-                out.push(M::Index(reg(key)));
+                out.push(if k.facts.indices.zero & (1 << i) != 0 {
+                    M::ZeroIndex
+                } else {
+                    M::Index(reg(key))
+                });
                 out.push(M::Write(reg(s), v));
             }
             Inst::Unless(a, b, eq, t) | Inst::UnlessUnits(a, b, eq, t) => {
@@ -298,11 +307,12 @@ fn emit(kernel: Kernel<'_>, prefix: &[u8], prelude: &[Inst], program: &[Machine]
             M::Store(s) => w.scalar(0x11, s, offset_of!(Frame, property)),
             M::Binary(op, d, b) => w.xmm(0xf2, op, d, b),
             M::Transform(op, d, a, b) => w.transform(op, d, a, b, &mut fail)?,
-            M::Abs(d, s) => w.abs_number(d, s),
+            M::Unary(op, d, s) => w.unary_number(op, d, s),
             M::Not(d, slot, s) => w.logical_not(d, slot, s, &mut fail),
             M::Compare(op, d, a, b) => w.compare_numbers(op, d, a, b)?,
             M::Remainder(d, a, b) => w.remainder(d, a, b, &mut fail),
             M::Modulo(d, key, n) => w.positive_remainder(d, key, n, &mut fail),
+            M::ZeroIndex => w.rr(0x31, 0, 0),
             M::Index(key) => w.exact_index(key, &mut fail),
             M::Read(d, v) => {
                 w.check_length(v, &mut fail);
@@ -386,6 +396,12 @@ fn four_views_use_distinct_bases_and_reconvert_after_byte_load() {
     ];
     let checks = ops.map(|op| Checks::new(op, 0, 0, &arrays));
     let kernel = Kernel {
+        facts: &crate::vm::jit::compiler::number::optimize::LoopFacts::from_ops(
+            &ops,
+            6,
+            0,
+            arrays.len(),
+        ),
         slots: 6,
         width: 6,
         roots: 0,

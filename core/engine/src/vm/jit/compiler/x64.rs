@@ -1,21 +1,16 @@
 //! Linux x86-64 `SysV`. Shared byte encoding, local relocations and W^X installation.
 use super::super::lowering::SLOTS;
-use memmap2::{Mmap, MmapMut};
+mod pages;
+pub(in crate::vm::jit) use pages::{Page, install_text};
 const _: () = assert!((SLOTS - 1) * 4 <= i8::MAX as usize);
 /// Complete position-independent `SysV` function. Entry is at byte zero.
 /// Producing an image requires neither executable memory nor a live VM.
 pub(super) struct Image(pub(super) Vec<u8>);
 
 impl Image {
-    pub(super) fn install(&self) -> Option<Mmap> {
+    pub(super) fn install(&self) -> Option<Page> {
         install_text(&self.0)
     }
-}
-
-pub(in crate::vm::jit) fn install_text(text: &[u8]) -> Option<Mmap> {
-    let mut page = MmapMut::map_anon(text.len()).ok()?;
-    page.copy_from_slice(text);
-    page.make_exec().ok()
 }
 
 #[derive(Default)]

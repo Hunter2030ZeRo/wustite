@@ -98,6 +98,8 @@ native-backtrace = []
 
 # Enable support for JIT compilation
 jit = ["jit-inferno"]
+# Optional per-phase JIT timings, kept off the normal compilation path.
+jit-timing = ["jit"]
 jit-graviton = ["snakedance"]
 jit-inferno = ["jit-graviton"]
 # Explicit ahead-of-time compilation and trusted local loading of scalar loops.

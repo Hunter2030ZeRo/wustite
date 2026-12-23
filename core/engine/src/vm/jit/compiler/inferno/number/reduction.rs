@@ -1,7 +1,7 @@
 //! Counted Number loops. The checked kernel runs the last iteration
 //! so every VM temporary and tag is materialized at the poll. Only the
 //! private property and scratch views can change before batch commit.
-use super::{Frame, Inst, Kernel, Kind, N, O, VIEW_BASE, View, Writer};
+use super::{Frame, Inst, Kernel, Kind, N, O, Unary, VIEW_BASE, View, Writer};
 use crate::vm::jit::compiler::number::typed_kind;
 use std::mem::offset_of;
 
@@ -19,7 +19,7 @@ enum Expr {
     First(u8),
     Field(u8),
     Constant(u64),
-    Abs(Id),
+    Unary(Unary, Id),
     Binary(O, Id, Id),
 }
 
@@ -111,9 +111,9 @@ impl Reduction {
         // actual bound against the live view length on every entry.
         // The frontend can increment in place or retain the old and new
         // values in two temporaries. Both forms must update the tested slot.
-        let (index, step) = match *kernel.ops {
-            [Inst::Math(O::Inc, dst, src, _), ..] if dst == src => (dst, 1),
-            [first, Inst::Math(O::Inc, inc, src, _), update, ..] => {
+        let (index, step) = match (kernel.facts.counter, kernel.ops) {
+            (Some(index), _) => (index, 1),
+            (None, &[first, Inst::Math(O::Inc, inc, src, _), update, ..]) => {
                 let (tmp, index) = copy(first)?;
                 if src != tmp || copy(update)? != (index, inc) || [tmp, inc].contains(&index) {
                     return None;
@@ -131,7 +131,8 @@ impl Reduction {
         let invariant = |slot: u8| {
             (slot as usize) < kernel.slots
                 && kernel.roots & (1 << slot) == 0
-                && !kernel.ops.iter().any(|op| op.destination() == Some(slot))
+                && kernel.facts.counter != Some(slot)
+                && kernel.facts.writes & (1 << slot) == 0
         };
         let (bound, header) = match kernel.ops[step..] {
             [
@@ -251,7 +252,11 @@ impl Reduction {
         }
         // XMM14 holds either the field accumulator or the absolute-value mask.
         if graph.nodes.contains(&Expr::Property) && graph.property.is_none()
-            || graph.property.is_some() && graph.nodes.iter().any(|n| matches!(n, Expr::Abs(_)))
+            || graph.property.is_some()
+                && graph
+                    .nodes
+                    .iter()
+                    .any(|n| matches!(n, Expr::Unary(Unary::Abs, _)))
         {
             return None;
         }
@@ -433,9 +438,9 @@ impl Reduction {
                 {
                     Value::Boolean(v)
                 }
-                Inst::Abs(_, s) => {
+                Inst::Unary(op, _, s) => {
                     let a = self.number(get(s))?;
-                    Value::Number(self.define(Expr::Abs(a)))
+                    Value::Number(self.define(Expr::Unary(op, a)))
                 }
                 Inst::Math(O::Pos, _, src, _) => Value::Number(self.number(get(src))?),
                 Inst::Math(kind @ (O::Inc | O::Dec), _, src, _) => {
@@ -539,7 +544,7 @@ impl Reduction {
                 | Expr::Induction
                 | Expr::Field(_)
                 | Expr::First(_) => {}
-                Expr::Abs(a) => last[a] = last[a].max(id),
+                Expr::Unary(_, a) => last[a] = last[a].max(id),
                 Expr::Binary(_, a, b) => {
                     last[a] = last[a].max(id);
                     last[b] = last[b].max(id);
@@ -667,10 +672,11 @@ impl Reduction {
                         }
                     }
                 }
-                Expr::Abs(src) => {
+                Expr::Unary(Unary::Abs, src) => {
                     w.copy_number(d, 14);
                     w.xmm(0x66, 0x55, d, regs[src]);
                 }
+                Expr::Unary(op, src) => w.unary_number(op, d, regs[src]),
                 Expr::Binary(op, a, b) => {
                     if d != regs[a] {
                         w.copy_number(d, regs[a]);
@@ -812,7 +818,11 @@ impl Reduction {
         }
         if self.nodes.contains(&Expr::Property) {
             w.scalar(0x10, 14, offset_of!(Frame, property));
-        } else if self.nodes.iter().any(|n| matches!(n, Expr::Abs(_))) {
+        } else if self
+            .nodes
+            .iter()
+            .any(|n| matches!(n, Expr::Unary(Unary::Abs, _)))
+        {
             w.literal(14, (-0.0f64).to_bits());
         }
         // EAX = previous i, exact and nonnegative. All failed guards
@@ -988,6 +998,12 @@ fn reduction_prefix_matches_checked_frame_at_exits_and_polls() {
     ];
     let checks = ops.map(|op| Checks::new(op, 0xe8, 255, &arrays));
     let kernel = Kernel {
+        facts: &crate::vm::jit::compiler::number::optimize::LoopFacts::from_ops(
+            &ops,
+            8,
+            0xe8,
+            arrays.len(),
+        ),
         slots: 8,
         width: 8,
         roots: 0xe8,
@@ -1047,7 +1063,7 @@ fn reduction_prefix_matches_checked_frame_at_exits_and_polls() {
                     let mut other = Frame { ..frame };
                     // SAFETY: Both images use the private Number ABI. The
                     // checked and optimized views borrow the same live data.
-                    let run = |page: &memmap2::Mmap, f: &mut Frame| unsafe {
+                    let run = |page: &[u8], f: &mut Frame| unsafe {
                         std::mem::transmute::<*const u8, unsafe extern "C" fn(*mut Frame) -> i32>(
                             page.as_ptr(),
                         )(f)
@@ -1085,6 +1101,12 @@ fn compact_loop_header_accepts_code_units_and_initialized_inline_slots() {
             .map(|&op| Checks::new(op, 8, 31, &arrays))
             .collect();
         prefix(Kernel {
+            facts: &crate::vm::jit::compiler::number::optimize::LoopFacts::from_ops(
+                &ops,
+                5,
+                8,
+                arrays.len(),
+            ),
             slots: 5,
             width: 6,
             roots: 8,
@@ -1126,6 +1148,12 @@ mod tests {
             .map(|&op| Checks::new(op, roots, 127, arrays))
             .collect();
         test(Kernel {
+            facts: &crate::vm::jit::compiler::number::optimize::LoopFacts::from_ops(
+                ops,
+                7,
+                roots,
+                arrays.len(),
+            ),
             slots: 7,
             width: 7,
             roots,
@@ -1161,7 +1189,7 @@ mod tests {
             }
             // SAFETY: The two installed images use the private Number ABI.
             // All tests below keep the backing slices live through both calls.
-            let run = |page: &memmap2::Mmap, f: &mut Frame| unsafe {
+            let run = |page: &[u8], f: &mut Frame| unsafe {
                 std::mem::transmute::<*const u8, unsafe extern "C" fn(*mut Frame) -> i32>(
                     page.as_ptr(),
                 )(f)

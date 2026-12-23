@@ -1,6 +1,6 @@
 //! Measure comparable batches on either side of an adaptive upgrade.
 //! Never execute a batch twice or include code generation in a sample.
-use super::{BatchResult, Executable, Mmap, NumberCode};
+use super::{BatchResult, Executable, NumberCode, Page};
 
 const SAMPLES: usize = 5;
 const MIN_BATCH: u32 = 1024;
@@ -11,7 +11,7 @@ pub(super) struct Trial {
     times: [u128; SAMPLES],
     count: usize,
     baseline: Option<u128>,
-    previous: Option<Mmap>,
+    previous: Option<Page>,
     invalid: bool,
 }
 
@@ -132,6 +132,7 @@ fn a_slow_candidate_restores_the_original_mapping_once() {
         Inst::Math(O::Inc, 1, 1, 1),
     ];
     let plan = Plan {
+        facts: super::optimize::LoopFacts::from_ops(&ops, 2, 0, 0),
         checks: ops.iter().map(|&op| Checks::new(op, 0, 0, &[])).collect(),
         regs: vec![0, 1],
         ops,

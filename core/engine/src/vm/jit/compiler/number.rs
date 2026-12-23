@@ -3,6 +3,7 @@
 pub(super) use crate::vm::jit::structure_map::Operation as O;
 mod inline;
 mod math;
+pub(super) use math::Unary;
 mod numeric;
 mod stores;
 #[cfg(all(feature = "jit-inferno", not(feature = "jit-number-bench")))]
@@ -12,6 +13,7 @@ use super::graviton;
 #[cfg(feature = "jit-inferno")]
 use super::inferno;
 use super::snakedance;
+use super::x64::Page;
 use super::{
     super::lowering::{LIMIT, MAX_OPS},
     x64::Writer,
@@ -31,7 +33,6 @@ use crate::{
     },
 };
 use inline::{Guard, Key};
-use memmap2::Mmap;
 use std::mem::{offset_of, size_of};
 use stores::Sink;
 
@@ -87,7 +88,7 @@ pub(super) enum Inst {
     Not(u8, u8),
     Unit(u8, u16),
     Intrinsic(u8, u8),
-    Abs(u8, u8),
+    Unary(Unary, u8, u8),
     NumberLiteral(u8),
     TypeOfNumber(u8),
     CompareNames(bool, u8, u8, u8),
@@ -126,7 +127,7 @@ impl Inst {
         match self {
             Self::Boolean(d, _)
             | Self::Intrinsic(d, _)
-            | Self::Abs(d, _)
+            | Self::Unary(_, d, _)
             | Self::NumberLiteral(d)
             | Self::TypeOfNumber(d)
             | Self::CompareNames(_, d, ..)
@@ -163,7 +164,7 @@ impl Checks {
                 [Some(a), (a != b).then_some(b)]
             }
             Inst::Move(_, s) if roots & (1 << s) == 0 => [Some(s), None],
-            Inst::Abs(_, v) | Inst::TypeOfNumber(v) | Inst::StoreField(v) => [Some(v), None],
+            Inst::Unary(_, _, v) | Inst::TypeOfNumber(v) | Inst::StoreField(v) => [Some(v), None],
             Inst::StoreIndex(v, _, k) => [Some(v), Some(k)],
             Inst::Rem(_, k, _) | Inst::Index(_, _, k) => [Some(k), None],
             _ => [None, None],
@@ -185,7 +186,7 @@ impl Checks {
             Inst::Index(_, v, _) if matches!(arrays[v as usize].1, Kind::Records(_)) => {
                 Some(N as u8 + 1 + v)
             }
-            Inst::Abs(d, _)
+            Inst::Unary(_, d, _)
             | Inst::Move(d, _)
             | Inst::Index(d, ..)
             | Inst::Set(d, _)
@@ -205,6 +206,8 @@ impl Checks {
 }
 
 pub(in crate::vm::jit) struct Plan {
+    #[cfg(feature = "jit-graviton")]
+    facts: optimize::LoopFacts,
     checks: Box<[Checks]>,
     regs: Vec<usize>,
     ops: Vec<Inst>,
@@ -446,7 +449,7 @@ impl Plan {
                                 special = true;
                                 // Fuse only a direct element -> field use in one
                                 // basic block. No branch may enter the second op.
-                                if matches!(op.kind, O::Named(_))
+                                if matches!(op.kind, O::Named(_) | O::Length(_))
                                     && let Some(Inst::Index(row, view, _)) = ops.last().copied()
                                     && row == lhs
                                     && op
@@ -477,7 +480,7 @@ impl Plan {
                                     // A later field projection changes the view kind.
                                     // Only share raw numeric reads that cannot be fused.
                                     let projection = matches!(facts[pos+1].action, Action::Compute(s)
-                                        if map.operation_site(s).is_some_and(|op| matches!(op.kind,O::Named(_))));
+                                        if map.operation_site(s).is_some_and(|op| matches!(op.kind,O::Named(_) | O::Length(_))));
                                     let existing = if projection || call.is_some() {
                                         None
                                     } else {
@@ -638,7 +641,13 @@ impl Plan {
         }) {
             tagged |= writes;
         }
-        for &op in &ops {
+        #[cfg(feature = "jit-graviton")]
+        let mut facts = optimize::Builder::default();
+        for (position, &op) in ops.iter().enumerate() {
+            #[cfg(not(feature = "jit-graviton"))]
+            let _ = position;
+            #[cfg(feature = "jit-graviton")]
+            facts.record(position, op, roots, arrays.len());
             if let Inst::CompareUnits(_, _, a, b) | Inst::UnlessUnits(a, b, ..) = op {
                 tagged |= (1 << a) | (1 << b);
             }
@@ -689,6 +698,8 @@ impl Plan {
             .map(|&op| Checks::new(op, roots, tagged, &arrays))
             .collect();
         Some(Self {
+            #[cfg(feature = "jit-graviton")]
+            facts: facts.finish(regs.len()),
             checks,
             regs,
             ops,
@@ -789,11 +800,11 @@ pub(super) fn typed_kind(format: TypedArrayKind) -> Option<Kind> {
 pub(super) mod optimize;
 
 enum Executable {
-    SnakeDance(Mmap),
+    SnakeDance(Page),
     #[cfg(feature = "jit-graviton")]
-    Graviton(Mmap),
+    Graviton(Page),
     #[cfg(feature = "jit-inferno")]
-    Inferno(Mmap),
+    Inferno(Page),
 }
 
 #[cfg(feature = "jit-graviton")]
@@ -839,7 +850,7 @@ impl Plan {
 
 impl NumberCode {
     #[cfg(feature = "inferno-aot")]
-    pub(in crate::vm::jit) fn from_aot(plan: Plan, page: Mmap, stats: &LoopStats) -> Self {
+    pub(in crate::vm::jit) fn from_aot(plan: Plan, page: Page, stats: &LoopStats) -> Self {
         Self {
             plan,
             executable: Executable::Inferno(page),
@@ -897,6 +908,8 @@ impl NumberCode {
 
     pub(in crate::vm::jit) fn compile(ctx: &Context, input: Input<'_>) -> Option<Self> {
         let plan = Plan::read(ctx.vm.frame().code_block.register_count, input, Some(ctx))?;
+        #[cfg(feature = "jit-timing")]
+        crate::vm::jit::runtime::timing::lowered();
         #[cfg(feature = "jit-number-bench")]
         let executable = Executable::pinned(&plan)?;
         #[cfg(not(feature = "jit-number-bench"))]
@@ -975,6 +988,18 @@ impl NumberCode {
                 }
                 self.run_views(ctx, frame, view_index + columns.len())
             };
+            // String lengths are immutable UTF-16 code-unit counts. Dispatch
+            // once per view so the object shape cache has no per-row type
+            // branch. A different row kind fails before entering native code.
+            if matches!(&key, crate::property::PropertyKey::String(name) if *name == boa_string::StaticJsStrings::LENGTH)
+                && rows.first().is_some_and(JsValue::is_string)
+            {
+                let mut lengths = Vec::with_capacity(rows.len());
+                for row in rows {
+                    lengths.push(row.as_string()?.len() as f64);
+                }
+                return run_columns(&[lengths]);
+            }
             if let Some(&(other, kind)) = self.plan.arrays.get(view_index + 1)
                 && other == slot
                 && let Some(second) = column(kind)
@@ -1178,6 +1203,8 @@ impl Writer {
 /// data. Preserve instruction indices so joins and the exit table never move.
 #[derive(Clone, Copy)]
 pub(super) struct Kernel<'a> {
+    #[cfg(feature = "jit-graviton")]
+    pub(super) facts: &'a optimize::LoopFacts,
     pub(super) slots: usize,
     pub(super) width: usize,
     pub(super) roots: u16,
@@ -1189,6 +1216,8 @@ pub(super) struct Kernel<'a> {
 impl<'a> Kernel<'a> {
     fn new(plan: &'a Plan) -> Self {
         Self {
+            #[cfg(feature = "jit-graviton")]
+            facts: &plan.facts,
             slots: plan.regs.len(),
             width: plan.width,
             roots: plan.roots,
@@ -1290,9 +1319,38 @@ impl Writer {
         self.0.extend([0x0f, 0x94, 0xc0]); // sete al for either zero or NaN
         self.xmm(0xf2, 0x2a, dst, 0);
     }
-    pub(super) fn abs_number(&mut self, d: u8, src: u8) {
-        self.literal(15, (-0.0f64).to_bits());
-        self.xmm(0x66, 0x55, 15, src); // andnpd: clear only the sign bit
-        self.copy_number(d, 15);
+    pub(super) fn unary_number(&mut self, op: Unary, d: u8, src: u8) {
+        match op {
+            Unary::Sqrt => self.xmm(0xf2, 0x51, d, src),
+            Unary::Fround => {
+                self.xmm(0xf2, 0x5a, d, src);
+                self.xmm(0xf3, 0x5a, d, d);
+            }
+            Unary::Floor | Unary::Ceil | Unary::Trunc => {
+                // ROUNDSD, with explicit rounding direction and no precision
+                // exception. The recognizer checks SSE4.1 before lowering.
+                let mode = if op == Unary::Floor {
+                    1
+                } else if op == Unary::Ceil {
+                    2
+                } else {
+                    3
+                };
+                self.0.push(0x66);
+                self.rex(d, src);
+                self.0.extend([
+                    0x0f,
+                    0x3a,
+                    0x0b,
+                    0xc0 | ((d & 7) << 3) | (src & 7),
+                    8 | mode,
+                ]);
+            }
+            Unary::Abs => {
+                self.literal(15, (-0.0f64).to_bits());
+                self.xmm(0x66, 0x55, 15, src); // andnpd: clear only the sign bit
+                self.copy_number(d, 15);
+            }
+        }
     }
 }

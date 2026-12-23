@@ -1,12 +1,12 @@
 //! Direct x86-64 `SysV` emitter. Spills live in private scratch.
 mod allocate;
 pub(super) mod number;
+use super::x64::Page;
 use super::{
     super::lowering::{LIMIT, MAX_OPS, Op, Plan, SIDE_UNIT, SLOTS, Target},
     x64::{Image, Writer},
 };
 use allocate::Allocation;
-use memmap2::Mmap;
 // RDI = scratch base, ECX = iteration count, EAX = temporary/result.
 // No stack use, callee-saved registers, runtime calls or absolute addresses.
 const R: [u8; 6] = [2, 6, 8, 9, 10, 11];
@@ -89,7 +89,9 @@ impl Writer {
         }
     }
 }
-pub(super) fn compile(plan: &Plan) -> Option<(Mmap, u16)> {
+pub(super) fn compile(plan: &Plan) -> Option<(Page, u16)> {
+    #[cfg(feature = "jit-timing")]
+    crate::vm::jit::runtime::timing::lowered();
     emit(plan, &allocate::linear(plan))
 }
 
@@ -97,7 +99,7 @@ pub(super) fn recolor(
     plan: &Plan,
     old: u16,
     approve: impl FnOnce(u16) -> bool,
-) -> Option<(Mmap, u16)> {
+) -> Option<(Page, u16)> {
     let candidate = allocate::color(plan);
     let saved = old.saturating_sub(candidate.memory_ops);
     // A region can visit only one arm on a given iteration. A trace visits
@@ -113,7 +115,7 @@ pub(super) fn recolor(
     emit(plan, &candidate)
 }
 
-fn emit(plan: &Plan, a: &Allocation) -> Option<(Mmap, u16)> {
+fn emit(plan: &Plan, a: &Allocation) -> Option<(Page, u16)> {
     Some((generate(plan, a)?.install()?, a.memory_ops))
 }
 

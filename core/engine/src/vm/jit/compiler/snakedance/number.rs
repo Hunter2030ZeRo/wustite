@@ -31,8 +31,8 @@ pub(in crate::vm::jit::compiler) fn compile(kernel: Kernel<'_>) -> Option<Image>
                 continue;
             }
             Inst::Intrinsic(d, _) | Inst::NumberLiteral(d) | Inst::TypeOfNumber(d) => d,
-            Inst::Abs(d, src) => {
-                writer.abs_number(d, src);
+            Inst::Unary(op, d, src) => {
+                writer.unary_number(op, d, src);
                 d
             }
             Inst::Jump(t) => {

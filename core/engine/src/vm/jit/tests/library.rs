@@ -277,3 +277,105 @@ fn pair_projection_rechecks_shapes_and_accessors() {
     assert_eq!(eval(ctx,"let hits=0; Object.defineProperty(rows[1301],'count',{get(){hits++;return 8}}); total(rows)").as_number(), Some(18443.));
     assert_eq!(eval(ctx, "hits").as_number(), Some(1.));
 }
+
+#[test]
+fn unary_math_guards_and_number_semantics() {
+    for name in ["sqrt", "floor", "ceil", "trunc", "fround"] {
+        let ctx = &mut Context::default();
+        let f = function(
+            ctx,
+            &format!(
+                "(function(a){{let v=0;for(let i=0;i<a.length;i++)v=Math.{name}(a[i]);return v}})"
+            ),
+        );
+        for x in [
+            "4",
+            "-0",
+            "0",
+            "-0.25",
+            "-2.75",
+            "3.5",
+            "NaN",
+            "Infinity",
+            "-Infinity",
+            "1e40",
+            "1e-46",
+            "16777217",
+            "1.0000000596046448",
+        ] {
+            let data = eval(ctx, &format!("new Float64Array(512).fill({x})"));
+            let expected = eval(ctx, &format!("Math.{name}({x})"));
+            let result = f.call(&JsValue::undefined(), &[data], ctx).unwrap();
+            assert!(
+                JsValue::same_value(&result, &expected),
+                "{name}({x}) {result:?}"
+            );
+        }
+        let native = stats(&f).number_iterations;
+        if matches!(name, "sqrt" | "fround") || std::is_x86_feature_detected!("sse4.1") {
+            assert!(native > 400, "{name}");
+        }
+        eval(
+            ctx,
+            &format!(
+                "let gets=0; Object.defineProperty(Math,'{name}',{{get(){{gets++;return x=>x+9}}}})"
+            ),
+        );
+        let data = eval(ctx, "new Float64Array(512).fill(2)");
+        assert_eq!(call(ctx, &f, data), 11.);
+        assert_eq!(eval(ctx, "gets").as_number(), Some(512.));
+        assert_eq!(stats(&f).number_iterations, native);
+    }
+}
+
+#[test]
+fn unary_math_preserves_coercion_and_arity() {
+    let ctx = &mut Context::default();
+    let f = function(
+        ctx,
+        "(function(a){let s=0;for(let i=0;i<a.length;i++)s+=Math.sqrt(a[i]);return s})",
+    );
+    let data = eval(ctx, "Array(512).fill(9)");
+    assert_eq!(call(ctx, &f, data), 1536.);
+    assert!(stats(&f).number_iterations > 400);
+    let data = eval(ctx, "let n=0;Array(512).fill({valueOf(){n++;return 4}})");
+    assert_eq!(call(ctx, &f, data), 1024.);
+    assert_eq!(eval(ctx, "n").as_number(), Some(512.));
+    let f = function(
+        ctx,
+        "(function(a){let s=0;for(let i=0;i<a.length;i++)s+=Math.sqrt(a[i],2);return s})",
+    );
+    let data = eval(ctx, "Array(512).fill(9)");
+    assert_eq!(call(ctx, &f, data), 1536.);
+    assert_eq!(stats(&f).inlined_calls, 0);
+}
+
+#[test]
+fn row_lengths_keep_utf16_units_and_observe_accessors() {
+    let ctx = &mut Context::default();
+    let f = function(
+        ctx,
+        "(function(a){let s=0;for(let i=0;i<a.length;i++)s+=a[i].length;return s})",
+    );
+    for (input, expected) in [
+        ("Array(512).fill('a😀한')", 2048.),
+        ("Array(512).fill('')", 0.),
+        ("Array(512).fill([0,1,2])", 1536.),
+        ("Array(512).fill({length:2})", 1024.),
+    ] {
+        let data = eval(ctx, input);
+        let before = stats(&f).number_iterations;
+        assert_eq!(call(ctx, &f, data), expected);
+        assert!(stats(&f).number_iterations > before, "{input}");
+    }
+    let data = eval(
+        ctx,
+        "let gets=0;Array(512).fill({get length(){gets++;return 4}})",
+    );
+    let before = stats(&f).number_iterations;
+    assert_eq!(call(ctx, &f, data), 2048.);
+    assert_eq!(eval(ctx, "gets").as_number(), Some(512.));
+    assert_eq!(stats(&f).number_iterations, before);
+    let data = eval(ctx, "Array(512).fill('abc').concat(null)");
+    assert!(f.call(&JsValue::undefined(), &[data], ctx).is_err());
+}

@@ -1,7 +1,7 @@
 //! One promotion policy for integer and Number plans. All work counts are local
 //! to the current tier and reset on plan replacement. No per-iteration timers.
+use super::timing;
 use super::{GRAVITON_AFTER, LIMIT, LoopStats, RegionSummary, SHORT_RUN};
-use std::time::Instant;
 
 const INFERNO_AFTER: u64 = 8_388_608;
 const BATCH: u64 = LIMIT as u64;
@@ -171,9 +171,9 @@ impl Promotion {
     ) -> Option<T> {
         let mut target = self.target(tier)?;
         loop {
-            let start = Instant::now();
+            let start = timing::start();
             let next = compile(target);
-            counters.compile_ns[target] += start.elapsed().as_nanos();
+            timing::finish(start, counters, target);
             if let Some(code) = next {
                 counters.tier_reuses[target - 1] += 1;
                 counters.direct_inferno += u32::from(tier == 0 && target == 2);

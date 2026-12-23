@@ -127,6 +127,12 @@ fn number_copies_joins_and_replay() {
     ];
     let checks = ops.map(|op| Checks::new(op, 0, 0x3ff, &arrays));
     let k = Kernel {
+        facts: &crate::vm::jit::compiler::number::optimize::LoopFacts::from_ops(
+            &ops,
+            10,
+            0,
+            arrays.len(),
+        ),
         slots: 10,
         width: 10,
         roots: 0,

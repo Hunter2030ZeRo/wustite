@@ -30,14 +30,19 @@ impl IntrinsicObject for Math {
     fn init(realm: &Realm) {
         let attribute = Attribute::READONLY | Attribute::NON_ENUMERABLE | Attribute::PERMANENT;
         let method = Attribute::WRITABLE | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE;
-        let abs = BuiltInBuilder::callable_with_object(
-            realm,
-            realm.intrinsics().objects().math_abs().into(),
-            Self::abs,
-        )
-        .name(js_string!("abs"))
-        .length(1)
-        .build();
+        let unary = |function: crate::object::builtins::JsFunction, name, body| {
+            BuiltInBuilder::callable_with_object(realm, function.into(), body)
+                .name(name)
+                .length(1)
+                .build()
+        };
+        let objects = realm.intrinsics().objects();
+        let abs = unary(objects.math_abs(), js_string!("abs"), Self::abs);
+        let sqrt = unary(objects.math_sqrt(), js_string!("sqrt"), Self::sqrt);
+        let floor = unary(objects.math_floor(), js_string!("floor"), Self::floor);
+        let ceil = unary(objects.math_ceil(), js_string!("ceil"), Self::ceil);
+        let trunc = unary(objects.math_trunc(), js_string!("trunc"), Self::trunc);
+        let fround = unary(objects.math_fround(), js_string!("fround"), Self::fround);
         let pow = BuiltInBuilder::callable_with_object(
             realm,
             realm.intrinsics().objects().math_pow().into(),
@@ -68,14 +73,14 @@ impl IntrinsicObject for Math {
             .static_method(Self::atanh, js_string!("atanh"), 1)
             .static_method(Self::atan2, js_string!("atan2"), 2)
             .static_method(Self::cbrt, js_string!("cbrt"), 1)
-            .static_method(Self::ceil, js_string!("ceil"), 1)
+            .static_property(js_string!("ceil"), ceil, method)
             .static_method(Self::clz32, js_string!("clz32"), 1)
             .static_method(Self::cos, js_string!("cos"), 1)
             .static_method(Self::cosh, js_string!("cosh"), 1)
             .static_method(Self::exp, js_string!("exp"), 1)
             .static_method(Self::expm1, js_string!("expm1"), 1)
-            .static_method(Self::floor, js_string!("floor"), 1)
-            .static_method(Self::fround, js_string!("fround"), 1)
+            .static_property(js_string!("floor"), floor, method)
+            .static_property(js_string!("fround"), fround, method)
             .static_method(Self::hypot, js_string!("hypot"), 2)
             .static_method(Self::imul, js_string!("imul"), 2)
             .static_method(Self::log, js_string!("log"), 1)
@@ -90,10 +95,10 @@ impl IntrinsicObject for Math {
             .static_method(Self::sign, js_string!("sign"), 1)
             .static_method(Self::sin, js_string!("sin"), 1)
             .static_method(Self::sinh, js_string!("sinh"), 1)
-            .static_method(Self::sqrt, js_string!("sqrt"), 1)
+            .static_property(js_string!("sqrt"), sqrt, method)
             .static_method(Self::tan, js_string!("tan"), 1)
             .static_method(Self::tanh, js_string!("tanh"), 1)
-            .static_method(Self::trunc, js_string!("trunc"), 1)
+            .static_property(js_string!("trunc"), trunc, method)
             .static_property(
                 JsSymbol::to_string_tag(),
                 Self::NAME,

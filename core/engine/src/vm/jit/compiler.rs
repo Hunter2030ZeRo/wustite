@@ -25,11 +25,11 @@ pub(super) use number::NumberCode;
 type Entry = unsafe extern "C" fn(*mut i32) -> i32;
 
 pub(super) enum Code {
-    SnakeDance(memmap2::Mmap, u16),
+    SnakeDance(x64::Page, u16),
     #[cfg(feature = "jit-graviton")]
-    Graviton(memmap2::Mmap),
+    Graviton(x64::Page),
     #[cfg(feature = "jit-inferno")]
-    Inferno(memmap2::Mmap),
+    Inferno(x64::Page),
 }
 
 impl Code {

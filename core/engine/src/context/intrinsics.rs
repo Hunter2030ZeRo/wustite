@@ -1089,6 +1089,11 @@ pub struct IntrinsicObjects {
     math: JsObject,
     // Keep the original functions alive even after JS replaces Math methods.
     math_abs: JsFunction,
+    math_sqrt: JsFunction,
+    math_floor: JsFunction,
+    math_ceil: JsFunction,
+    math_trunc: JsFunction,
+    math_fround: JsFunction,
     math_pow: JsFunction,
 
     /// [`%JSON%`](https://tc39.es/ecma262/#sec-json)
@@ -1175,6 +1180,11 @@ impl IntrinsicObjects {
             reflect: JsObject::with_null_proto(),
             math: JsObject::with_null_proto(),
             math_abs: JsFunction::empty_intrinsic_function(false),
+            math_sqrt: JsFunction::empty_intrinsic_function(false),
+            math_floor: JsFunction::empty_intrinsic_function(false),
+            math_ceil: JsFunction::empty_intrinsic_function(false),
+            math_trunc: JsFunction::empty_intrinsic_function(false),
+            math_fround: JsFunction::empty_intrinsic_function(false),
             math_pow: JsFunction::empty_intrinsic_function(false),
             json: JsObject::with_null_proto(),
             throw_type_error: JsFunction::empty_intrinsic_function(false),
@@ -1217,6 +1227,26 @@ impl IntrinsicObjects {
 
     pub(crate) fn math_abs(&self) -> JsFunction {
         self.math_abs.clone()
+    }
+
+    pub(crate) fn math_sqrt(&self) -> JsFunction {
+        self.math_sqrt.clone()
+    }
+
+    pub(crate) fn math_floor(&self) -> JsFunction {
+        self.math_floor.clone()
+    }
+
+    pub(crate) fn math_ceil(&self) -> JsFunction {
+        self.math_ceil.clone()
+    }
+
+    pub(crate) fn math_trunc(&self) -> JsFunction {
+        self.math_trunc.clone()
+    }
+
+    pub(crate) fn math_fround(&self) -> JsFunction {
+        self.math_fround.clone()
     }
 
     pub(crate) fn math_pow(&self) -> JsFunction {

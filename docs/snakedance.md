@@ -142,15 +142,18 @@ changes on promotion. The benchmark pin disables Number promotion.
 
 ### Global Math methods
 
-A Number loop may contain several direct calls to `Math.abs(x)` and
-`Math.pow(x, 2)`. Each batch verifies call limits, the global binding,
+Number loops accept direct calls to `Math.abs(x)`, `Math.sqrt(x)`,
+`Math.fround(x)` and `Math.pow(x, 2)`. On x86-64 with SSE4.1 they also
+accept `Math.floor(x)`, `Math.ceil(x)` and `Math.trunc(x)`. The latter
+three use ROUNDSD with an explicit rounding direction. Square root and
+float32 rounding use SSE2. Each batch verifies call limits, the global binding,
 the realm's Math object and its own data properties against the original
 functions. Shadowed names, accessors and replacements use the VM.
 The calls require straight-line argument evaluation with no jumps into
 the call sequence. Numeric absolute value clears the IEEE sign bit.
 Squaring uses one multiplication in both the VM and generated code.
 The VM still performs both JavaScript conversions before this fast path.
-The JIT requires the literal integer exponent 2. It excludes ordinary
+For `pow` the JIT requires the literal integer exponent 2. It excludes ordinary
 leaf calls and stores in the same region. These guards need a live frame
 and are unavailable for offline compilation.
 
@@ -292,6 +295,14 @@ access. The two optimizing tiers also share local constant folding and tag
 proofs. Each backend owns instruction selection, loop layout and exit code.
 A failed compilation returns control to the promotion policy.
 
+Number lowering records the in-place counter, writes, branch targets and
+direct, cyclic and zero index uses during the existing slot analysis.
+These facts belong to the expanded plan derived from the structure map.
+They are computed after alias binding, so a new plan also gets new facts.
+Graviton uses the recorded index masks. Inferno consumes the same branch
+targets, counter, write set and zero-index proofs. The length check still
+belongs to each individual view.
+
 | Tier       | Integer selector                                                                                                                            | Number selector                                                                                                                                               |
 | ---------- | ------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | SnakeDance | [Linear scan or recoloring](../core/engine/src/vm/jit/compiler/snakedance.rs)                                                               | [Direct SSE2 emission](../core/engine/src/vm/jit/compiler/snakedance/number.rs)                                                                               |
@@ -427,6 +438,12 @@ text with entry offset zero. All local branches are resolved before
 to executable. The Number compiler receives a kernel description with
 slot counts, operations, checks and view kinds. The runtime owns the call
 target guards and supplies fresh view addresses on each invocation.
+
+Each thread retains up to eight retired 4 KiB executable mappings. Larger
+images are released directly. Only exclusive ownership of retired code
+allows the transition from RX to RW. The installer copies the new image,
+fills the unused tail with INT3 and switches back to RX before publication.
+A live fallback retained for a tier trial remains outside the pool.
 
 With the optional [Inferno AOT feature](inferno-aot.md), a caller can
 compile a scalar loop before the first call and install it in a separate
@@ -651,6 +668,26 @@ eligible workloads for 32 calls to sample medium-length runs and `--hot`
 uses 768 calls. Both options leave the adaptive policy in control.
 Check the per-tier iteration columns to see which code actually ran.
 The interpreter-only string concatenation control keeps three warmups.
+
+Use `--math` for the five additional unary Math methods and `--lengths`
+for direct `a[i].length` reads from dense arrays of strings or nested
+arrays. String lengths count UTF-16 code units. Projection validates the
+rows on each batch and uses the VM for accessors and unsupported rows.
+
+For one-shot timings build the example with `--features jit-timing`.
+The CSV adds initial lowering time, per-tier emission and installation
+times, installation and reuse counts, and separate recoloring time.
+These counters are cumulative, including warmup. The overall timer also
+covers bookkeeping outside the measured phases. AOT loading is separate.
+The ordinary `jit` build retains only the original aggregate counters.
+To isolate mapping reuse, compare separate processes of the same timing
+binary with and without `WUSTITE_NO_PAGE_POOL=1` in the environment.
+
+```sh
+cargo build --release --locked -p boa_engine --features jit-timing --example js_workloads
+target/release/examples/js_workloads --extended --mid
+WUSTITE_NO_PAGE_POOL=1 target/release/examples/js_workloads --extended --mid
+```
 
 For a before/after comparison, copy the current example into the baseline
 checkout and build it there with `jit-inferno`. Save that executable as

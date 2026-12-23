@@ -1,19 +1,136 @@
 //! Block-local tag proofs and immutable input hoisting for optimizing tiers.
 use super::{Checks, Inst, Kernel, N, NUMBER_NAME};
 
-pub(in crate::vm::jit::compiler) fn joins(ops: &[Inst]) -> u128 {
-    let mut mask = 0;
-    for &op in ops {
+// Freeze facts on the lowered structure map, after inlining and alias binding.
+// Both optimizing tiers consume these facts from the original, unrewritten IR.
+#[derive(Default)]
+pub(in crate::vm::jit::compiler) struct LoopFacts {
+    pub(in crate::vm::jit::compiler) joins: u128,
+    pub(in crate::vm::jit::compiler) counter: Option<u8>,
+    pub(in crate::vm::jit::compiler) writes: u16,
+    pub(in crate::vm::jit::compiler) indices: Indices,
+}
+
+// The builder is temporary. The only persistent state consists of slot
+// metadata and masks indexed by operation, never receiver identities.
+#[derive(Default)]
+pub(super) struct Builder {
+    facts: LoopFacts,
+    keys: [Option<Key>; N],
+    active: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Key {
+    Counter,
+    Wrapped,
+    Zero,
+}
+
+#[derive(Default)]
+pub(in crate::vm::jit::compiler) struct Indices {
+    pub(in crate::vm::jit::compiler) direct: u128,
+    pub(in crate::vm::jit::compiler) modulo: u128,
+    pub(in crate::vm::jit::compiler) zero: u128,
+}
+
+impl Builder {
+    pub(super) fn record(&mut self, i: usize, op: Inst, roots: u16, views: usize) {
+        let facts = &mut self.facts;
+        if i == 0
+            && let Inst::Math(super::O::Inc, d, s, _) = op
+            && d == s
+        {
+            facts.counter = Some(d);
+            self.active = views != 0;
+            self.keys[d as usize] = Some(Key::Counter);
+            return;
+        }
+        let dst = op.destination();
+        if let Some(d) = dst {
+            facts.writes |= 1 << d;
+        }
         if let Inst::Jump(t)
         | Inst::Truth(_, _, t)
         | Inst::Unless(_, _, _, t)
         | Inst::UnlessUnits(_, _, _, t) = op
-            && t != usize::MAX
         {
-            mask |= 1 << t;
+            if t != usize::MAX {
+                facts.joins |= 1 << t;
+                // A backedge could run a use twice for the same increment.
+                if t <= i {
+                    facts.indices = Indices::default();
+                }
+                self.active = false;
+            } else if matches!(op, Inst::Truth(..) | Inst::Jump(_)) {
+                self.active = false;
+            }
+            return;
+        }
+        if !self.active {
+            return;
+        }
+        let keys = &mut self.keys;
+        let result = &mut facts.indices;
+        let bit = 1u128 << i;
+        let key = match op {
+            Inst::Move(_, s) | Inst::CopyPrimitive(_, s) if roots & (1 << s) == 0 => {
+                keys[s as usize]
+            }
+            Inst::Set(_, 0) => Some(Key::Zero),
+            Inst::Rem(_, s, n)
+                if n > 0
+                    && keys[s as usize] == Some(Key::Counter)
+                    && result.direct == 0
+                    && result.modulo == 0
+                    && views <= 2 =>
+            {
+                result.modulo |= bit;
+                Some(Key::Wrapped)
+            }
+            Inst::Index(_, _, s) | Inst::StoreIndex(_, _, s) => {
+                match keys[s as usize] {
+                    Some(Key::Counter) => result.direct |= bit,
+                    Some(Key::Wrapped) => result.modulo |= bit,
+                    Some(Key::Zero) => result.zero |= bit,
+                    _ => {}
+                }
+                None
+            }
+            _ => None,
+        };
+
+        if let Some(d) = dst {
+            keys[d as usize] = key;
         }
     }
-    mask
+
+    pub(super) fn finish(mut self, slots: usize) -> LoopFacts {
+        if self
+            .facts
+            .counter
+            .is_some_and(|s| s as usize >= slots || self.facts.writes & (1 << s) != 0)
+        {
+            self.facts.indices = Indices::default();
+        }
+        self.facts
+    }
+}
+
+#[cfg(test)]
+impl LoopFacts {
+    pub(in crate::vm::jit::compiler) fn from_ops(
+        ops: &[Inst],
+        slots: usize,
+        roots: u16,
+        views: usize,
+    ) -> Self {
+        let mut builder = Builder::default();
+        for (i, &op) in ops.iter().enumerate() {
+            builder.record(i, op, roots, views);
+        }
+        builder.finish(slots)
+    }
 }
 
 /// Only facts from the current straight-line path can remove a guard.
@@ -111,6 +228,7 @@ fn copy_proofs_stop_at_branch_targets() {
     ];
     let checks = ops.map(|op| Checks::new(op, 0, 7, &[]));
     let kernel = Kernel {
+        facts: &LoopFacts::from_ops(&ops, 3, 0, 0),
         slots: 3,
         width: 3,
         roots: 0,
@@ -119,10 +237,31 @@ fn copy_proofs_stop_at_branch_targets() {
         checks: &checks,
     };
     let mut optimized = ops;
-    let reduced = reduce_checks(kernel, &mut optimized, joins(&ops));
+    let reduced = reduce_checks(kernel, &mut optimized, kernel.facts.joins);
     assert!(matches!(optimized[3], Inst::Move(1, 0)));
     assert_eq!(reduced[3].tag, Some(0));
     assert!(matches!(optimized[4], Inst::CopyPrimitive(2, 0)));
     assert_eq!(reduced[6].inputs[0], Some(1));
     assert!(matches!(optimized[7], Inst::Boolean(2, false)));
+}
+
+#[cfg(test)]
+#[test]
+fn index_masks_expire_on_writes_and_backward_edges() {
+    use super::O;
+    let mut ops = [
+        Inst::Math(O::Inc, 0, 0, 0),
+        Inst::Set(1, 0),
+        Inst::Index(2, 0, 1),
+        Inst::Index(2, 0, 0),
+        Inst::Nop,
+    ];
+    let facts = LoopFacts::from_ops(&ops, 3, 0, 1);
+    assert_eq!(facts.indices.zero, 1 << 2);
+    assert_eq!(facts.indices.direct, 1 << 3);
+    for last in [Inst::Jump(1), Inst::Move(0, 1)] {
+        ops[4] = last;
+        let facts = LoopFacts::from_ops(&ops, 3, 0, 1);
+        assert_eq!(facts.indices.zero | facts.indices.direct, 0);
+    }
 }

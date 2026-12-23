@@ -6,6 +6,7 @@ mod payback;
 pub(super) mod persistence;
 #[cfg(feature = "jit-graviton")]
 mod promotion;
+pub(super) mod timing;
 use super::structure_map::local::{Decoded, Policy, policy};
 use super::structure_map::{RegionId, RegionSummary};
 use super::{
@@ -148,6 +149,21 @@ pub struct LoopStats {
     pub iterations: [u64; 3],
     /// Time in nanoseconds to compile each tier, including plan lowering for tier 1.
     pub compile_ns: [u128; 3],
+    /// Initial lowering, including input slot validation, before code generation.
+    #[cfg(feature = "jit-timing")]
+    pub plan_ns: u128,
+    /// One-shot backend and register allocation time by tier, excluding recoloring.
+    #[cfg(feature = "jit-timing")]
+    pub emit_ns: [u128; 3],
+    /// Time spent mapping, copying and protecting text, excluding recoloring.
+    #[cfg(feature = "jit-timing")]
+    pub install_ns: [u128; 3],
+    /// Successful installations by tier, excluding recoloring.
+    #[cfg(feature = "jit-timing")]
+    pub installs: [u32; 3],
+    /// Successful installations into retired mappings, excluding recoloring.
+    #[cfg(feature = "jit-timing")]
+    pub recycled: [u32; 3],
     /// Estimated static scratch accesses in the latest linear-scan loop body.
     pub linear_memory_ops: u16,
     /// Same estimate for the last installed `SnakeDance` version of that plan.
@@ -463,9 +479,10 @@ fn run_ready(
     if summary.barriers != 0 && trace.is_none() {
         let mut cache = state.number.borrow_mut();
         if !state.checked_number.replace(true) {
-            let start = Instant::now();
+            let start = timing::start();
             if let Some(mut code) = NumberCode::compile(ctx, source()) {
-                code.stats.compile_ns[code.tier()] = start.elapsed().as_nanos();
+                let tier = code.tier();
+                timing::finish(start, &mut code.stats, tier);
                 *cache = Some(Box::new(code));
             }
         }
@@ -529,7 +546,7 @@ fn run_ready(
         // once per site, and keep the old trace if either arm is unsupported.
         if active.pressure >= WIDEN_AFTER && !active.tried_region {
             active.tried_region = true;
-            let start = Instant::now();
+            let start = timing::start();
             if let Some(plan) = Plan::read(source(), register_count, None)
                 && read(&plan, &mut scratch).is_some()
                 && let Some(code) = Code::compile(&plan)
@@ -543,8 +560,7 @@ fn run_ready(
                 active.stats.color_estimate_ns = 0;
                 active.code = code;
                 active.stats.region_compilations += 1;
-                active.linear_ns = start.elapsed().as_nanos();
-                active.stats.compile_ns[0] += active.linear_ns;
+                active.linear_ns = timing::finish(start, &mut active.stats, 0);
                 active.tier_work = 0;
                 active.pressure = 0;
                 #[cfg(feature = "jit-graviton")]
@@ -573,7 +589,7 @@ fn run_ready(
             *recorder = Some(Recording::start(ctx.vm.frame(), tail, id));
             return;
         }
-        let start = Instant::now();
+        let start = timing::start();
         let Some(plan) = Plan::read(source(), register_count, trace) else {
             state.hits.set(u32::MAX);
             return;
@@ -595,7 +611,7 @@ fn run_ready(
             region_compilations: u32::from(!is_trace),
             ..Default::default()
         };
-        counters.compile_ns[0] = start.elapsed().as_nanos();
+        timing::finish(start, &mut counters, 0);
         cache.insert(Box::new(Active {
             #[cfg(feature = "jit-graviton")]
             promotion: Promotion::integer(block.jit_profile.policy.get(), summary, &plan),

@@ -16,9 +16,48 @@ fn main() {
         measure::run();
         return;
     }
+    #[cfg(all(feature = "jit-timing", target_arch = "x86_64", target_os = "linux"))]
+    let extra = ",plan_ns,sd_emit_ns,gv_emit_ns,inf_emit_ns,sd_install_ns,gv_install_ns,inf_install_ns,installs,recycled,color_ns";
+    #[cfg(not(all(feature = "jit-timing", target_arch = "x86_64", target_os = "linux")))]
+    let extra = "";
     writeln!(io::stdout(),
-        "case,cold_ns,median_ns,p95_ns,native_pct,compile_ns,bailouts,sd_iters,graviton_iters,inferno_iters,checksum"
+        "case,cold_ns,median_ns,p95_ns,native_pct,compile_ns,bailouts,sd_iters,graviton_iters,inferno_iters,checksum{extra}"
     ).expect("write to stdout");
+    if std::env::args().any(|arg| arg == "--lengths") {
+        for (name, input) in [
+            (
+                "strings/length",
+                "Array.from({length:16384},(_,i)=>i%2?'abc':'한😀a')",
+            ),
+            (
+                "arrays/length",
+                "Array.from({length:16384},(_,i)=>Array(i%8))",
+            ),
+        ] {
+            bench(
+                name,
+                "(function(a){let s=0;for(let i=0;i<a.length;i++)s+=a[i].length;return s})",
+                &[input],
+                N,
+                31,
+            );
+        }
+        return;
+    }
+    if std::env::args().any(|arg| arg == "--math") {
+        for name in ["sqrt", "floor", "ceil", "trunc", "fround"] {
+            let src = format!(
+                "(function(a){{let s=0;for(let i=0;i<a.length;i++)s+=Math.{name}(a[i]);return s}})"
+            );
+            let input = if name == "sqrt" {
+                "Float64Array.from({length:16384},(_,i)=>i+0.25)"
+            } else {
+                "Float64Array.from({length:16384},(_,i)=>(i-8000)/7)"
+            };
+            bench(name, &src, &[input], N, 31);
+        }
+        return;
+    }
     if std::env::args().any(|arg| arg == "--branches") {
         branches();
         return;
@@ -292,27 +331,15 @@ fn bench(name: &str, src: &str, inputs: &[&str], n: usize, samples: usize) {
     let counts: [u64; 3] = std::array::from_fn(|i| work[i] - before.0[i]);
     let [sd, graviton, inferno] = counts;
     #[cfg(feature = "jit-number-bench")]
-    {
-        let backend =
-            std::env::var("WUSTITE_NUMBER_BACKEND").unwrap_or_else(|_| "snakedance".into());
-        let tier = ["snakedance", "graviton", "inferno"]
-            .iter()
-            .position(|s| *s == backend)
-            .expect("invalid backend");
-        let calls = matches!(
-            name,
-            "properties/access" | "callback" | "rows/callback" | "binary_callback" | "predicate"
-        );
-        let supported =
-            name != "strings/concat" && !(calls && std::env::var_os("WUSTITE_NO_INLINE").is_some());
-        assert_eq!(counts[tier] > 0, supported, "{backend} {name} {counts:?}");
-        assert_eq!(counts[tier], counts.iter().sum::<u64>(), "{backend} {name}");
-        assert_eq!(ns, before.1, "compilation in timed samples: {name}");
-    }
+    validate_pinned(name, counts, ns, before.1);
+    #[cfg(all(feature = "jit-timing", target_arch = "x86_64", target_os = "linux"))]
+    let extra = phase_data(&f);
+    #[cfg(not(all(feature = "jit-timing", target_arch = "x86_64", target_os = "linux")))]
+    let extra = "";
     let pct = native_percentage(&counts, n, samples);
     writeln!(
         io::stdout(),
-        "{name},{first},{},{},{pct:.4},{ns},{b},{sd},{graviton},{inferno},{:016x}",
+        "{name},{first},{},{},{pct:.4},{ns},{b},{sd},{graviton},{inferno},{:016x}{extra}",
         times[samples / 2],
         times[(95 * samples).div_ceil(100) - 1],
         expected.to_bits()
@@ -330,4 +357,60 @@ fn native_percentage(counts: &[u64; 3], n: usize, samples: usize) -> f64 {
     let pct = f64::from(native) * 100.0 / f64::from(total);
     assert!(pct <= 100.0);
     pct
+}
+
+#[cfg(feature = "jit-number-bench")]
+fn validate_pinned(name: &str, counts: [u64; 3], ns: u128, before: u128) {
+    #[cfg(target_arch = "x86_64")]
+    let rounding = std::is_x86_feature_detected!("sse4.1");
+    #[cfg(not(target_arch = "x86_64"))]
+    let rounding = false;
+    let backend = std::env::var("WUSTITE_NUMBER_BACKEND").unwrap_or_else(|_| "snakedance".into());
+    let tier = ["snakedance", "graviton", "inferno"]
+        .iter()
+        .position(|s| *s == backend)
+        .expect("invalid backend");
+    let calls = matches!(
+        name,
+        "properties/access"
+            | "callback"
+            | "rows/callback"
+            | "binary_callback"
+            | "predicate"
+            | "sqrt"
+            | "floor"
+            | "ceil"
+            | "trunc"
+            | "fround"
+    );
+    let supported = name != "strings/concat"
+        && (!matches!(name, "floor" | "ceil" | "trunc") || rounding)
+        && !(calls && std::env::var_os("WUSTITE_NO_INLINE").is_some());
+    assert_eq!(counts[tier] > 0, supported, "{backend} {name} {counts:?}");
+    assert_eq!(counts[tier], counts.iter().sum::<u64>(), "{backend} {name}");
+    assert_eq!(ns, before, "compilation in timed samples: {name}");
+}
+
+#[cfg(all(feature = "jit-timing", target_arch = "x86_64", target_os = "linux"))]
+fn phase_data(f: &boa_engine::JsObject) -> String {
+    use std::fmt::Write as _;
+    let mut totals = [0u128; 10];
+    let fun = f
+        .downcast_ref::<boa_engine::builtins::function::OrdinaryFunction>()
+        .unwrap();
+    for s in fun.codeblock().jit_loop_stats() {
+        totals[0] += s.plan_ns;
+        for i in 0..3 {
+            totals[i + 1] += s.emit_ns[i];
+            totals[i + 4] += s.install_ns[i];
+            totals[7] += u128::from(s.installs[i]);
+            totals[8] += u128::from(s.recycled[i]);
+        }
+        totals[9] += s.color_ns;
+    }
+    let mut line = String::new();
+    for value in totals {
+        write!(&mut line, ",{value}").unwrap();
+    }
+    line
 }
