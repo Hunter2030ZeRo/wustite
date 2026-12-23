@@ -44,7 +44,26 @@ rejects(() => f.write_byte(bytes, 256), "out of range");
 rejects(() => f.echo("x\0y"), "nul");
 rejects(() => dlopen(path, { echo: { returns: "bad" } }), "unsupported");
 rejects(() => dlopen(path, { missing_wrt_symbol: {} }), "missing_wrt_symbol");
+const sum = lib.lib.getFunction("variadic_sum", {
+  args: ["i32", "i8", "f32", "bool"],
+  fixedArgs: 1,
+  returns: "double",
+});
+const wide = lib.lib.toFunction(sum.pointer, {
+  args: ["i32", "u16", "f64", "i32"],
+  fixedArgs: 1,
+  returns: "float64",
+});
+check(wide(10, 65535, 0.5, -1) === 65544.5 && sum(10, -7, 0.5, true) === 4.5);
+check(sum(0, 0, 1.1, false) === Math.fround(1.1));
+rejects(() => sum(1, 128, 0, true), "out of range");
+for (const fixedArgs of [0, 2, 1.5])
+  rejects(() => lib.lib.getFunction("invert", { args: ["bool"], fixedArgs }), "signature");
+rejects(() => lib.lib.toFunction(0n, {}), "unknown");
+rejects(() => lib.lib.getSymbol("invert\0"), "invalid");
 lib.lib.close();
+rejects(() => wide(0, 0, 0, 0), "closed");
+rejects(() => lib.lib.getSymbol("invert"), "closed");
 lib.close();
 rejects(() => f.invert(true), "closed");
 console.log("passed");

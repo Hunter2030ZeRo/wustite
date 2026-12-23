@@ -10,3 +10,14 @@ uint8_t read_byte(const uint8_t *p) { return *p; }
 bool same(void *a, void *b) { return a == b; }
 const char *echo(const char *s) { return s; }
 const char *name_ptr(void) { return "WusRT"; }
+
+#include <stdarg.h>
+double variadic_sum(int base, ...) {
+    va_list ap;
+    va_start(ap, base);
+    int a = va_arg(ap, int);
+    double b = va_arg(ap, double);
+    int c = va_arg(ap, int);
+    va_end(ap);
+    return base + a + b + c;
+}

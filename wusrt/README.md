@@ -40,7 +40,7 @@ ES modules, loader hooks and Node native addons are unsupported.
 
 ## Native libraries
 
-`wrt run --allow-ffi app.mjs` enables synchronous fixed-signature C ABI
+`wrt run --allow-ffi app.mjs` enables synchronous C ABI
 calls. The default rejects native calls. Building the bundled libffi on
 Linux requires a C toolchain and make. The three entry points
 `wusrt:ffi`, `node:ffi` and `bun:ffi` expose the same subset through
@@ -72,7 +72,35 @@ try {
   and out-of-bounds accesses can corrupt memory or crash the process.
   The caller owns buffer lengths and native resource lifetimes. Never retain
   JS memory across calls or use native pointers after unloading their library.
-  Callbacks, variadic calls, by-value structs and reentry into JS are unsupported.
+  Callbacks, by-value structs and reentry into JS are unsupported.
+
+To resolve functions later, construct a `DynamicLibrary` or use the `lib`
+returned by `dlopen`. Use `lib.getSymbol(name)` or `dlsym(lib, name)` for
+a BigInt address. `lib.toFunction(address, signature)` only accepts addresses
+resolved on that handle. `lib.getFunctions(definitions)` binds a group.
+`dlclose(lib)` invalidates all bindings, including previously copied functions.
+
+For variadic C functions, WusRT's `fixedArgs` counts the parameters before
+the ellipsis. Declare every argument, including the tail. Each distinct
+signature gets a reusable binding. The tail promotes narrow integers and
+booleans to int and float to double after checking the declared input type.
+
+```js
+import { DynamicLibrary, types } from "node:ffi";
+const libc = new DynamicLibrary("libc.so.6");
+try {
+  const print = libc.getFunction("snprintf", {
+    arguments: [types.BUFFER, "usize", types.STRING, "i16", "f32"],
+    fixedArgs: 3,
+    return: "int",
+  });
+  const bytes = new Uint8Array(64);
+  const length = print(bytes, bytes.length, "%d %.1f", 42, 1.5);
+  console.log(new TextDecoder().decode(bytes.subarray(0, length))); // 42 1.5
+} finally {
+  libc.close();
+}
+```
 
 ## Package compatibility
 

@@ -58,16 +58,25 @@ impl Kind {
             "u64" | "uint64" | "uint64_t" => Self::U64,
             "usize" | "size_t" => Self::Usize,
             "isize" | "ssize_t" => Self::Isize,
-            "f32" | "float" => Self::F32,
-            "f64" | "double" => Self::F64,
+            "f32" | "float32" | "float" => Self::F32,
+            "f64" | "float64" | "double" => Self::F64,
             "bool" => Self::Bool,
             "pointer" | "ptr" => Self::Ptr,
-            "buffer" => Self::Buffer,
+            "buffer" | "arraybuffer" => Self::Buffer,
             "cstring" | "string" => Self::CString,
             "void" => Self::Void,
             _ => return Err(error(format!("unsupported FFI type {name}"))),
         })
     }
+    // Default argument promotions in the ellipsis portion of a C prototype.
+    fn promoted(self) -> Self {
+        match self {
+            Self::I8 | Self::U8 | Self::I16 | Self::U16 | Self::Bool => Self::I32,
+            Self::F32 => Self::F64,
+            other => other,
+        }
+    }
+
     fn ty(self) -> Type {
         match self {
             Self::I8 => Type::i8(),
@@ -105,6 +114,17 @@ enum Slot {
     Ptr(*mut c_void),
 }
 impl Slot {
+    fn promoted(self) -> Self {
+        match self {
+            Self::I8(v) => Self::I32(v.into()),
+            Self::U8(v) => Self::I32(v.into()),
+            Self::I16(v) => Self::I32(v.into()),
+            Self::U16(v) => Self::I32(v.into()),
+            Self::F32(v) => Self::F64(v.into()),
+            other => other,
+        }
+    }
+
     fn arg(&self) -> Arg<'_> {
         match self {
             Self::I8(v) => Arg::new(v),
@@ -149,10 +169,11 @@ struct Symbol {
     cif: Cif,
     inputs: Vec<Kind>,
     output: Kind,
+    fixed: usize,
 }
 struct Handle {
-    _library: Library,
-    symbols: HashMap<String, Symbol>,
+    library: Library,
+    symbols: RefCell<Vec<Symbol>>,
 }
 #[derive(Default)]
 struct Registry {
@@ -160,51 +181,71 @@ struct Registry {
     handles: HashMap<u32, Rc<Handle>>,
 }
 
-type Signature = (String, Vec<String>, String);
+type Signature = (String, Vec<String>, String, Option<usize>);
 
 impl Handle {
-    fn open(path: &str, definitions: Vec<Signature>) -> JsResult<Self> {
+    fn open(path: &str) -> JsResult<Self> {
         // SAFETY: --allow-ffi explicitly trusts the selected library, including
         // its initializers and destructors. Symbols cannot outlive this handle.
         let library = unsafe { Library::new(path) }.map_err(JsError::from_rust)?;
-        let mut symbols = HashMap::new();
-        for (name, params, ret) in definitions {
-            let inputs = params
-                .iter()
-                .map(|s| Kind::parse(s))
-                .collect::<JsResult<Vec<_>>>()?;
-            let output = Kind::parse(&ret)?;
-            if inputs.len() > 128
-                || inputs.iter().any(|k| matches!(k, Kind::Void))
-                || matches!(output, Kind::Buffer)
-            {
-                return Err(error(format!("invalid FFI signature for {name}")));
-            }
-            let cif = Cif::new(inputs.iter().map(|k| k.ty()), output.ty());
-            // SAFETY: resolve an opaque address here. Invocation below uses the
-            // caller-supplied signature and holds an Rc to the owning library.
-            let address = unsafe {
-                *library
-                    .get::<*mut c_void>(name.as_bytes())
-                    .map_err(JsError::from_rust)?
-            };
-            if address.is_null() {
-                return Err(error("null FFI symbol"));
-            }
-            symbols.insert(
-                name,
-                Symbol {
-                    code: CodePtr(address),
-                    cif,
-                    inputs,
-                    output,
-                },
-            );
-        }
         Ok(Self {
-            _library: library,
-            symbols,
+            library,
+            symbols: RefCell::default(),
         })
+    }
+
+    fn lookup(&self, name: &str) -> JsResult<CodePtr> {
+        if name.is_empty() || name.contains('\0') {
+            return Err(error("invalid FFI symbol name"));
+        }
+        // SAFETY: resolve an opaque address. Invocation holds the owning handle.
+        let address = unsafe {
+            *self
+                .library
+                .get::<*mut c_void>(name.as_bytes())
+                .map_err(JsError::from_rust)?
+        };
+        if address.is_null() {
+            return Err(error("null FFI symbol"));
+        }
+        Ok(CodePtr(address))
+    }
+
+    fn bind(&self, (name, params, ret, variadic): Signature) -> JsResult<usize> {
+        let inputs = params
+            .iter()
+            .map(|s| Kind::parse(s))
+            .collect::<JsResult<Vec<_>>>()?;
+        let output = Kind::parse(&ret)?;
+        let fixed = variadic.unwrap_or(inputs.len());
+        if inputs.len() > 128
+            || variadic == Some(0)
+            || fixed > inputs.len()
+            || inputs.iter().any(|k| matches!(k, Kind::Void))
+            || matches!(output, Kind::Buffer)
+        {
+            return Err(error(format!("invalid FFI signature for {name}")));
+        }
+        let code = self.lookup(&name)?;
+        let types = inputs
+            .iter()
+            .enumerate()
+            .map(|(i, &k)| if i < fixed { k.ty() } else { k.promoted().ty() });
+        let cif = if variadic.is_some() {
+            Cif::new_variadic(types, fixed, output.ty())
+        } else {
+            Cif::new(types, output.ty())
+        };
+        let mut symbols = self.symbols.borrow_mut();
+        let index = symbols.len();
+        symbols.push(Symbol {
+            code,
+            cif,
+            inputs,
+            output,
+            fixed,
+        });
+        Ok(index)
     }
 }
 
@@ -286,7 +327,11 @@ impl Symbol {
                 }
                 Kind::Void => return Err(error("invalid void argument")),
             };
-            values.push(slot);
+            values.push(if values.len() < self.fixed {
+                slot
+            } else {
+                slot.promoted()
+            });
         }
         // One mutable borrow per backing store, even for overlapping views.
         let mut pinned = buffers
@@ -358,9 +403,7 @@ fn dispatch(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValu
     let param = || rest.first().ok_or_else(|| error("missing FFI argument"));
     match string(op)?.as_str() {
         "open" => {
-            let definitions =
-                serde_json::from_str(&string(param()?)?).map_err(JsError::from_rust)?;
-            let handle = Rc::new(Handle::open(&string(key)?, definitions)?);
+            let handle = Rc::new(Handle::open(&string(key)?)?);
             let mut registry = registry.borrow_mut();
             let id = registry
                 .next
@@ -374,16 +417,25 @@ fn dispatch(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValu
             registry.borrow_mut().handles.remove(&narrow::<u32>(key)?);
             Ok(JsValue::undefined())
         }
-        "call" => {
+        op @ ("call" | "bind" | "address") => {
             let handle = registry
                 .borrow()
                 .handles
                 .get(&narrow::<u32>(key)?)
                 .cloned()
                 .ok_or_else(|| error("FFI library is closed"))?;
-            let symbol = handle
-                .symbols
-                .get(&string(param()?)?)
+            let value = param()?;
+            if op == "address" {
+                return Ok(JsBigInt::from(handle.lookup(&string(value)?)?.0 as u64).into());
+            }
+            if op == "bind" {
+                let signature =
+                    serde_json::from_str(&string(value)?).map_err(JsError::from_rust)?;
+                return Ok(handle.bind(signature)?.into());
+            }
+            let symbols = handle.symbols.borrow();
+            let symbol = symbols
+                .get(narrow::<usize>(value)?)
                 .ok_or_else(|| error("unknown FFI symbol"))?;
             symbol.invoke(&rest[1..], ctx)
         }
