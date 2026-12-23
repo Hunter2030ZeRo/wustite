@@ -120,7 +120,10 @@
   const dlsym = (lib, name) => lib.getSymbol(name);
   WusRT.ffi = Object.freeze({
     getRawPointer: (value) => host("pointer", value),
-    toArrayBuffer: (ptr, length) => host("copy", ptr, length),
+    toArrayBuffer(ptr, length, copy = true) {
+      if (typeof copy !== "boolean") throw new TypeError("copy must be a boolean");
+      return host(copy ? "copy" : "view", ptr, length);
+    },
     dlopen,
     dlclose,
     dlsym,

@@ -3,14 +3,16 @@
 mod callback;
 use boa_engine::{
     Context, JsBigInt, JsError, JsNativeError, JsResult, JsValue, NativeFunction, Source,
+    builtins::array_buffer::ArrayBuffer,
     js_string,
+    object::WeakJsObject,
     object::builtins::{JsArrayBuffer, JsDataView, JsTypedArray},
 };
 use libffi::middle::{Arg, Cif, CodePtr, Type};
 use libloading::Library;
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     ffi::{CStr, CString, c_void},
     rc::Rc,
 };
@@ -181,6 +183,9 @@ struct Handle {
 struct Registry {
     next: u32,
     handles: HashMap<u32, Rc<Handle>>,
+    // Raw pointers do not root their buffers. A zero-copy view promotes a
+    // live matching owner to a strong traced reference in the engine.
+    buffers: BTreeMap<usize, WeakJsObject<ArrayBuffer>>,
 }
 
 type Signature = (String, Vec<String>, String, Option<usize>);
@@ -336,15 +341,17 @@ impl Symbol {
                 slot.promoted()
             });
         }
-        // One mutable borrow per backing store, even for overlapping views.
-        let mut pinned = buffers
+        // Distinct external buffers can alias. Never hold two mutable
+        // slices simultaneously or borrow across a native callback.
+        let bases = buffers
             .iter()
-            .map(|b| b.data_mut().ok_or_else(|| error("detached FFI buffer")))
+            .map(|buffer| {
+                let mut bytes = buffer
+                    .data_mut()
+                    .ok_or_else(|| error("detached FFI buffer"))?;
+                Ok((bytes.as_mut_ptr(), bytes.len()))
+            })
             .collect::<JsResult<Vec<_>>>()?;
-        let bases = pinned
-            .iter_mut()
-            .map(|b| (b.as_mut_ptr(), b.len()))
-            .collect::<Vec<_>>();
         for (slot, index, offset) in patches {
             if offset > bases[index].1 {
                 return Err(error("FFI view out of range"));
@@ -354,7 +361,7 @@ impl Symbol {
         // Keep the JS owners rooted but release RefCell guards before any
         // callback. The trusted caller must keep borrowed stores attached and
         // fixed in size until all native users have returned.
-        drop(pinned);
+
         let args = values.iter().map(Slot::arg).collect::<Vec<_>>();
         // SAFETY: slots and result types correspond to this CIF. The trusted
         // script must declare the real ABI, pass valid pointers/lengths, and
@@ -399,6 +406,46 @@ impl Symbol {
     }
 }
 
+fn memory_buffer(
+    registry: &RefCell<Registry>,
+    mode: &str,
+    addr: usize,
+    size: usize,
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    if size > isize::MAX as usize || addr.checked_add(size).is_none() || (addr == 0 && size != 0) {
+        return Err(error("invalid native memory range"));
+    }
+    if mode == "view" && size != 0 {
+        let ptr = std::ptr::NonNull::new(addr as *mut u8)
+            .ok_or_else(|| error("invalid native pointer"))?;
+        let owner = registry
+            .borrow()
+            .buffers
+            .range(..=addr)
+            .rev()
+            .find_map(|(&base, weak)| {
+                let buffer = JsArrayBuffer::from(weak.upgrade()?);
+                let bytes = buffer.data()?;
+                (bytes.as_ptr().addr() == base && addr - base < bytes.len()).then(|| buffer.clone())
+            });
+        // SAFETY: --allow-ffi places lifetime, initialization, writable
+        // extent and synchronization of foreign memory on the caller.
+        // For a known JS allocation the engine checks bounds and pins it.
+        return Ok(unsafe { JsArrayBuffer::from_external(ptr, size, owner, ctx)? }.into());
+    }
+    let buffer = JsArrayBuffer::new(size, ctx)?;
+    if size != 0 {
+        let mut bytes = buffer.data_mut().ok_or_else(|| error("detached buffer"))?;
+        // SAFETY: --allow-ffi requires the supplied range to be readable
+        // and initialized. The destination is a fresh JS allocation.
+        unsafe {
+            std::ptr::copy_nonoverlapping(addr as *const u8, bytes.as_mut_ptr(), size);
+        };
+    }
+    Ok(buffer.into())
+}
+
 fn dispatch(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let registry = ctx
         .get_data::<Rc<RefCell<Registry>>>()
@@ -418,28 +465,21 @@ fn dispatch(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValu
             if offset > bytes.len() {
                 return Err(error("invalid offset"));
             }
-            let p = bytes.as_mut_ptr().wrapping_add(offset);
+            let base = bytes.as_mut_ptr();
+            let p = base.wrapping_add(offset);
+            drop(bytes);
+            let buffer = &buffers[index];
+            if !buffer.is_external() && buffer.byte_length() != 0 {
+                let owners = &mut registry.borrow_mut().buffers;
+                if owners.len() >= 256 && owners.len().is_multiple_of(256) {
+                    owners.retain(|_, owner| owner.is_upgradable());
+                }
+                owners.insert(base.addr(), WeakJsObject::new(buffer));
+            }
             Ok(JsBigInt::from(p as u64).into())
         }
-        "copy" => {
-            let addr = narrow::<usize>(key)?;
-            let size = narrow::<usize>(param()?)?;
-            if size > isize::MAX as usize
-                || addr.checked_add(size).is_none()
-                || (addr == 0 && size != 0)
-            {
-                return Err(error("invalid native memory range"));
-            }
-            let buffer = JsArrayBuffer::new(size, ctx)?;
-            if size != 0 {
-                let mut bytes = buffer.data_mut().ok_or_else(|| error("detached buffer"))?;
-                // SAFETY: --allow-ffi requires the supplied range to be readable
-                // and initialized. The destination is a fresh JS allocation.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(addr as *const u8, bytes.as_mut_ptr(), size);
-                };
-            }
-            Ok(buffer.into())
+        mode @ ("copy" | "view") => {
+            memory_buffer(&registry, mode, narrow(key)?, narrow(param()?)?, ctx)
         }
         "open" => {
             let handle = Rc::new(Handle::open(&string(key)?)?);

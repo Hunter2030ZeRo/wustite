@@ -24,11 +24,24 @@ use crate::{
     value::Numeric,
 };
 
+/// Native buffers can start at any byte. Only shared atomic storage needs
+/// native alignment. A packed field is always loaded/stored by value.
+#[repr(C, packed)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Unaligned<E: Element>(E);
+impl<E: Element> Unaligned<E> {
+    fn replace(&mut self, value: E) -> E {
+        let old = self.0;
+        self.0 = value;
+        old
+    }
+}
+
 /// A reference to an element inside an array buffer.
 #[derive(Debug, Copy, Clone)]
 pub(crate) enum ElementRef<'a, E: Element> {
     Atomic(&'a E::Atomic),
-    Plain(&'a E),
+    Plain(&'a Unaligned<E>),
 }
 
 impl<E: Element> ElementRef<'_, E> {
@@ -36,7 +49,7 @@ impl<E: Element> ElementRef<'_, E> {
     pub(crate) fn load(&self, order: Ordering) -> E {
         match self {
             ElementRef::Atomic(num) => E::from_plain(num.load(order)),
-            ElementRef::Plain(num) => **num,
+            ElementRef::Plain(num) => num.0,
         }
     }
 }
@@ -44,7 +57,7 @@ impl<E: Element> ElementRef<'_, E> {
 /// A mutable reference to an element inside an array buffer.
 pub(crate) enum ElementRefMut<'a, E: Element> {
     Atomic(&'a E::Atomic),
-    Plain(&'a mut E),
+    Plain(&'a mut Unaligned<E>),
 }
 
 impl<E: Element> ElementRefMut<'_, E> {
@@ -52,7 +65,7 @@ impl<E: Element> ElementRefMut<'_, E> {
     pub(crate) fn store(&mut self, value: E, order: Ordering) {
         match self {
             ElementRefMut::Atomic(num) => num.store(value.to_plain(), order),
-            ElementRefMut::Plain(num) => **num = value,
+            ElementRefMut::Plain(num) => num.0 = value,
         }
     }
 }
@@ -70,8 +83,9 @@ where
         match self {
             ElementRefMut::Atomic(num) => num.add(value, order),
             ElementRefMut::Plain(num) => {
-                let new = num.wrapping_add(&value);
-                std::mem::replace(num, new)
+                let old = num.0;
+                let new = old.wrapping_add(&value);
+                num.replace(new)
             }
         }
     }
@@ -85,8 +99,8 @@ where
         match self {
             ElementRefMut::Atomic(num) => num.bit_and(value, order),
             ElementRefMut::Plain(num) => {
-                let new = **num & value;
-                std::mem::replace(num, new)
+                let new = num.0 & value;
+                num.replace(new)
             }
         }
     }
@@ -100,9 +114,9 @@ where
         match self {
             ElementRefMut::Atomic(num) => num.compare_exchange(expected, replacement, order),
             ElementRefMut::Plain(num) => {
-                let old = **num;
+                let old = num.0;
                 if old == expected {
-                    **num = replacement;
+                    num.0 = replacement;
                 }
                 old
             }
@@ -113,7 +127,7 @@ where
     pub(crate) fn swap(&mut self, value: E, order: Ordering) -> E {
         match self {
             ElementRefMut::Atomic(num) => num.swap(value, order),
-            ElementRefMut::Plain(num) => std::mem::replace(num, value),
+            ElementRefMut::Plain(num) => num.replace(value),
         }
     }
 
@@ -126,8 +140,8 @@ where
         match self {
             ElementRefMut::Atomic(num) => num.bit_or(value, order),
             ElementRefMut::Plain(num) => {
-                let new = **num | value;
-                std::mem::replace(num, new)
+                let new = num.0 | value;
+                num.replace(new)
             }
         }
     }
@@ -141,8 +155,9 @@ where
         match self {
             ElementRefMut::Atomic(num) => num.sub(value, order),
             ElementRefMut::Plain(num) => {
-                let new = num.wrapping_sub(&value);
-                std::mem::replace(num, new)
+                let old = num.0;
+                let new = old.wrapping_sub(&value);
+                num.replace(new)
             }
         }
     }
@@ -156,8 +171,8 @@ where
         match self {
             ElementRefMut::Atomic(num) => num.bit_xor(value, order),
             ElementRefMut::Plain(num) => {
-                let new = **num ^ value;
-                std::mem::replace(num, new)
+                let new = num.0 ^ value;
+                num.replace(new)
             }
         }
     }
@@ -241,7 +256,7 @@ pub(crate) trait Element:
     ///
     /// # Safety
     ///
-    /// - `buffer` must be aligned to the native alignment of `Self`.
+    /// - Atomic `buffer` must be aligned to the native alignment of `Self`.
     /// - `buffer` must contain enough bytes to read `std::sizeof::<Self>` bytes.
     unsafe fn read(buffer: SliceRef<'_>) -> ElementRef<'_, Self>;
 
@@ -251,7 +266,7 @@ pub(crate) trait Element:
     ///
     /// # Safety
     ///
-    /// - `buffer` must be aligned to the native alignment of `Self`.
+    /// - Atomic `buffer` must be aligned to the native alignment of `Self`.
     /// - `buffer` must contain enough bytes to store `std::sizeof::<Self>` bytes.
     unsafe fn read_mut(buffer: SliceRefMut<'_>) -> ElementRefMut<'_, Self>;
 }
@@ -306,7 +321,9 @@ macro_rules! element {
                 #[cfg(debug_assertions)]
                 {
                     assert!(buffer.len() >= std::mem::size_of::<Self>());
-                    assert!(buffer.addr() % std::mem::align_of::<Self>() == 0);
+                    if matches!(buffer, SliceRef::AtomicSlice(_)) {
+                        assert!(buffer.addr().is_multiple_of(std::mem::align_of::<Self>()));
+                    }
                 }
 
                 match buffer {
@@ -323,7 +340,9 @@ macro_rules! element {
                 #[cfg(debug_assertions)]
                 {
                     assert!(buffer.len() >= std::mem::size_of::<Self>());
-                    assert!(buffer.addr() % std::mem::align_of::<Self>() == 0);
+                    if matches!(buffer, SliceRefMut::AtomicSlice(_)) {
+                        assert!(buffer.addr().is_multiple_of(std::mem::align_of::<Self>()));
+                    }
                 }
 
                 match buffer {

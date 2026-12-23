@@ -24,3 +24,8 @@ double variadic_sum(int base, ...) {
 
 int call_int(int (*fn)(int), int value) { return fn(value); }
 void call_log(void (*fn)(uint8_t, const char *, uint32_t)) { fn(3, "hi", 2); }
+
+uint8_t *region(void) {
+    static uint8_t bytes[16];
+    return bytes;
+}

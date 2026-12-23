@@ -16,14 +16,18 @@ pub(crate) mod utils;
 #[cfg(test)]
 mod tests;
 
-use std::ops::{Deref, DerefMut};
+use std::{
+    ops::{Deref, DerefMut},
+    ptr::NonNull,
+    rc::{Rc, Weak},
+};
 
 use aligned_vec::{ABox, AVec, ConstAlign};
 pub use shared::SharedArrayBuffer;
 use std::sync::atomic::Ordering;
 
 use crate::{
-    Context, JsArgs, JsData, JsResult, JsString, JsValue,
+    Context, JsArgs, JsData, JsExpect, JsResult, JsString, JsValue,
     builtins::BuiltInObject,
     context::intrinsics::{Intrinsics, StandardConstructor, StandardConstructors},
     error::JsNativeError,
@@ -176,6 +180,14 @@ impl BufferObject {
         }
     }
 
+    /// Distinct external buffers can refer to intersecting native ranges.
+    pub(crate) fn overlaps(&self, other: &Self) -> bool {
+        let (Self::Buffer(a), Self::Buffer(b)) = (self, other) else {
+            return false;
+        };
+        a.borrow().data().overlaps(b.borrow().data())
+    }
+
     /// Returns `true` if the buffer objects point to the same buffer.
     #[inline]
     #[track_caller]
@@ -197,12 +209,27 @@ impl BufferObject {
     }
 }
 
+/// The host owns the allocation. For JS-backed ranges the view keeps the
+/// backing object reachable and holds a pin until the last alias is collected.
+#[derive(Debug, Clone, Trace, Finalize)]
+struct External {
+    #[unsafe_ignore_trace]
+    ptr: NonNull<u8>,
+    len: usize,
+    _owner: Option<JsObject<ArrayBuffer>>,
+    #[unsafe_ignore_trace]
+    _pin: Rc<()>,
+}
+
 /// The internal representation of an `ArrayBuffer` object.
 #[derive(Debug, Clone, Trace, Finalize, JsData)]
 pub struct ArrayBuffer {
     /// The `[[ArrayBufferData]]` internal slot.
     #[unsafe_ignore_trace]
     data: Option<AlignedVec<u8>>,
+    external: Option<Box<External>>,
+    #[unsafe_ignore_trace]
+    pin: Weak<()>,
 
     /// The `[[ArrayBufferMaxByteLength]]` internal slot.
     max_byte_len: Option<u64>,
@@ -215,20 +242,99 @@ impl ArrayBuffer {
     pub(crate) fn from_data(data: AlignedVec<u8>, detach_key: JsValue) -> Self {
         Self {
             data: Some(data),
+            external: None,
+            pin: Weak::new(),
             max_byte_len: None,
             detach_key,
         }
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.data.as_ref().map_or(0, AlignedVec::len)
+        self.external.as_ref().map_or_else(
+            || self.data.as_ref().map_or(0, AlignedVec::len),
+            |region| region.len,
+        )
+    }
+
+    pub(crate) fn is_external(&self) -> bool {
+        self.external.is_some()
+    }
+
+    pub(crate) unsafe fn from_external(
+        ptr: NonNull<u8>,
+        len: usize,
+        owner: Option<JsObject<Self>>,
+    ) -> JsResult<Self> {
+        let pin = if let Some(object) = &owner {
+            let mut object = object.borrow_mut();
+            let source = object.data_mut();
+            let bytes = source
+                .bytes()
+                .ok_or_else(|| JsNativeError::typ().with_message("detached owner"))?;
+            let range = bytes.as_ptr_range();
+            if ptr.as_ptr().addr() < range.start.addr()
+                || ptr.as_ptr().addr().saturating_add(len) > range.end.addr()
+            {
+                return Err(JsNativeError::range()
+                    .with_message("view outside source buffer")
+                    .into());
+            }
+            let pin = source.pin.upgrade().unwrap_or_default();
+            source.pin = Rc::downgrade(&pin);
+            pin
+        } else {
+            Rc::default()
+        };
+        Ok(Self {
+            data: None,
+            external: Some(Box::new(External {
+                ptr,
+                len,
+                _owner: owner,
+                _pin: pin,
+            })),
+            pin: Weak::new(),
+            max_byte_len: None,
+            detach_key: JsValue::undefined(),
+        })
+    }
+
+    fn check_unpinned(&self) -> JsResult<()> {
+        if self.is_external() || self.pin.strong_count() != 0 {
+            return Err(JsNativeError::typ()
+                .with_message("cannot move memory shared by an external ArrayBuffer")
+                .into());
+        }
+        Ok(())
+    }
+
+    fn overlaps(&self, other: &Self) -> bool {
+        if !self.is_external() && !other.is_external() {
+            return false;
+        }
+        let (Some(a), Some(b)) = (self.bytes(), other.bytes()) else {
+            return false;
+        };
+        let (a, b) = (a.as_ptr_range(), b.as_ptr_range());
+        a.start < b.end && b.start < a.end
     }
 
     pub(crate) fn bytes(&self) -> Option<&[u8]> {
+        if let Some(region) = &self.external {
+            // SAFETY: from_external requires initialized, live memory. JS access is single-threaded.
+            return Some(unsafe { std::slice::from_raw_parts(region.ptr.as_ptr(), region.len) });
+        }
         self.data.as_deref()
     }
 
     pub(crate) fn bytes_mut(&mut self) -> Option<&mut [u8]> {
+        if let Some(region) = &self.external {
+            // SAFETY: the host grants write access. Bulk copies check for overlapping
+            // ranges before borrowing the destination and no JS runs during the borrow.
+            return Some(unsafe {
+                std::slice::from_raw_parts_mut(region.ptr.as_ptr(), region.len)
+            });
+        }
         self.data.as_deref_mut()
     }
 
@@ -244,7 +350,7 @@ impl ArrayBuffer {
     /// Gets the inner bytes of the buffer without accessing the current atomic length.
     #[track_caller]
     pub(crate) fn bytes_with_len(&self, len: usize) -> Option<&[u8]> {
-        if let Some(s) = self.data.as_deref() {
+        if let Some(s) = self.bytes() {
             Some(&s[..len])
         } else {
             None
@@ -254,7 +360,7 @@ impl ArrayBuffer {
     /// Gets the mutable inner bytes of the buffer without accessing the current atomic length.
     #[track_caller]
     pub(crate) fn bytes_with_len_mut(&mut self, len: usize) -> Option<&mut [u8]> {
-        if let Some(s) = self.data.as_deref_mut() {
+        if let Some(s) = self.bytes_mut() {
             Some(&mut s[..len])
         } else {
             None
@@ -264,11 +370,12 @@ impl ArrayBuffer {
     /// Gets the underlying vector for this buffer.
     #[must_use]
     pub fn data(&self) -> Option<&[u8]> {
-        self.data.as_deref()
+        self.bytes()
     }
 
     /// Resizes the buffer to the new size, clamped to the maximum byte length if present.
     pub fn resize(&mut self, new_byte_length: u64) -> JsResult<()> {
+        self.check_unpinned()?;
         let Some(max_byte_len) = self.max_byte_len else {
             return Err(JsNativeError::typ()
                 .with_message("ArrayBuffer.resize: cannot resize a fixed-length buffer")
@@ -300,6 +407,7 @@ impl ArrayBuffer {
     ///
     /// Throws an error if the provided detach key is invalid.
     pub fn detach(&mut self, key: &JsValue) -> JsResult<Option<AlignedVec<u8>>> {
+        self.check_unpinned()?;
         if !JsValue::same_value(&self.detach_key, key) {
             return Err(JsNativeError::typ()
                 .with_message("Cannot detach array buffer with different key")
@@ -318,7 +426,7 @@ impl ArrayBuffer {
     pub(crate) const fn is_detached(&self) -> bool {
         // 1. If arrayBuffer.[[ArrayBufferData]] is null, return true.
         // 2. Return false.
-        self.data.is_none()
+        self.data.is_none() && self.external.is_none()
     }
 
     pub(crate) fn is_fixed_len(&self) -> bool {
@@ -669,14 +777,14 @@ impl ArrayBuffer {
             // 19. If IsDetachedBuffer(new) is true, throw a TypeError exception.
             // 25. Let toBuf be new.[[ArrayBufferData]].
             let mut new = new.borrow_mut();
-            let Some(to_buf) = new.data_mut().bytes_mut() else {
+            if new.data().is_detached() {
                 return Err(JsNativeError::typ()
                     .with_message("ArrayBuffer constructor returned detached ArrayBuffer")
                     .into());
-            };
+            }
 
             // 21. If new.[[ArrayBufferByteLength]] < newLen, throw a TypeError exception.
-            if (to_buf.len() as u64) < new_len {
+            if (new.data().len() as u64) < new_len {
                 return Err(JsNativeError::typ()
                     .with_message("new ArrayBuffer length too small")
                     .into());
@@ -695,7 +803,14 @@ impl ArrayBuffer {
             // 26. Perform CopyDataBlockBytes(toBuf, 0, fromBuf, first, newLen).
             let first = first as usize;
             let new_len = new_len as usize;
-            to_buf[..new_len].copy_from_slice(&from_buf[first..first + new_len]);
+            let src = &from_buf[first..first + new_len];
+            let snapshot = buf.data().overlaps(new.data()).then(|| src.to_vec());
+            let src = snapshot.as_deref().unwrap_or(src);
+            let to_buf = new
+                .data_mut()
+                .bytes_mut()
+                .js_expect("checked for detachment")?;
+            to_buf[..new_len].copy_from_slice(src);
         }
 
         // 27. Return new.
@@ -736,6 +851,7 @@ impl ArrayBuffer {
         };
 
         // 5. If IsDetachedBuffer(arrayBuffer) is true, throw a TypeError exception.
+        buf.borrow().data().check_unpinned()?;
         let Some(mut bytes) = buf.borrow_mut().data_mut().data.take() else {
             return Err(JsNativeError::typ()
                 .with_message("cannot transfer a detached buffer")
@@ -800,6 +916,8 @@ impl ArrayBuffer {
             prototype,
             ArrayBuffer {
                 data: Some(bytes),
+                external: None,
+                pin: Weak::new(),
                 max_byte_len: new_max_len,
                 detach_key: JsValue::undefined(),
             },
@@ -853,6 +971,8 @@ impl ArrayBuffer {
                 // 6. Set obj.[[ArrayBufferData]] to block.
                 // 7. Set obj.[[ArrayBufferByteLength]] to byteLength.
                 data: Some(block),
+                external: None,
+                pin: Weak::new(),
                 // 8. If allocatingResizableBuffer is true, then
                 //    c. Set obj.[[ArrayBufferMaxByteLength]] to maxByteLength.
                 max_byte_len,

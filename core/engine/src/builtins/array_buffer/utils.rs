@@ -125,7 +125,7 @@ impl SliceRef<'_> {
     /// # Safety
     ///
     /// - There must be enough bytes in `buffer` to read an element from an array with type `TypedArrayKind`.
-    /// - `buffer` must be aligned to the alignment of said element.
+    /// - Atomic `buffer` must be aligned to the alignment of said element.
     ///
     /// [spec]: https://tc39.es/ecma262/#sec-getvaluefrombuffer
     pub(crate) unsafe fn get_value(
@@ -141,7 +141,6 @@ impl SliceRef<'_> {
             #[cfg(debug_assertions)]
             {
                 assert!(buffer.len() >= size_of::<T>());
-                assert_eq!(buffer.addr() % align_of::<T>(), 0);
             }
 
             // 3. Let block be arrayBuffer.[[ArrayBufferData]].
@@ -317,7 +316,7 @@ impl SliceRefMut<'_> {
     /// # Safety
     ///
     /// - There must be enough bytes in `buffer` to write the `TypedArrayElement`.
-    /// - `buffer` must be aligned to the alignment of the `TypedArrayElement`.
+    /// - Atomic `buffer` must be aligned to the alignment of the `TypedArrayElement`.
     ///
     /// # Panics
     ///
@@ -337,7 +336,6 @@ impl SliceRefMut<'_> {
             #[cfg(debug_assertions)]
             {
                 assert!(buffer.len() >= size_of::<T>());
-                assert_eq!(buffer.addr() % align_of::<T>(), 0);
             }
 
             // 4. Let block be arrayBuffer.[[ArrayBufferData]].

@@ -155,8 +155,13 @@ rejected. Background-thread callbacks and by-value structs are unsupported.
 Keep the owner alive. Do not transfer, resize or detach the backing store
 while a pointer is in use, including inside callbacks.
 `toArrayBuffer(pointer, byteLength)` copies initialized readable bytes into
-JS memory. The result is a snapshot even when passed a third argument.
-Use a Buffer argument for in-place native writes.
+JS memory by default. Pass `false` as the third argument to wrap the address
+as a writable fixed-length ArrayBuffer without copying. Changes are visible
+in both directions. Views into live JS allocations exposed by `getRawPointer`
+keep their owner alive and prevent transfer or resize until collection.
+For foreign memory the caller must keep the allocation initialized, writable,
+and valid until every view is gone. Do not free it, unload the owning library,
+or allow concurrent native access. WusRT never frees borrowed native memory.
 
 To resolve functions later, construct a `DynamicLibrary` or use the `lib`
 returned by `dlopen`. Use `lib.getSymbol(name)` or `dlsym(lib, name)` for

@@ -1791,7 +1791,9 @@ impl BuiltinTypedArray {
         //     and srcBuffer.[[ArrayBufferData]] is targetBuffer.[[ArrayBufferData]], let
         //     sameSharedArrayBuffer be true; otherwise, let sameSharedArrayBuffer be false.
         // 19. If SameValue(srcBuffer, targetBuffer) is true or sameSharedArrayBuffer is true, then
-        let src_byte_index = if BufferObject::equals(&src_buf_obj, &target_buf_obj) {
+        let src_byte_index = if BufferObject::equals(&src_buf_obj, &target_buf_obj)
+            || src_buf_obj.overlaps(&target_buf_obj)
+        {
             // a. Let srcByteLength be source.[[ByteLength]].
             let src_byte_offset = src_byte_offset as usize;
             let src_byte_length = src_byte_length as usize;
@@ -2147,6 +2149,24 @@ impl BuiltinTypedArray {
                         target_byte_index,
                         byte_count,
                     );
+                }
+            } else if src_borrow
+                .data()
+                .viewed_array_buffer()
+                .overlaps(target_borrow.data().viewed_array_buffer())
+            {
+                let snapshot = src_buf
+                    .subslice(src_byte_index..src_byte_index + byte_count)
+                    .clone(context)?;
+                drop(src_buf_borrow);
+                let mut target = target_borrow.data().viewed_array_buffer().as_buffer_mut();
+                let mut bytes = target
+                    .bytes(Ordering::SeqCst)
+                    .js_expect("attached target")?;
+                let snapshot = snapshot.borrow();
+                let source = snapshot.data().bytes().js_expect("fresh snapshot")?;
+                if let SliceRefMut::Slice(dst) = &mut bytes {
+                    dst[target_byte_index..target_byte_index + byte_count].copy_from_slice(source);
                 }
             } else {
                 let mut target_buf = target_borrow.data().viewed_array_buffer().as_buffer_mut();

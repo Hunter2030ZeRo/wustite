@@ -36,6 +36,26 @@ const compare = lib.registerCallback(
 qsort(getRawPointer(data.buffer), 4n, 1n, compare);
 results.push(typeof compare, data.join());
 lib.unregisterCallback(compare);
+const base = getRawPointer(data.buffer);
+const snapshot = new Uint8Array(toArrayBuffer(base, 4));
+const explicit = new Uint8Array(toArrayBuffer(base, 4, true));
+const alias = new Uint8Array(toArrayBuffer(base + 1n, 3, false));
+alias[0] = 99;
+data[3] = 11;
+results.push(
+  getRawPointer(alias.buffer) === base + 1n,
+  data.join(),
+  alias.join(),
+  snapshot.join(),
+  explicit.join(),
+);
+alias.set(data.subarray(0, 3));
+results.push(data.join(), toArrayBuffer(0n, 0, false).byteLength);
+try {
+  toArrayBuffer(base, 1, 0);
+} catch (e) {
+  results.push(e instanceof TypeError);
+}
 dlclose(lib);
 let closed = false;
 try {

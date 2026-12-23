@@ -132,6 +132,45 @@ impl JsArrayBuffer {
         Ok(Self { inner: obj })
     }
 
+    /// Wrap a fixed native byte range without taking ownership or copying.
+    /// A supplied JS owner is kept alive and pinned for the view's lifetime.
+    ///
+    /// # Safety
+    /// The range must be initialized, writable and valid for the entire lifetime
+    /// of the resulting buffer and any clones. Prevent concurrent access, and
+    /// never borrow aliased data from Rust while any writer can access it.
+    pub unsafe fn from_external(
+        ptr: std::ptr::NonNull<u8>,
+        len: usize,
+        owner: Option<Self>,
+        context: &mut Context,
+    ) -> JsResult<Self> {
+        if len > isize::MAX as usize || ptr.as_ptr().addr().checked_add(len).is_none() {
+            return Err(JsNativeError::range()
+                .with_message("invalid external buffer length")
+                .into());
+        }
+        // SAFETY: the caller guarantees the backing range and exclusive writes.
+        let data = unsafe { ArrayBuffer::from_external(ptr, len, owner.map(|b| b.inner))? };
+        Ok(Self {
+            inner: JsObject::new(
+                context.root_shape(),
+                context
+                    .intrinsics()
+                    .constructors()
+                    .array_buffer()
+                    .prototype(),
+                data,
+            ),
+        })
+    }
+
+    /// Whether this buffer borrows host memory.
+    #[must_use]
+    pub fn is_external(&self) -> bool {
+        self.inner.borrow().data().is_external()
+    }
+
     /// Set a maximum length for the underlying array buffer.
     #[inline]
     #[must_use]
@@ -366,6 +405,23 @@ mod tests {
 
         buffer.detach(&JsValue::undefined()).unwrap();
         assert_eq!(buffer.to_vec(), None);
+    }
+
+    #[test]
+    fn external_view_pins_owner_until_collected() {
+        let ctx = &mut Context::default();
+        let buffer = JsArrayBuffer::new(8, ctx).unwrap();
+        let ptr = std::ptr::NonNull::from(&mut buffer.data_mut().unwrap()[1]);
+        // SAFETY: the view retains its owner, and the accesses below are sequential.
+        let view =
+            unsafe { JsArrayBuffer::from_external(ptr, 4, Some(buffer.clone()), ctx) }.unwrap();
+        view.data_mut().unwrap()[0] = 23;
+        assert_eq!(buffer.data().unwrap()[1], 23);
+        assert!(buffer.detach(&JsValue::undefined()).is_err());
+        assert!(view.detach(&JsValue::undefined()).is_err());
+        drop(view);
+        boa_gc::force_collect();
+        assert!(buffer.detach(&JsValue::undefined()).is_ok());
     }
 
     #[test]
