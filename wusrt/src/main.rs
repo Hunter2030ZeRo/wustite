@@ -1,0 +1,122 @@
+//! `WusRT` runs ES modules in Wustite. The host owns all terminal and process handles.
+mod fetch;
+mod host;
+mod loader;
+mod process;
+mod terminal;
+
+use boa_engine::{
+    Context, JsError, JsResult, JsValue, NativeFunction, Source, builtins::promise::PromiseState,
+    js_string, property::Attribute,
+};
+use boa_runtime::extensions::{ConsoleExtension, FetchExtension};
+use clap::{Parser, Subcommand};
+use loader::Loader;
+use std::{
+    io::{self, Write},
+    path::PathBuf,
+    process::ExitCode,
+    rc::Rc,
+};
+
+#[derive(Parser)]
+#[command(name = "wrt", version, about)]
+struct Cli {
+    #[command(subcommand)]
+    command: Action,
+}
+
+#[derive(Subcommand)]
+enum Action {
+    #[command(about = "Run a JavaScript or TypeScript ES module with local user privileges")]
+    Run {
+        /// Entry module.
+        file: PathBuf,
+        /// Arguments passed to the application.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+}
+
+fn main() -> ExitCode {
+    let Cli {
+        command: Action::Run { file, args },
+    } = Cli::parse();
+    match run(&file, args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            drop(writeln!(io::stderr(), "wrt: {err}"));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(file: &std::path::Path, arguments: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
+    rustls::crypto::ring::default_provider()
+        .install_default()
+        .map_err(|_| "cannot install TLS provider")?;
+    let file = file
+        .canonicalize()
+        .map_err(|err| format!("{}: {err}", file.display()))?;
+    let loader = Rc::new(Loader::new());
+    let executor = Rc::new(boa_engine::job::SimpleJobExecutor::new());
+    let mut context = Context::builder()
+        .job_executor(executor)
+        .module_loader(loader.clone())
+        .build()?;
+    let mut argv = vec![
+        std::env::current_exe()?.display().to_string(),
+        file.display().to_string(),
+    ];
+    argv.extend(arguments);
+    let result = execute(&mut context, &loader, &file, &argv);
+    // Restore the terminal even if a JS error interrupts the renderer.
+    drop(context.remove_data::<host::Host>());
+    result.map_err(|err| err.into_erased(&mut context).into())
+}
+
+fn execute(
+    ctx: &mut Context,
+    loader: &Loader,
+    file: &std::path::Path,
+    argv: &[String],
+) -> JsResult<()> {
+    boa_runtime::register(
+        (
+            ConsoleExtension::default(),
+            FetchExtension(fetch::Http::new()?),
+        ),
+        None,
+        ctx,
+    )?;
+    ctx.insert_data(host::Host::default());
+    ctx.register_global_builtin_callable(
+        js_string!("__wusrt"),
+        2,
+        NativeFunction::from_fn_ptr(host::call),
+    )?;
+    let values = JsValue::from_json(&serde_json::json!(argv), ctx)?;
+    ctx.register_global_property(js_string!("__argv"), values, Attribute::CONFIGURABLE)?;
+    ctx.eval(Source::from_bytes(include_str!("bootstrap.js")))?;
+    let module = loader.load(file, ctx)?;
+    let promise = module.load_link_evaluate(ctx);
+    // A rejected entry must not keep polling a renderer or orphan a child.
+    let stop = NativeFunction::from_fn_ptr(|_, _, ctx| {
+        if let Some(executor) = ctx.downcast_job_executor::<boa_engine::job::SimpleJobExecutor>() {
+            executor
+                .get_cancellation_token()
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(JsValue::undefined())
+    })
+    .to_js_function(ctx.realm());
+    promise.catch(stop, ctx)?;
+    ctx.run_jobs()?;
+    match promise.state() {
+        PromiseState::Fulfilled(_) => Ok(()),
+        PromiseState::Pending => Err(
+            boa_engine::js_error!(TypeError: "module evaluation ended with an unresolved promise"),
+        ),
+        PromiseState::Rejected(err) => Err(JsError::from_opaque(err)),
+    }
+}

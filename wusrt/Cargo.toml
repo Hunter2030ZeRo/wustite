@@ -1,0 +1,45 @@
+[package]
+name = "wusrt"
+description = "JavaScript and TypeScript command-line runtime powered by Wustite"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[[bin]]
+name = "wrt"
+path = "src/main.rs"
+
+[features]
+default = ["jit"]
+jit = ["boa_engine/jit"]
+
+[dependencies]
+boa_engine = { workspace = true, features = ["intl_bundled", "annex-b"] }
+boa_runtime = { workspace = true, features = ["process"] }
+serde_json.workspace = true
+cow-utils.workspace = true
+rustls.workspace = true
+boa_gc.workspace = true
+http.workspace = true
+reqwest.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "time"] }
+unicode-width = "0.2"
+unicode-segmentation = "1"
+clap = { workspace = true, features = ["derive"] }
+
+oxc_allocator = "=0.158.0"
+oxc_parser = "=0.158.0"
+oxc_span = "=0.158.0"
+oxc_semantic = "=0.158.0"
+oxc_transformer = "=0.158.0"
+oxc_codegen = "=0.158.0"
+oxc_resolver = "11"
+crossterm = "0.29"
+
+[target.'cfg(unix)'.dependencies]
+command-fds = "0.3"
+
+[lints]
+workspace = true

@@ -347,22 +347,42 @@ for a pure forward loop with `i++`, a strict upper bound, up to four
 read-only views and at most one data-dependent branch. An in-place
 increment and a copy/increment/copy sequence are both supported. The
 graph shares loads within a view and tracks each view separately.
-Numeric inputs include F64, F32, I32 and guarded numeric row projections.
-Latin-1 and UTF-16 loads produce code units for single-unit comparisons.
-Constants stay live across iterations. An inline temporary must have a
-definition on every path that reads it. Phi inputs describe the next
-accumulator values on each path. Only expressions needed by the comparison
+The graph accepts F64, F32, signed and unsigned 8-, 16- and 32-bit
+elements and guarded numeric row projections. Latin-1 and UTF-16 loads
+produce code units for comparisons. The prelude can hoist the first code
+unit, numeric fields and constants. The loop can use the index in
+arithmetic, divide in source order and branch on numeric negation (`!x`).
+Conversions from F32 and integers clear the destination register first
+to avoid inheriting an upper-lane dependency from the previous iteration.
+
+For a single accumulator updated by adding or subtracting an invariant,
+Inferno checks that both operands round-trip through signed i32. With at
+most 65,536 iterations per batch, the product and every partial sum have
+magnitude below 2⁴⁸. All are exact in binary64. A positive iteration
+count preserves the sign of a zero addend. Inferno can therefore replace
+the prefix with one multiplication and one addition or subtraction.
+Other numeric inputs retain the original sequence of operations.
+
+An inline temporary must have a definition on every path that reads it.
+Phi inputs describe the next accumulator values on each path.
+Only expressions needed by the comparison
 or backedge are emitted. XMM registers are recycled at last use. Excess
 register pressure, unsupported operations, unsafe copies and ambiguous
 temporary lifetimes leave the general kernel in charge.
 
 The fast path checks incoming numeric tags and the index once per batch.
-Both the index and bound must be exact integers in [0, 2³¹ − 1]. Each
-borrowed view must cover the bound. A shorter view takes the checked
-path even if the other views are long enough. The fast path uses the
-smaller of the remaining iterations and the poll budget, reserving one
-iteration for the general kernel. This restores all VM temporaries and
-tags at a poll or loop exit. Failed entry checks leave the private frame
+The bound may be a literal, a field or a numeric slot with no writes
+anywhere in the loop. Both index and bound must be exact integers in
+[0, 2³¹ − 1]. Each borrowed view must cover the bound for direct indexing.
+For `view[i % k]` with one positive constant divisor, every view must
+cover `k` elements. Inferno masks power-of-two indices. For other divisors
+it computes the initial remainder once, then increments and wraps the
+index. Mixed direct and cyclic indexing stays in the checked kernel.
+
+The fast path uses the smaller of the remaining iterations and the poll
+budget, reserving one iteration for the general kernel. This restores
+all VM temporaries and tags at a poll or loop exit.
+Failed entry checks leave the private frame
 unchanged. See the [numeric](jit-reductions.md) and [mixed workload](jit-coverage.md)
 comparisons for measurements.
 
