@@ -92,6 +92,27 @@ fn loop_input(block: &CodeBlock, id: RegionId) -> Option<Input<'_>> {
     map.input(id)
 }
 
+impl crate::Context {
+    /// Disable runtime native compilation for the lifetime of this context.
+    /// Only installed Inferno images can run. All other sites interpret,
+    /// including previously compiled JIT loops and cached array callbacks.
+    pub fn enable_inferno_aot_only(&mut self) {
+        self.vm.inferno_aot_only = true;
+    }
+
+    // Native functions and resumed generators can enter via different frame
+    // paths. Check the live stack so an installed block also covers callees.
+    pub(crate) fn inferno_aot_only(&self) -> bool {
+        self.vm.inferno_aot_only
+            || self
+                .vm
+                .frames
+                .iter()
+                .rev()
+                .any(|f| f.code_block.jit_profile.has_aot.get())
+    }
+}
+
 impl CodeBlock {
     /// Compile a complete loop before calling the function. The region index
     /// follows the order of [`Self::loop_offsets`]. No profile is required.
@@ -171,6 +192,8 @@ impl InfernoAot {
 
     /// Install this loop before its first backedge. The VM still checks
     /// runtime limits, types and overflow. No optimizer or emitter runs here.
+    /// A successful install disables tiering throughout this block and its
+    /// dynamic callees. Uninstalled loops in that scope interpret.
     ///
     /// # Errors
     /// Rejects incompatible blocks and occupied sites. On failure no code
@@ -210,6 +233,8 @@ impl InfernoAot {
                     Some(Box::new(NumberCode::from_aot(*plan, page, &counters)));
             }
         }
+        state.aot.set(true);
+        block.jit_profile.has_aot.set(true);
         state.checked_number.set(true);
         state.cached_summary.set(Some(input.summary));
         state.admitted_at.set(1);

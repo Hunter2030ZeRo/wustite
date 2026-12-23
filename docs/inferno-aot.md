@@ -6,8 +6,20 @@ as tier 3 before the function's first call. It never needs to allocate an
 executable page. The consumer can load the artifact in a fresh process.
 
 The VM still compiles the JavaScript source to bytecode, runs the function
-prologue and handles the code outside the selected loop. Other loops keep
-normal tiering. The image is specific to this engine build and requires
+prologue and handles the code outside the selected loop. Only installed Inferno images run as native code in AOT mode.
+Loops without images, unsupported bytecode and failed guards use the
+interpreter. No runtime compilation, tier promotion or cached JIT array
+callbacks are allowed in that scope.
+
+Call `context.enable_inferno_aot_only()` before evaluating source to apply
+this mode to the entire context, including initialization and later jobs.
+The example does this for `compile`, `compile-hot` and `run-trusted`.
+A successful `image.install(block)` also puts the block and its dynamic
+callees in AOT mode even when called from a normal JIT context. A rejected
+installation leaves the existing mode unchanged. The Cargo feature makes
+both APIs available. Ordinary JIT contexts still use all three tiers.
+
+The image is specific to this engine build and requires
 the original function's bytecode. It cannot run as a standalone program.
 
 ## Try it
@@ -89,7 +101,7 @@ same printed numbers. Every AOT run committed 149,997 iterations in
 Inferno with no JIT compiles or bailouts. Loading each image against
 a different function failed with `Mismatch`. Unit tests also check
 bitwise results, malformed records, overflow, retry, iteration limits
-and a function containing both JIT and AOT loops.
+and a function with an installed loop and an interpreted loop.
 
 [Recorded samples](measurements/jit-linux-x86_64/aot.csv) were taken on
 an Intel Core Ultra 9 185H with Rust 1.100.1. The table gives medians
@@ -149,6 +161,6 @@ echo '(function(n){let x=0;while(x<n)x++;return x;})' > "$dir/count.js"
 
 `compile-hot` skips unsupported candidates and emits one eligible scalar
 loop. The normal native-image trust requirements apply to `run-trusted`.
-An embedder may install the selected image after importing hints and leave
-the remaining sites to the JIT. Regenerate older images after the change
+An embedder may install multiple selected images after importing hints.
+Remaining sites in the block interpret even when marked hot. Regenerate older images after the change
 to the Number frame and guard return convention.

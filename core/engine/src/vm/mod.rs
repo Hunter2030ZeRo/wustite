@@ -105,6 +105,8 @@ pub struct Vm {
     /// [`JsObject::call`](crate::object::JsObject::call) and
     /// [`JsObject::construct`](crate::object::JsObject::construct).
     pub(crate) host_call_depth: usize,
+    #[cfg(all(feature = "inferno-aot", target_arch = "x86_64", target_os = "linux"))]
+    pub(crate) inferno_aot_only: bool,
 
     pub(crate) shadow_stack: ShadowStack,
 
@@ -432,6 +434,8 @@ impl Vm {
             runtime_limits: RuntimeLimits::default(),
             native_active_function: None,
             host_call_depth: 0,
+            #[cfg(all(feature = "inferno-aot", target_arch = "x86_64", target_os = "linux"))]
+            inferno_aot_only: false,
             shadow_stack: ShadowStack::default(),
             #[cfg(feature = "trace")]
             trace: false,

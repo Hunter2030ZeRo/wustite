@@ -110,7 +110,7 @@ fn mismatches_leave_normal_jit_available() {
 }
 
 #[test]
-fn selected_site_coexists_with_jit_and_checks_scalar_literals() {
+fn selected_site_disables_sibling_tiering_and_checks_scalar_literals() {
     let ctx = &mut Context::default();
     let src =
         "(function(n){let i=0;while(i<n)i++;let x=0.25;for(let j=0;j<n;j++)x=x*0.5+j;return x+i;})";
@@ -127,7 +127,10 @@ fn selected_site_coexists_with_jit_and_checks_scalar_literals() {
     let mut counters = fun.codeblock().jit_loop_stats();
     let first = counters.next().unwrap();
     let second = counters.next().unwrap();
-    assert!(!first.aot_loaded && first.iterations[0] > 0);
+    assert!(!first.aot_loaded);
+    assert_eq!(first.iterations, [0; 3]);
+    assert_eq!(first.admitted_at, 0);
+    assert_eq!(first.compile_ns, [0; 3]);
     assert!(second.aot_loaded);
     assert_eq!(second.iterations, [0, 0, 1999]);
 }
@@ -203,4 +206,36 @@ fn profile_roundtrip_seeds_fresh_jit_and_aot_only_after_validation() {
         assert_eq!(s.aot_loaded, aot);
         assert_eq!(s.iterations.iter().sum::<u64>(), 39);
     }
+}
+
+#[test]
+fn aot_scope_suppresses_nested_warm_jit_and_context_mode_covers_cold_code() {
+    let ctx = &mut Context::default();
+    let callee = function(
+        ctx,
+        "function count(n){let i=0;while(i<n)i++;return i} count",
+    );
+    let caller = function(
+        ctx,
+        "(function(n){let i=0;while(i<n)i++;return i+count(n)})",
+    );
+    assert_eq!(call(ctx, &callee, 500), 500.);
+    let warm = stats(&callee).iterations;
+    assert!(warm[0] > 0);
+    install(&caller, &compile(&caller, 0).unwrap()).unwrap();
+    assert_eq!(call(ctx, &caller, 1000), 2000.);
+    assert_eq!(stats(&caller).iterations, [0, 0, 999]);
+    assert_eq!(stats(&callee).iterations, warm);
+    assert_eq!(call(ctx, &callee, 500), 500.);
+    let after = stats(&callee).iterations;
+    assert!(after[0] > warm[0]);
+    ctx.enable_inferno_aot_only();
+    assert_eq!(call(ctx, &callee, 500), 500.);
+    assert_eq!(stats(&callee).iterations, after);
+    let cold = function(ctx, COUNT);
+    assert_eq!(call(ctx, &cold, 500), 500.);
+    assert_eq!(stats(&cold).admitted_at, 0);
+    install(&cold, &compile(&cold, 0).unwrap()).unwrap();
+    assert_eq!(call(ctx, &cold, 500), 500.);
+    assert_eq!(stats(&cold).iterations, [0, 0, 499]);
 }

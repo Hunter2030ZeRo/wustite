@@ -186,6 +186,10 @@ pub(crate) fn batch(
     {
         return None;
     }
+    #[cfg(feature = "inferno-aot")]
+    if ctx.inferno_aot_only() {
+        return None;
+    }
     ctx.check_runtime_limits().ok()?;
     let fun = callback.downcast_ref::<OrdinaryFunction>()?;
     let code = fun.codeblock();
@@ -359,4 +363,20 @@ fn cached_array_callbacks_reload_captures_and_replay_conversions() {
         8.
     );
     assert_eq!(eval("hits"), 256.);
+}
+
+#[cfg(all(test, feature = "inferno-aot", not(feature = "fuzz")))]
+#[test]
+fn aot_only_skips_callback_codegen() {
+    use crate::Source;
+    CACHE.with(|cache| cache.borrow_mut().clear());
+    let ctx = &mut Context::default();
+    ctx.enable_inferno_aot_only();
+    let v = ctx
+        .eval(Source::from_bytes(
+            "Array(256).fill(5).map(x=>x+2).filter(x=>x>0).reduce((x,y)=>x+y,0)",
+        ))
+        .unwrap();
+    assert_eq!(v.as_number(), Some(1792.));
+    CACHE.with(|cache| assert!(cache.borrow().is_empty()));
 }

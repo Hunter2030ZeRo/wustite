@@ -23,6 +23,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err(USAGE.into());
     };
     let ctx = &mut Context::default();
+    if matches!(command.as_str(), "compile" | "compile-hot" | "run-trusted") {
+        ctx.enable_inferno_aot_only();
+    }
     let src = fs::read_to_string(source)?;
     let function = ctx
         .eval(Source::from_bytes(&src))?

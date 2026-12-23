@@ -35,6 +35,8 @@ const COLOR_TRAFFIC: u64 = 65_536;
 
 #[derive(Default)]
 struct State {
+    #[cfg(feature = "inferno-aot")]
+    aot: Cell<bool>,
     #[cfg(feature = "jit-profile")]
     profiled_hot: Cell<bool>,
     hits: Cell<u32>,
@@ -63,6 +65,8 @@ impl std::fmt::Debug for State {
 /// Allocate mutable state only after an eligible backedge executes.
 #[derive(Default, Debug)]
 pub(crate) struct Profile {
+    #[cfg(feature = "inferno-aot")]
+    has_aot: Cell<bool>,
     sites: OnceCell<Box<[State]>>,
     #[cfg(feature = "jit-graviton")]
     pub(super) policy: Cell<PromotionPolicy>,
@@ -88,6 +92,8 @@ impl Clone for Profile {
     fn clone(&self) -> Self {
         Self {
             sites: OnceCell::new(),
+            #[cfg(feature = "inferno-aot")]
+            has_aot: Cell::new(false),
             #[cfg(feature = "jit-graviton")]
             policy: self.policy.clone(),
         }
@@ -369,6 +375,18 @@ pub(in crate::vm) fn on_backedge(ctx: &mut Context, tail: u32, recorder: &mut Op
     if head != ctx.vm.frame().pc {
         return;
     }
+    // Decide before allocating states, sampling admission, reading a hot
+    // profile or using an already warm JIT cache.
+    #[cfg(feature = "inferno-aot")]
+    if ctx.inferno_aot_only()
+        && !block
+            .jit_profile
+            .sites
+            .get()
+            .is_some_and(|sites| sites[id.0 as usize].aot.get())
+    {
+        return;
+    }
     let states = block.jit_profile.states(len);
     let state = &states[id.0 as usize];
     let hits = state.hits.get();
@@ -488,7 +506,9 @@ fn run_ready(
         }
         if let Some(code) = cache.as_mut() {
             #[cfg(all(feature = "jit-graviton", not(feature = "jit-number-bench")))]
-            code.promote();
+            if code.tier() < 2 {
+                code.promote();
+            }
             // A trial can switch executables after this batch completes.
             let ran_tier = code.tier();
             let Some((n, values, len, recovered)) = code.run(ctx) else {
@@ -577,9 +597,11 @@ fn run_ready(
             state.hits.set(0);
             return;
         }
-        #[cfg(feature = "jit-graviton")]
-        active.promote();
-        active.maybe_recolor(&summary);
+        if active.code.tier() < 3 {
+            #[cfg(feature = "jit-graviton")]
+            active.promote();
+            active.maybe_recolor(&summary);
+        }
         active
     } else {
         if trace.is_none() && has_branch(source()) {
