@@ -1,16 +1,6 @@
 (() => {
   // Line-oriented duplex IPC over a fourth stdio descriptor.
-  class Events {
-    listeners = new Map();
-    on(name, fn) {
-      if (!this.listeners.has(name)) this.listeners.set(name, []);
-      this.listeners.get(name).push(fn);
-      return this;
-    }
-    emit(name, value) {
-      for (const cb of this.listeners.get(name) ?? []) cb(value);
-    }
-  }
+  const Events = __builtins.get("events");
 
   function spawn(file, args, options) {
     if (options?.stdio?.join(",") !== "ignore,ignore,ignore,pipe") {
@@ -38,7 +28,7 @@
     };
     pipe.destroy = () => {
       pipe.destroyed = true;
-      pipe.listeners.clear();
+      pipe.removeAllListeners();
     };
     __wusrtEvents.child(id, (name, value) => {
       if (name === "exit") {

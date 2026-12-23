@@ -19,7 +19,7 @@ def main():
     parser.add_argument("binary", type=Path)
     parser.add_argument("--node", default="node")
     args = parser.parse_args()
-    for case, options in [("os", ["interfaces"])]:
+    for case, options in [("os", ["interfaces"]), ("path", []), ("events", [])]:
         reference = probe([args.node], case, options)
         actual = probe([args.binary.resolve(), "run"], case, options)
         if reference != actual:

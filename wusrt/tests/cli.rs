@@ -211,3 +211,51 @@ fn os_builtin_shares_live_host_queries() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[test]
+fn path_flavors_and_event_dispatch() {
+    for (name, count) in [("path.mjs", 46), ("events.mjs", 24)] {
+        let out = fixture(name);
+        assert!(
+            out.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let values: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(values.len(), count);
+        if name == "events.mjs" {
+            assert_eq!(
+                serde_json::Value::Array(values),
+                serde_json::json!([
+                    10,
+                    3,
+                    true,
+                    true,
+                    "p",
+                    "f1",
+                    "f1",
+                    "f2",
+                    true,
+                    true,
+                    false,
+                    "a",
+                    "f4",
+                    "a",
+                    "monitorx",
+                    "x",
+                    [1, 2],
+                    0,
+                    [3],
+                    [4],
+                    "ABORT_ERR",
+                    0,
+                    0,
+                    "rejected"
+                ])
+            );
+        } else {
+            assert_eq!(values[2][1], "//");
+            assert_eq!(values[5][3], ".config");
+        }
+    }
+}

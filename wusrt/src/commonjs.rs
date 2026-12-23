@@ -21,9 +21,11 @@ pub(super) fn install(
         3,
         NativeFunction::from_fn_ptr(call),
     )?;
-    ctx.eval(Source::from_bytes(include_str!("child_process.js")))?;
     ctx.eval(Source::from_bytes("globalThis.__builtins = new Map()"))?;
     ctx.eval(Source::from_bytes(include_str!("os.js")))?;
+    ctx.eval(Source::from_bytes(include_str!("path.js")))?;
+    ctx.eval(Source::from_bytes(include_str!("events.js")))?;
+    ctx.eval(Source::from_bytes(include_str!("child_process.js")))?;
     let manifest = ctx.eval(Source::from_bytes(include_str!("modules.js")))?;
     serde_json::from_str(&manifest.to_string(ctx)?.to_std_string_escaped())
         .map_err(JsError::from_rust)
