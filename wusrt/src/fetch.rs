@@ -9,7 +9,7 @@ use std::{cell::RefCell, rc::Rc, time::Duration};
 #[derive(Debug, Trace, Finalize, JsData)]
 pub(super) struct Http {
     #[unsafe_ignore_trace]
-    runtime: tokio::runtime::Runtime,
+    pub(super) runtime: tokio::runtime::Runtime,
     #[unsafe_ignore_trace]
     client: reqwest::Client,
 }

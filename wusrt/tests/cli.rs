@@ -267,3 +267,26 @@ fn node_path_events_and_buffer() {
         }
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn fs_sync_callbacks_and_promises_share_binary_files() {
+    let temp = tempfile::tempdir().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_wrt"))
+        .args(["run", "tests/fixtures/fs.mjs"])
+        .arg(temp.path())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let values: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(values[12], "00ff74657374");
+    assert_eq!(values[17], "한글");
+    assert_eq!(values[19][0], "EEXIST");
+    assert_eq!(values[20][0], "ENOENT");
+    assert_eq!(values[23], "00ff74657374");
+    assert!(temp.path().read_dir().unwrap().next().is_none());
+}

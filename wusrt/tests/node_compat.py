@@ -2,15 +2,19 @@
 import argparse
 import json
 import subprocess
+import tempfile
 from pathlib import Path
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 
 
 def probe(command, case, args):
-    output = subprocess.check_output(
-        [*command, FIXTURES / f"{case}.mjs", *args], text=True, timeout=30
-    )
+    with tempfile.TemporaryDirectory() as temp:
+        output = subprocess.check_output(
+            [*command, FIXTURES / f"{case}.mjs", *([temp] if case == "fs" else args)],
+            text=True,
+            timeout=30,
+        )
     return json.loads(output)
 
 
@@ -19,8 +23,9 @@ def main():
     parser.add_argument("binary", type=Path)
     parser.add_argument("--node", default="node")
     args = parser.parse_args()
-    cases = [("os", ["interfaces"]), ("path", []), ("events", []), ("buffer", [])]
-    if subprocess.run([args.node, "-e", "process.exit(require('module').isBuiltin('node:ffi') ? 0 : 1)"]).returncode == 0:
+    cases = [("os", ["interfaces"]), ("path", []), ("events", []), ("buffer", []), ("fs", [])]
+    check_ffi = "process.exit(require('module').isBuiltin('node:ffi') ? 0 : 1)"
+    if subprocess.run([args.node, "-e", check_ffi]).returncode == 0:
         cases.append(("ffi-node", []))
     else:
         print("ffi-node: skipped, Node.js does not provide node:ffi")

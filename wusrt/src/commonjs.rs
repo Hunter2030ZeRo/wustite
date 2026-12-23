@@ -27,6 +27,7 @@ pub(super) fn install(
     ctx.eval(Source::from_bytes(include_str!("path.js")))?;
     ctx.eval(Source::from_bytes(include_str!("events.js")))?;
     ctx.eval(Source::from_bytes(include_str!("child_process.js")))?;
+    crate::fs::install(ctx)?;
     let manifest = ctx.eval(Source::from_bytes(include_str!("modules.js")))?;
     serde_json::from_str(&manifest.to_string(ctx)?.to_std_string_escaped())
         .map_err(JsError::from_rust)

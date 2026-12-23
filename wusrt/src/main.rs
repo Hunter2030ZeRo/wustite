@@ -2,6 +2,7 @@
 mod commonjs;
 mod fetch;
 mod ffi;
+mod fs;
 mod host;
 mod loader;
 mod os;
@@ -95,11 +96,10 @@ fn execute(
     argv: &[String],
     allow_ffi: bool,
 ) -> JsResult<()> {
+    let http = fetch::Http::new()?;
+    ctx.insert_data(http.runtime.handle().clone());
     boa_runtime::register(
-        (
-            ConsoleExtension::default(),
-            FetchExtension(fetch::Http::new()?),
-        ),
+        (ConsoleExtension::default(), FetchExtension(http)),
         None,
         ctx,
     )?;
