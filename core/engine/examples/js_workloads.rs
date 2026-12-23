@@ -19,6 +19,10 @@ fn main() {
     writeln!(io::stdout(),
         "case,cold_ns,median_ns,p95_ns,native_pct,compile_ns,bailouts,sd_iters,graviton_iters,inferno_iters,checksum"
     ).expect("write to stdout");
+    if std::env::args().any(|arg| arg == "--branches") {
+        branches();
+        return;
+    }
     if std::env::args().any(|arg| arg == "--coverage") {
         coverage();
         return;
@@ -27,6 +31,26 @@ fn main() {
         extended();
     }
     workloads(bench);
+}
+
+fn branches() {
+    let pixels = "Uint8Array.from({length:16384},(_,i)=>i*53)";
+    for (name, src) in [
+        (
+            "three_way",
+            "(function(a){let s=0;for(let i=0;i<a.length;i++){let x=a[i];if(x<64)s+=x;else if(x<192)s-=x;else s+=1;}return s;})",
+        ),
+        (
+            "two_diamonds",
+            "(function(a){let s=0;for(let i=0;i<a.length;i++){let x=a[i];if(x>32)s+=x;if(x>160)s-=2;}return s;})",
+        ),
+        (
+            "four_way",
+            "(function(a){let s=0;for(let i=0;i<a.length;i++){let x=a[i];if(x<64)s+=x;else if(x<128)s-=x;else if(x<192)s+=1;else s-=1;}return s;})",
+        ),
+    ] {
+        bench(name, src, &[pixels], N, 31);
+    }
 }
 
 fn coverage() {
@@ -182,6 +206,15 @@ fn workloads(mut bench: impl FnMut(&str, &str, &[&str], usize, usize)) {
     }
 }
 
+fn warmups(name: &str) -> usize {
+    // Allow adaptive promotion while keeping the interpreter-only control short.
+    if name != "strings/concat" && std::env::args().any(|arg| arg == "--hot") {
+        768
+    } else {
+        3
+    }
+}
+
 fn bench(name: &str, src: &str, inputs: &[&str], n: usize, samples: usize) {
     let ctx = &mut Context::default();
     ctx.runtime_limits_mut().set_loop_iteration_limit(1_000_000);
@@ -238,7 +271,7 @@ fn bench(name: &str, src: &str, inputs: &[&str], n: usize, samples: usize) {
     let expected = run(ctx);
     assert_eq!(cold.to_bits(), expected.to_bits(), "{name}");
     ctx.runtime_limits_mut().set_loop_iteration_limit(u64::MAX);
-    for _ in 0..3 {
+    for _ in 0..warmups(name) {
         assert_eq!(run(ctx).to_bits(), expected.to_bits(), "{name}");
     }
     let before = stats();

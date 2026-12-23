@@ -771,7 +771,7 @@ fn kind(base: &JsValue) -> Option<Kind> {
     typed_kind(obj.downcast_ref::<TypedArray>()?.kind())
 }
 
-fn typed_kind(format: TypedArrayKind) -> Option<Kind> {
+pub(super) fn typed_kind(format: TypedArrayKind) -> Option<Kind> {
     match format {
         TypedArrayKind::Float64 => Some(Kind::F64),
         TypedArrayKind::Float32 => Some(Kind::F32),

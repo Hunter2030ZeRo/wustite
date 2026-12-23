@@ -343,8 +343,8 @@ copies can use a register move, and two proven `"number"` tags let the
 compiler fold the comparison. A branch target clears that evidence.
 
 Inferno can also build [a local SSA graph](../core/engine/src/vm/jit/compiler/inferno/number/reduction.rs)
-for a pure forward loop with `i++`, a strict upper bound, up to four
-read-only views and at most one data-dependent branch. An in-place
+for a forward loop with `i++`, a strict upper bound and up to four
+views, including any destination aliases. An in-place
 increment and a copy/increment/copy sequence are both supported. The
 graph shares loads within a view and tracks each view separately.
 The graph accepts F64, F32, signed and unsigned 8-, 16- and 32-bit
@@ -364,11 +364,28 @@ the prefix with one multiplication and one addition or subtraction.
 Other numeric inputs retain the original sequence of operations.
 
 An inline temporary must have a definition on every path that reads it.
-Phi inputs describe the next accumulator values on each path.
-Only expressions needed by the comparison
-or backedge are emitted. XMM registers are recycled at last use. Excess
-register pressure, unsupported operations, unsafe copies and ambiguous
+For pure loops Inferno expands forward branches into a decision tree with
+at most 15 nodes (eight leaves). Each leaf selects the next accumulator
+values. A temporary assigned only on some paths retains its previous bits
+and tag on the other paths. The compiler emits expressions needed by
+comparisons, writes and backedges. XMM registers are recycled at last use.
+Excess register pressure, unsupported operations, unsafe copies and ambiguous
 temporary lifetimes leave the general kernel in charge.
+
+Straight-line loops may update a single guarded destination. An indexed
+write must use the induction variable. Inferno checks every view length
+once, writes the private scratch buffer in program order, and reloads
+converted elements after a store even through another view of the same
+destination. If integer conversion fails, the kernel reports the number
+of completed iterations so the VM can discard scratch and replay them.
+The usual runtime checks for aliasing and array layout still apply.
+
+For an own numeric data field, XMM14 holds the current value across
+iterations. If the loop overwrites the field without reading it and has
+no other loop-carried outputs, only the last assignment in the prefix is
+needed. The checked final iteration still executes. Conditional writes,
+multiple destinations and unsupported index patterns cannot use this
+specialization.
 
 The fast path checks incoming numeric tags and the index once per batch.
 The bound may be a literal, a field or a numeric slot with no writes
@@ -611,6 +628,12 @@ to the original suite. They cover eight receiver shapes, single UTF-16
 code-unit comparisons, numeric array writes, own property writes and a
 binary callback. The store cases overwrite existing slots with deterministic
 values so every timed call has the same expected result.
+
+Use `--branches` separately for three-way and four-way decisions and
+two consecutive conditionals. Add `--hot` to any suite with the `jit`
+feature to warm up eligible workloads for 768 calls before sampling.
+Check the per-tier iteration columns to see which code actually ran.
+The interpreter-only string concatenation control keeps three warmups.
 
 For a before/after comparison, copy the current example into the baseline
 checkout and build it there with `jit-inferno`. Save that executable as

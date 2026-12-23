@@ -1,7 +1,8 @@
-//! Multi-view numeric reductions. Build SSA for a pure iteration, following
-//! at most one data-dependent diamond. The checked kernel runs the last
-//! iteration so every VM temporary and tag is materialized at the poll.
+//! Counted Number loops. The checked kernel runs the last iteration
+//! so every VM temporary and tag is materialized at the poll. Only the
+//! private property and scratch views can change before batch commit.
 use super::{Frame, Inst, Kernel, Kind, N, O, VIEW_BASE, View, Writer};
+use crate::vm::jit::compiler::number::typed_kind;
 use std::mem::offset_of;
 
 type Id = usize;
@@ -10,7 +11,10 @@ type Id = usize;
 // expressions, including repeated reads from the immutable view at i.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Expr {
-    Element(u8),
+    // A read after a store must observe the converted value in scratch.
+    Element(u8, bool),
+    Store(u8, Id),
+    Property,
     Induction,
     First(u8),
     Field(u8),
@@ -70,15 +74,24 @@ enum Address {
     Cyclic(i32),
 }
 
+// Preorder decision tree. The true edge falls through and the false edge
+// points to another entry. A leaf selects one operand of each phi.
+enum Exit {
+    Test(Condition, usize),
+    Leaf(Vec<(u8, Id)>),
+}
+
 struct Reduction {
     index: u8,
     bound: Bound,
     address: Option<Address>,
     inputs: u16,
+    partial: u16,
     nodes: Vec<Expr>,
-    // (loop-carried VM slot, next value if true, next value if false)
-    phis: Vec<(u8, Id, Id)>,
-    condition: Option<Condition>,
+    outputs: u16,
+    exits: Vec<Exit>,
+    property: Option<Id>,
+    stored: bool,
 }
 
 fn copy(op: Inst) -> Option<(u8, u8)> {
@@ -90,26 +103,7 @@ fn copy(op: Inst) -> Option<(u8, u8)> {
 
 impl Reduction {
     fn read(kernel: Kernel<'_>) -> Option<Self> {
-        if kernel.slots > kernel.width
-            || kernel.width > N
-            || kernel.arrays.len() > VIEW_BASE.len()
-            || kernel.arrays.iter().any(|&(_, kind)| {
-                !matches!(
-                    kind,
-                    Kind::U8
-                        | Kind::I8
-                        | Kind::U16
-                        | Kind::I16
-                        | Kind::U32
-                        | Kind::F64
-                        | Kind::I32
-                        | Kind::F32
-                        | Kind::Latin1
-                        | Kind::Utf16
-                        | Kind::Records(_)
-                        | Kind::Column(_)
-                )
-            })
+        if kernel.slots > kernel.width || kernel.width > N || kernel.arrays.len() > VIEW_BASE.len()
         {
             return None;
         }
@@ -200,44 +194,100 @@ impl Reduction {
             bound,
             address: None,
             inputs: 0,
+            partial: 0,
             nodes: Vec::new(),
-            phis: Vec::new(),
-            condition: None,
+            outputs: 0,
+            exits: Vec::new(),
+            property: None,
+            stored: false,
         };
-        let mut yes = state;
-        let branch = graph.walk(kernel, &mut yes, step + header + 1)?;
-        let mut no = yes;
-        if let Flow::Branch(test, then_pc, else_pc) = branch {
-            graph.condition = Some(test);
-            if !matches!(graph.walk(kernel, &mut yes, then_pc)?, Flow::Complete)
-                || !matches!(graph.walk(kernel, &mut no, else_pc)?, Flow::Complete)
-            {
+        let mut leaves = Vec::new();
+        graph.paths(kernel, state, step + header + 1, &mut leaves)?;
+        let visible = (1u16 << kernel.slots) - 1;
+        for leaf in &leaves {
+            if !matches!(leaf.slots[index as usize], Value::Index) {
                 return None;
             }
+            graph.partial |= (leaf.written ^ leaves[0].written) & visible;
         }
-        // A temporary written on only one path can survive the last iteration.
-        // Carry it explicitly or decline the specialization.
-        let visible = (1u16 << kernel.slots) - 1;
-        if (yes.written ^ no.written) & visible & !graph.inputs != 0
-            || graph.inputs & kernel.roots != 0
-            || (matches!(graph.address, Some(Address::Cyclic(_)))
-                && graph.nodes.contains(&Expr::Induction))
-            || !matches!(yes.slots[index as usize], Value::Index)
-            || !matches!(no.slots[index as usize], Value::Index)
-        {
+        // A conditionally assigned temporary may enter as undefined. If
+        // its incoming value is never consumed, carry its bits and clear
+        // the tag only on paths where the numeric assignment executes.
+        graph.partial &= !graph.inputs;
+        graph.inputs |= graph.partial;
+        if graph.inputs & kernel.roots != 0 {
             return None;
         }
+        // Only incoming values that change need a backedge copy. Collect
+        // those copies per leaf in the same order as the depth-first walk.
         for i in 0..kernel.slots {
-            if graph.inputs & (1 << i) != 0 {
-                let (Value::Number(a), Value::Number(b)) = (yes.slots[i], no.slots[i]) else {
-                    return None;
-                };
-                if a != i || b != i {
-                    graph.phis.push((i as u8, a, b));
+            if graph.inputs & (1 << i) == 0
+                || leaves
+                    .iter()
+                    .all(|leaf| matches!(leaf.slots[i], Value::Number(id) if id == i))
+            {
+                continue;
+            }
+            graph.outputs |= 1 << i;
+        }
+        let copies = graph.exits.iter_mut().filter_map(|exit| match exit {
+            Exit::Leaf(copies) => Some(copies),
+            Exit::Test(..) => None,
+        });
+        for (copies, state) in copies.zip(leaves) {
+            for (i, slot) in state.slots[..kernel.slots].iter().enumerate() {
+                if graph.outputs & (1 << i) != 0 {
+                    let Value::Number(src) = *slot else {
+                        return None;
+                    };
+                    copies.push((i as u8, src));
                 }
             }
         }
-        (!graph.phis.is_empty()).then_some(graph)
+        if matches!(graph.address, Some(Address::Cyclic(_)))
+            && (graph.property.is_some() || graph.nodes.contains(&Expr::Induction))
+        {
+            return None;
+        }
+        // XMM14 holds either the field accumulator or the absolute-value mask.
+        if graph.nodes.contains(&Expr::Property) && graph.property.is_none()
+            || graph.property.is_some() && graph.nodes.iter().any(|n| matches!(n, Expr::Abs(_)))
+        {
+            return None;
+        }
+        (graph.outputs != 0 || graph.stored || graph.property.is_some()).then_some(graph)
+    }
+
+    fn paths(
+        &mut self,
+        kernel: Kernel<'_>,
+        mut state: State,
+        pc: usize,
+        leaves: &mut Vec<State>,
+    ) -> Option<()> {
+        // Bound code size and compile time even for repeated diamonds.
+        if self.exits.len() >= 15 {
+            return None;
+        }
+        match self.walk(kernel, &mut state, pc)? {
+            Flow::Complete => {
+                self.exits.push(Exit::Leaf(Vec::new()));
+                leaves.push(state);
+            }
+            Flow::Branch(test, yes, no) => {
+                // Speculate only pure, guarded computations. Never move a
+                // store from an untaken arm into the unconditional body.
+                if self.property.is_some() || self.stored {
+                    return None;
+                }
+                let at = self.exits.len();
+                self.exits.push(Exit::Test(test, 0));
+                self.paths(kernel, state, yes, leaves)?;
+                self.exits[at] = Exit::Test(test, self.exits.len());
+                self.paths(kernel, state, no, leaves)?;
+            }
+        }
+        Some(())
     }
 
     fn define(&mut self, expr: Expr) -> Id {
@@ -296,6 +346,32 @@ impl Reduction {
                     }
                     v
                 }
+                Inst::ReadBack(_) => {
+                    let id = self.property.unwrap_or_else(|| self.define(Expr::Property));
+                    Value::Number(id)
+                }
+                Inst::StoreField(src)
+                    if self.exits.is_empty() && !self.stored && self.property.is_none() =>
+                {
+                    self.property = Some(self.number(get(src))?);
+                    pc = next;
+                    continue;
+                }
+                Inst::StoreIndex(src, view, key)
+                    if self.exits.is_empty() && !self.stored && self.property.is_none() =>
+                {
+                    if !matches!(get(key), Value::Index)
+                        || !matches!(k.arrays.get(view as usize)?.1, Kind::Scratch(_))
+                        || *self.address.get_or_insert(Address::Direct) != Address::Direct
+                    {
+                        return None;
+                    }
+                    let value = self.number(get(src))?;
+                    self.nodes.push(Expr::Store(view, value));
+                    self.stored = true;
+                    pc = next;
+                    continue;
+                }
                 Inst::Field(_, f) => Value::Number(self.define(Expr::Field(f))),
                 Inst::Rem(_, key, divisor) if divisor > 0 && matches!(get(key), Value::Index) => {
                     Value::Modulo(divisor)
@@ -317,11 +393,14 @@ impl Reduction {
                         return None;
                     }
                     let kind = k.arrays.get(view as usize)?.1;
-                    let id = self.define(Expr::Element(view));
+                    let id = self.define(Expr::Element(
+                        view,
+                        self.stored && matches!(kind, Kind::Scratch(_)),
+                    ));
                     match kind {
                         // The checked final iteration must refresh last[view]
                         // for any row object visible to the VM at the poll.
-                        Kind::Records(_) if self.condition.is_some() => return None,
+                        Kind::Records(_) if !self.exits.is_empty() => return None,
                         Kind::Records(_) => Value::Row(id),
                         Kind::Latin1 | Kind::Utf16 => Value::Unit(id),
                         _ => Value::Number(id),
@@ -425,24 +504,37 @@ impl Reduction {
 // Entry and backedge values keep their XMM homes. Allocate only values
 // reachable from a phi or the branch, recycling temporaries at last use.
 impl Reduction {
-    fn body(&self, w: &mut Writer, arrays: &[(u8, Kind)]) -> Option<usize> {
+    fn body(&self, w: &mut Writer, arrays: &[(u8, Kind)], fail: &mut Vec<usize>) -> Option<usize> {
         let end = N + self.nodes.len();
         let mut last = vec![0; end];
-        for &(_, a, b) in &self.phis {
-            last[a] = end;
-            last[b] = end;
+        for exit in &self.exits {
+            match exit {
+                Exit::Test(test, _) => {
+                    last[test.lhs] = end;
+                    last[test.rhs] = end;
+                }
+                Exit::Leaf(copies) => {
+                    for &(_, src) in copies {
+                        last[src] = end;
+                    }
+                }
+            }
         }
-        if let Some(test) = self.condition {
-            last[test.lhs] = end;
-            last[test.rhs] = end;
+        if let Some(value) = self.property {
+            last[value] = end;
         }
         for (i, node) in self.nodes.iter().enumerate().rev() {
             let id = N + i;
+            if matches!(node, Expr::Store(..)) {
+                last[id] = end;
+            }
             if last[id] == 0 {
                 continue;
             }
             match *node {
-                Expr::Element(_)
+                Expr::Store(_, value) => last[value] = last[value].max(id),
+                Expr::Property
+                | Expr::Element(..)
                 | Expr::Constant(_)
                 | Expr::Induction
                 | Expr::Field(_)
@@ -493,10 +585,25 @@ impl Reduction {
             if matches!(node, Expr::Constant(_) | Expr::Field(_) | Expr::First(_)) {
                 continue;
             }
+            if let Expr::Store(view, src) = *node {
+                let Kind::Scratch(format) = arrays[view as usize].1 else {
+                    return None;
+                };
+                w.store_element(format, regs[src], VIEW_BASE[view as usize], fail)?;
+                continue;
+            }
+            if matches!(node, Expr::Property) {
+                regs[id] = 14;
+                continue;
+            }
             let reuse = if let Expr::Binary(_, a, _) = *node
                 && last[a] == id
-                && (a >= N || self.phis.contains(&(a as u8, id, id)))
-            {
+                && regs[a] != 14
+                && (a >= N
+                    || self.exits.iter().all(|exit| match exit {
+                        Exit::Test(..) => true,
+                        Exit::Leaf(copies) => copies.contains(&(a as u8, id)),
+                    })) {
                 Some(regs[a])
             } else {
                 None
@@ -506,14 +613,21 @@ impl Reduction {
             })?;
             free_at[d as usize] = last[id];
             match *node {
-                Expr::Constant(_) | Expr::Field(_) | Expr::First(_) => unreachable!(),
                 Expr::Induction => {
                     w.xmm(0x66, 0x57, d, d);
                     w.xmm(0xf2, 0x2a, d, 0);
                 }
-                Expr::Element(v) => {
+                Expr::Constant(_)
+                | Expr::Field(_)
+                | Expr::First(_)
+                | Expr::Store(..)
+                | Expr::Property => unreachable!(),
+                Expr::Element(v, _) => {
                     let base = VIEW_BASE[v as usize];
-                    let kind = arrays[v as usize].1;
+                    let kind = match arrays[v as usize].1 {
+                        Kind::Scratch(format) => typed_kind(format)?,
+                        kind => kind,
+                    };
                     // Keep EAX live as the address index. The general
                     // narrow load helper would overwrite it.
                     match kind {
@@ -573,30 +687,53 @@ impl Reduction {
             }
             regs[id] = d;
         }
-        // A parallel copy that depends on another old accumulator would
-        // need a cycle-breaking temporary. Leave that case to the kernel.
-        let commit = |w: &mut Writer, taken: bool| -> Option<()> {
-            for &(dst, a, b) in &self.phis {
-                let src = if taken { a } else { b };
-                if src < N && src != dst as usize && self.phis.iter().any(|p| p.0 as usize == src) {
-                    return None;
+        if let Some(value) = self.property {
+            // XMM14 carries the property across iterations until the poll.
+            if regs[value] != 14 {
+                // A VM slot can retain the pre-store property (e.g. x=o.x++).
+                // Save the old value before replacing the accumulator.
+                if let Some(i) = self.nodes.iter().position(|n| *n == Expr::Property)
+                    && last[N + i] == end
+                {
+                    w.copy_number(15, 14);
+                    regs[N + i] = 15;
                 }
-                if dst != regs[src] {
-                    w.copy_number(dst, regs[src]);
+                w.copy_number(14, regs[value]);
+            }
+        }
+        let mut pending = vec![None; self.exits.len()];
+        let mut joins = Vec::new();
+        for (i, exit) in self.exits.iter().enumerate() {
+            if let Some(at) = pending[i] {
+                w.bind(at, w.0.len());
+            }
+            match *exit {
+                Exit::Test(test, target) => {
+                    w.xmm(0x66, 0x2e, regs[test.lhs], regs[test.rhs]);
+                    pending[target] = Some(w.jcc(test.otherwise));
+                }
+                Exit::Leaf(ref copies) => {
+                    for &(dst, src) in copies {
+                        // An old accumulator used by a different destination
+                        // needs a parallel copy. Leave this case checked.
+                        if src < N && src != dst as usize && self.outputs & (1 << src) != 0 {
+                            return None;
+                        }
+                        if self.partial & (1 << dst) != 0 && src != dst as usize {
+                            w.number_tag(dst, 0);
+                        }
+                        if dst != regs[src] {
+                            w.copy_number(dst, regs[src]);
+                        }
+                    }
+                    if i + 1 < self.exits.len() {
+                        joins.push(w.jump());
+                    }
                 }
             }
-            Some(())
-        };
-        if let Some(test) = self.condition {
-            w.xmm(0x66, 0x2e, regs[test.lhs], regs[test.rhs]);
-            let otherwise = w.jcc(test.otherwise);
-            commit(w, true)?;
-            let join = w.jump();
-            w.bind(otherwise, w.0.len());
-            commit(w, false)?;
-            w.bind(join, w.0.len());
-        } else {
-            commit(w, true)?;
+        }
+        for at in joins {
+            w.bind(at, w.0.len());
         }
         Some(head)
     }
@@ -607,12 +744,15 @@ impl Reduction {
     // zeros. Fractional, nonfinite and large inputs keep the serial loop.
     fn scaled_add(&self, w: &mut Writer) -> Option<usize> {
         const { assert!(crate::vm::jit::lowering::LIMIT <= 65_536) }
-        let &[(dst, a, b)] = self.phis.as_slice() else {
-            return None;
-        };
-        if a != b || self.condition.is_some() || self.address.is_some() {
+        if self.address.is_some() || self.property.is_some() {
             return None;
         }
+        let [Exit::Leaf(copies)] = self.exits.as_slice() else {
+            return None;
+        };
+        let &[(dst, a)] = copies.as_slice() else {
+            return None;
+        };
         let Expr::Binary(op @ (O::Add | O::Sub), left, right) =
             *self.nodes.get(a.checked_sub(N)?)?
         else {
@@ -657,9 +797,12 @@ impl Reduction {
     fn emit(&self, arrays: &[(u8, Kind)]) -> Option<Vec<u8>> {
         let mut w = Writer::default();
         let mut skip = Vec::new();
+        let mut fail = Vec::new();
         let value = |slot: u8| offset_of!(Frame, values) + 8 * slot as usize;
         for r in 0..N as u8 {
-            if self.inputs & (1 << r) != 0 || r == self.index {
+            if self.partial & (1 << r) != 0 {
+                w.scalar(0x10, r, value(r));
+            } else if self.inputs & (1 << r) != 0 || r == self.index {
                 w.0.extend([0x80, 0xbf]);
                 w.0.extend(((offset_of!(Frame, tags) + r as usize) as u32).to_le_bytes());
                 w.0.push(0);
@@ -667,7 +810,9 @@ impl Reduction {
                 w.scalar(0x10, r, value(r));
             }
         }
-        if self.nodes.iter().any(|n| matches!(n, Expr::Abs(_))) {
+        if self.nodes.contains(&Expr::Property) {
+            w.scalar(0x10, 14, offset_of!(Frame, property));
+        } else if self.nodes.iter().any(|n| matches!(n, Expr::Abs(_))) {
             w.literal(14, (-0.0f64).to_bits());
         }
         // EAX = previous i, exact and nonnegative. All failed guards
@@ -750,7 +895,7 @@ impl Reduction {
                 w.mov(0, 2);
             }
             w.mov(2, 1);
-            let head = self.body(&mut w, arrays)?;
+            let head = self.body(&mut w, arrays, &mut fail)?;
             w.0.extend([0xff, 0xc0]); // inc eax
             if (n as u32).is_power_of_two() {
                 w.0.push(0x25);
@@ -764,8 +909,15 @@ impl Reduction {
             let more = w.jcc(0x85);
             w.bind(more, head);
         } else {
+            // A write-only private field is observed only at the batch
+            // boundary. Evaluate just the last assignment of the prefix.
+            if self.property.is_some() && self.outputs == 0 && !self.nodes.contains(&Expr::Property)
+            {
+                w.mov(0, 2);
+                w.0.extend([0xff, 0xc8]);
+            }
             let scaled = self.scaled_add(&mut w);
-            let head = self.body(&mut w, arrays)?;
+            let head = self.body(&mut w, arrays, &mut fail)?;
             w.0.extend([0xff, 0xc0, 0x39, 0xd0]); // inc eax; cmp eax,edx
             let more = w.jcc(0x82);
             w.bind(more, head);
@@ -776,8 +928,26 @@ impl Reduction {
             w.xmm(0xf2, 0x2a, self.index, 0);
             w.scalar(0x11, self.index, value(self.index));
         }
-        for &(slot, ..) in &self.phis {
-            w.scalar(0x11, slot, value(slot));
+        if self.property.is_some() {
+            w.scalar(0x11, 14, offset_of!(Frame, property));
+        }
+        for slot in 0..N as u8 {
+            if self.outputs & (1 << slot) != 0 {
+                w.scalar(0x11, slot, value(slot));
+            }
+        }
+        if !fail.is_empty() {
+            // Integer conversion failed at EAX, before the store. Scratch
+            // will be discarded and only the completed prefix replayed.
+            let done = w.jump();
+            for j in fail {
+                w.bind(j, w.0.len());
+            }
+            w.scalar(0x10, 15, value(self.index));
+            w.xmm(0xf2, 0x2c, 2, 15);
+            w.rr(0x29, 0, 2);
+            w.0.extend([0xf7, 0xd8, 0xc3]); // -(current - previous) == !completed
+            w.bind(done, w.0.len());
         }
         for j in skip {
             w.bind(j, w.0.len());
@@ -974,6 +1144,21 @@ mod tests {
         let fast = super::super::compile(kernel).unwrap().install().unwrap();
         move |mut frame| {
             let mut other = Frame { ..frame };
+            let mut before = [1f64.to_bits(); 16];
+            let mut after = before;
+            for (v, (_, kind)) in kernel.arrays.iter().enumerate() {
+                if matches!(kind, Kind::Scratch(_)) {
+                    assert!(frame.scratch.len <= 16);
+                    frame.views[v] = View {
+                        data: before.as_mut_ptr().cast(),
+                        len: frame.scratch.len,
+                    };
+                    other.views[v] = View {
+                        data: after.as_mut_ptr().cast(),
+                        len: frame.scratch.len,
+                    };
+                }
+            }
             // SAFETY: The two installed images use the private Number ABI.
             // All tests below keep the backing slices live through both calls.
             let run = |page: &memmap2::Mmap, f: &mut Frame| unsafe {
@@ -983,9 +1168,11 @@ mod tests {
             };
             let count = run(&slow, &mut frame);
             assert_eq!(count, run(&fast, &mut other));
+            assert_eq!(before, after);
             if count >= 0 {
                 assert_eq!(frame.tags, other.tags);
                 assert_eq!(frame.last, other.last);
+                assert_eq!(frame.property.to_bits(), other.property.to_bits());
                 assert_eq!(
                     frame.values.map(f64::to_bits),
                     other.values.map(f64::to_bits)
@@ -1161,6 +1348,154 @@ mod tests {
                 }
             });
         }
+    }
+
+    #[test]
+    fn scratch_stores_round_before_readback_and_replay_only_completed_work() {
+        use crate::builtins::typed_array::TypedArrayKind as T;
+        // Read through both aliases on either side of a store. Reusing a
+        // pre-store load or forwarding an unrounded value changes the sum.
+        let ops = [
+            STEP,
+            EXIT,
+            Inst::Index(3, 0, 0),
+            Inst::Math(O::Add, 2, 2, 3),
+            Inst::Index(4, 1, 0),
+            Inst::StoreIndex(4, 2, 0),
+            Inst::Index(3, 0, 0),
+            Inst::Math(O::Add, 2, 2, 3),
+        ];
+        for format in [
+            T::Float64,
+            T::Float32,
+            T::Int8,
+            T::Uint8Clamped,
+            T::Uint8,
+            T::Int16,
+            T::Uint16,
+            T::Int32,
+            T::Uint32,
+        ] {
+            let arrays = [
+                (6, Kind::Scratch(format)),
+                (6, Kind::F64),
+                (6, Kind::Scratch(format)),
+            ];
+            with_kernel(&ops, &arrays, |kernel| {
+                let check = compare(kernel);
+                for special in [f64::INFINITY, f64::NAN, 1e25, -0., 1.25] {
+                    let data = [0., 1.1, -1., 2.5, 3.5, 258., special, 2., 1.];
+                    for len in [0, 5, 9] {
+                        for limit in [1, 2, 5, 7, 8, 65_536] {
+                            let mut frame = Frame {
+                                limit,
+                                ..Frame::default()
+                            };
+                            frame.values[1] = 9.;
+                            frame.scratch.len = len;
+                            frame.views[1] = View {
+                                data: data.as_ptr().cast(),
+                                len: 9,
+                            };
+                            frame.tags[6] = 7;
+                            check(frame);
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn field_accumulator_and_last_write_preserve_poll_state() {
+        for ops in [
+            vec![STEP, EXIT, Inst::Math(O::Mul, 3, 0, 2), Inst::StoreField(3)],
+            vec![
+                STEP,
+                EXIT,
+                Inst::ReadBack(3),
+                Inst::Math(O::Add, 3, 3, 2),
+                Inst::StoreField(3),
+                Inst::ReadBack(4),
+            ],
+            vec![
+                STEP,
+                EXIT,
+                Inst::ReadBack(3),
+                Inst::Math(O::Add, 4, 3, 2),
+                Inst::StoreField(4),
+                Inst::Move(2, 3),
+            ],
+        ] {
+            with_kernel(&ops, &[], |kernel| {
+                let check = compare(kernel);
+                for step in [0.1, -0., 1., f64::INFINITY] {
+                    for limit in [1, 2, 3, 15, 65_536] {
+                        let mut frame = Frame {
+                            limit,
+                            property: -0.,
+                            ..Frame::default()
+                        };
+                        frame.values[1] = 512.;
+                        frame.values[2] = step;
+                        check(frame);
+                    }
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn repeated_diamonds_preserve_partial_values_and_tags() {
+        // r5 may still be nonnumeric when the first arm is skipped.
+        let ops = [
+            STEP,
+            EXIT,
+            Inst::Index(3, 0, 0),
+            Inst::Unless(3, 4, false, 6),
+            Inst::Set(5, 3f64.to_bits()),
+            Inst::Math(O::Add, 2, 2, 5),
+            Inst::Unless(4, 3, false, 8),
+            Inst::Math(O::Sub, 2, 2, 3),
+        ];
+        with_kernel(&ops, &[(6, Kind::F64)], |kernel| {
+            let check = compare(kernel);
+            let data = [0., -1., f64::NAN, 3., -0., 4., -2., 0.];
+            for start in [0., 1., 2., 4.] {
+                for limit in 1..=9 {
+                    let mut frame = Frame {
+                        limit,
+                        ..Frame::default()
+                    };
+                    frame.values[0] = start;
+                    frame.values[1] = 8.;
+                    frame.tags[5] = BOOLEAN;
+                    frame.tags[6] = 7;
+                    frame.views[0] = View {
+                        data: data.as_ptr().cast(),
+                        len: 8,
+                    };
+                    check(frame);
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn bounded_paths_reject_conditional_writes_and_excessive_expansion() {
+        let mut ops = vec![
+            STEP,
+            EXIT,
+            Inst::Unless(2, 3, false, 4),
+            Inst::StoreField(2),
+        ];
+        with_kernel(&ops, &[], |kernel| assert!(prefix(kernel).is_none()));
+        ops.truncate(2);
+        for _ in 0..4 {
+            ops.push(Inst::Unless(2, 3, false, ops.len() + 2));
+            ops.push(Inst::Math(O::Inc, 2, 2, 2));
+        }
+        with_kernel(&ops, &[], |kernel| assert!(prefix(kernel).is_none()));
     }
 
     #[test]
