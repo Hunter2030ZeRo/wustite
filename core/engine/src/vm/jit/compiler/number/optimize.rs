@@ -117,7 +117,6 @@ impl Builder {
     }
 }
 
-#[cfg(test)]
 impl LoopFacts {
     pub(in crate::vm::jit::compiler) fn from_ops(
         ops: &[Inst],

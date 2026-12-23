@@ -1,6 +1,7 @@
 //! Transactional Number regions. Each batch borrows its indexed inputs only
 //! during the native call. The executable never embeds GC addresses.
 pub(super) use crate::vm::jit::structure_map::Operation as O;
+pub(crate) mod array;
 mod inline;
 mod math;
 pub(super) use math::Unary;
@@ -873,6 +874,24 @@ enum Executable {
     Inferno(Page),
 }
 
+impl Executable {
+    /// # Safety
+    /// Frame views must match the compiled kernel, be live for this call,
+    /// and provide exclusive access to each declared scratch destination.
+    unsafe fn invoke(&self, frame: &mut Frame) -> i32 {
+        type Entry = unsafe extern "C" fn(*mut Frame) -> i32;
+        let ptr = match self {
+            Executable::SnakeDance(page) => page.as_ptr(),
+            #[cfg(feature = "jit-graviton")]
+            Executable::Graviton(c) => c.as_ptr(),
+            #[cfg(feature = "jit-inferno")]
+            Executable::Inferno(c) => c.as_ptr(),
+        };
+        // SAFETY: All three emitters implement the private Number ABI.
+        unsafe { std::mem::transmute::<*const u8, Entry>(ptr)(frame) }
+    }
+}
+
 #[cfg(feature = "jit-graviton")]
 impl Executable {
     fn upper(plan: &Plan, tier: usize) -> Option<Self> {
@@ -1008,19 +1027,11 @@ impl NumberCode {
 
     fn run_views(&self, ctx: &Context, frame: &mut Frame, view_index: usize) -> Option<i32> {
         let Some(&(slot, view_kind)) = self.plan.arrays.get(view_index) else {
-            type Entry = unsafe extern "C" fn(*mut Frame) -> i32;
-            let ptr = match &self.executable {
-                Executable::SnakeDance(page) => page.as_ptr(),
-                #[cfg(feature = "jit-graviton")]
-                Executable::Graviton(c) => c.as_ptr(),
-                #[cfg(feature = "jit-inferno")]
-                Executable::Inferno(c) => c.as_ptr(),
-            };
             // SAFETY: All views have been checked for type, byte extent and
             // lifetime. Only scratch owned by Pending is writable. The enclosing
             // calls keep every other view borrowed until native return.
             // The emitter bounds checks every index and makes no calls.
-            return Some(unsafe { std::mem::transmute::<*const u8, Entry>(ptr)(frame) });
+            return Some(unsafe { self.executable.invoke(frame) });
         };
         if matches!(view_kind, Kind::Scratch(_)) {
             frame.views[view_index] = frame.scratch;

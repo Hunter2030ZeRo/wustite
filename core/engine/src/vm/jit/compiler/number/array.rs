@@ -1,0 +1,303 @@
+//! Dense, read-only array inputs and straight-line numeric callbacks.
+//! No receiver, callback, GC address or result escapes into the code cache.
+use super::{
+    Action, Checks, Context, Executable, Frame, Inst, JsValue, Kind, LIMIT, N, O, Plan,
+    TypedArrayKind, V, View,
+};
+use crate::{
+    JsObject,
+    builtins::function::OrdinaryFunction,
+    object::IndexedProperties,
+    vm::jit::structure_map::{Input, Maps},
+};
+use std::{
+    cell::RefCell,
+    rc::{Rc, Weak},
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ArrayOp {
+    Map,
+    Filter,
+    Reduce,
+}
+
+struct Cached {
+    owner: Weak<Maps>,
+    op: ArrayOp,
+    executable: Executable,
+}
+thread_local! {
+    static CACHE:RefCell<Vec<Cached>>=const {RefCell::new(Vec::new())};
+}
+
+fn lower(input: Input<'_>, op: ArrayOp) -> Option<Plan> {
+    let (body, result) = input.leaf_expression()?;
+    // r0 = index, r1 = bound, r2 = element, r3 = accumulator.
+    let mut ops = vec![
+        Inst::Math(O::Inc, 0, 0, 0),
+        Inst::Field(1, 0),
+        Inst::Unless(1, 0, false, usize::MAX),
+        Inst::Index(2, 0, 0),
+    ];
+    let mut values = [None; 24];
+    let mut width = 4;
+    for fact in body {
+        let dst = width as u8;
+        let (reg, src) = match fact.action {
+            Action::Define(id) => {
+                let def = input.value(id)?;
+                let src = match def.origin {
+                    V::Argument(0) if op == ArrayOp::Reduce => 3,
+                    V::Argument(0) => 2,
+                    V::Argument(1) if op == ArrayOp::Reduce => 2,
+                    V::Argument(1) => 0,
+                    V::Argument(2) if op == ArrayOp::Reduce => 0,
+                    V::Move(s) => values[s.register as usize]?,
+                    V::Integer(_) | V::NumberBits(_) => {
+                        let bits = match def.origin {
+                            V::Integer(n) => f64::from(n).to_bits(),
+                            V::NumberBits(v) => v,
+                            _ => unreachable!(),
+                        };
+                        ops.push(Inst::Set(dst, bits));
+                        width += 1;
+                        dst
+                    }
+                    _ => return None,
+                };
+                (def.register, src)
+            }
+            Action::Compute(id) => {
+                let site = input.operation_site(id)?;
+                let a = values[site.lhs.register as usize]?;
+                let b = values[site.rhs?.register as usize]?;
+                let target = input.value(site.output?)?.register;
+                let inst = match site.kind {
+                    O::Add | O::Sub | O::Mul | O::Div => Inst::Math(site.kind, dst, a, b),
+                    k if op == ArrayOp::Filter && k.is_comparison() && target == result => {
+                        Inst::Compare(k, dst, a, b)
+                    }
+                    _ => return None,
+                };
+                ops.push(inst);
+                width += 1;
+                (target, dst)
+            }
+            _ => return None,
+        };
+        if width > N {
+            return None;
+        }
+        values[reg as usize] = Some(src);
+    }
+    let value = values[result as usize]?;
+    let mut arrays = vec![(0, Kind::F64)];
+    if op == ArrayOp::Reduce {
+        ops.push(Inst::Move(3, value));
+    } else {
+        // A comparison's low lane is exactly 0.0 or 1.0. Store its
+        // numeric mask privately, never as a JavaScript Number result.
+        arrays.push((0, Kind::Scratch(TypedArrayKind::Float64)));
+        ops.push(Inst::StoreIndex(value, 1, 0));
+    }
+    let checks = ops.iter().map(|&i| Checks::new(i, 0, 0, &arrays)).collect();
+    Some(Plan {
+        #[cfg(feature = "jit-graviton")]
+        facts: super::optimize::LoopFacts::from_ops(&ops, 4, 0, arrays.len()),
+        regs: (0..4).collect(),
+        checks,
+        width,
+        arrays,
+        ops,
+        fields: Vec::new(),
+        guard: None,
+        math: None,
+        text: None,
+        sink: None,
+        bindings: Vec::new(),
+        roots: 0,
+        tagged: 0,
+    })
+}
+
+fn compile(fun: &OrdinaryFunction, op: ArrayOp) -> Option<Executable> {
+    let code = fun.codeblock();
+    let local;
+    let input = if code.structure_map.full().is_some() {
+        code.structure_map().whole()
+    } else {
+        local = crate::vm::jit::structure_map::local::Decoded::leaf(code)?;
+        local.view()
+    };
+    if input.instructions.len() > 32 {
+        return None;
+    }
+    let plan = lower(input, op)?;
+    #[cfg(feature = "jit-number-bench")]
+    {
+        Executable::pinned(&plan)
+    }
+    #[cfg(not(feature = "jit-number-bench"))]
+    {
+        #[cfg(feature = "jit-inferno")]
+        if let Some(code) = Executable::upper(&plan, 2) {
+            return Some(code);
+        }
+        #[cfg(feature = "jit-graviton")]
+        if let Some(code) = Executable::upper(&plan, 1) {
+            return Some(code);
+        }
+        Some(Executable::SnakeDance(
+            super::snakedance::number::compile(super::Kernel::new(&plan))?.install()?,
+        ))
+    }
+}
+
+pub(crate) fn batch(
+    ctx: &Context,
+    op: ArrayOp,
+    array: &JsObject,
+    len: u64,
+    callback: &JsObject,
+    initial: Option<&JsValue>,
+) -> Option<Vec<f64>> {
+    if cfg!(feature = "fuzz")
+        || ctx.vm.runtime_limits.loop_iteration_limit() != u64::MAX
+        || !(128..=LIMIT as u64).contains(&len)
+        || !array.is_array()
+    {
+        return None;
+    }
+    ctx.check_runtime_limits().ok()?;
+    let fun = callback.downcast_ref::<OrdinaryFunction>()?;
+    let code = fun.codeblock();
+    if !fun.is_ordinary()
+        || code.is_class_constructor()
+        || !code.handlers.is_empty()
+        || code.register_count > 24
+        || ctx
+            .vm
+            .stack
+            .stack
+            .len()
+            .checked_add(6 + code.register_count as usize)?
+            >= ctx.vm.runtime_limits.stack_size_limit()
+    {
+        return None;
+    }
+    #[cfg(feature = "trace")]
+    if ctx.vm.trace || code.traceable() {
+        return None;
+    }
+    let mut frame = Frame {
+        limit: len as u32,
+        ..Frame::default()
+    };
+    frame.values[0] = -1.;
+    frame.fields[0] = len as f64;
+    if op == ArrayOp::Reduce {
+        frame.values[3] = initial?.as_number()?;
+    }
+    let obj = array.try_borrow().ok()?;
+    let converted: Vec<f64>;
+    let data = match &obj.properties().indexed_properties {
+        IndexedProperties::DenseF64(v) if v.len() == len as usize => v.as_slice(),
+        IndexedProperties::DenseI32(v) if v.len() == len as usize => {
+            converted = v.iter().copied().map(f64::from).collect();
+            &converted
+        }
+        IndexedProperties::DenseElement(v) if v.len() == len as usize => {
+            converted = v.iter().map(JsValue::as_number).collect::<Option<_>>()?;
+            &converted
+        }
+        _ => return None,
+    };
+    let mut out = if op == ArrayOp::Reduce {
+        Vec::new()
+    } else {
+        vec![0.; len as usize]
+    };
+    frame.views[0] = View {
+        data: data.as_ptr().cast(),
+        len,
+    };
+    frame.views[1] = View {
+        data: out.as_mut_ptr().cast(),
+        len: out.len() as u64,
+    };
+    CACHE.with(|cache| {
+        let mut cache = cache.try_borrow_mut().ok()?;
+        let owner = Rc::downgrade(&code.structure_map);
+        let found = cache
+            .iter()
+            .position(|e| e.op == op && e.owner.ptr_eq(&owner));
+        let index = if let Some(i) = found {
+            i
+        } else {
+            let executable = compile(&fun, op)?;
+            if cache.len() == 8 {
+                cache.remove(0);
+            }
+            cache.push(Cached {
+                owner,
+                op,
+                executable,
+            });
+            cache.len() - 1
+        };
+        // SAFETY: The only reads use a bounded live f64 slice. The only
+        // writable view is disjoint private output, kept alive until return.
+        let n = unsafe { cache[index].executable.invoke(&mut frame) };
+        (n == len as i32).then_some(())
+    })?;
+    match op {
+        ArrayOp::Reduce => out.push(frame.values[3]),
+        ArrayOp::Filter => {
+            let mut written = 0;
+            for (i, &x) in data.iter().enumerate() {
+                if out[i] != 0. && !out[i].is_nan() {
+                    out[written] = x;
+                    written += 1;
+                }
+            }
+            out.truncate(written);
+        }
+        ArrayOp::Map => {}
+    }
+    Some(out)
+}
+
+#[cfg(all(test, not(feature = "fuzz")))]
+#[test]
+fn array_batches_use_compiled_callbacks_and_preserve_fallbacks() {
+    use crate::Source;
+    let ctx = &mut Context::default();
+    let mut eval = |s: &str| ctx.eval(Source::from_bytes(s)).unwrap();
+    eval(
+        "let a=Array.from({length:1024},(_,i)=>i), twice=x=>x*2+1, above=x=>x>500, sum=(s,x)=>s+x;",
+    );
+    CACHE.with(|cache| cache.borrow_mut().clear());
+    for _ in 0..2 {
+        assert_eq!(eval("a.map(twice)[513]").as_i32(), Some(1027));
+        assert_eq!(eval("a.filter(above).length").as_i32(), Some(523));
+        assert_eq!(eval("a.reduce(sum,1)").as_number(), Some(523_777.));
+        CACHE.with(|cache| assert_eq!(cache.borrow().len(), 3));
+    }
+    assert_eq!(eval("a.map((x,i)=>x+i)[512]").as_number(), Some(1024.));
+    assert_eq!(
+        eval("let hits=0; a.map(x=>{hits++;return x}); hits").as_i32(),
+        Some(1024)
+    );
+    assert_eq!(
+        eval("delete a[600];a.filter(above).length").as_i32(),
+        Some(522)
+    );
+    assert_eq!(eval("a.reduce(sum)").as_number(), Some(523_176.));
+    assert!(
+        eval("a[600]=600; a[10]='x'; a.map(twice)[10]")
+            .as_number()
+            .unwrap()
+            .is_nan()
+    );
+}

@@ -1722,3 +1722,24 @@ fn closure_captures_are_read_from_the_live_target() {
     );
     assert_eq!(eval("calls"), 2048.);
 }
+
+#[test]
+fn dense_stack_respects_holes_length_and_inherited_setters() {
+    let ctx = &mut Context::default();
+    let ok = ctx
+        .eval(Source::from_bytes(
+            r"
+ const a=[];let hits=0;
+ if(a.push(1,2.5,'v')!==3||a.pop()!=='v'||a.pop()!==2.5||a.pop()!==1||a.length!==0)throw 1;
+ const b=[1,2];Object.defineProperty(b,'length',{writable:false});
+ try{b.pop();throw 2}catch(e){if(!(e instanceof TypeError))throw e}
+ const c=Array(3);Array.prototype[2]=5;
+ if(c.pop()!==5)throw 3;
+ Object.defineProperty(Array.prototype,0,{set(v){hits+=v},configurable:true});
+ a.push(7);delete Array.prototype[0];delete Array.prototype[2];
+ hits===7 && a.length===1 && !(0 in a)
+ ",
+        ))
+        .unwrap();
+    assert_eq!(ok.as_boolean(), Some(true));
+}

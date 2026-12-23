@@ -11,6 +11,8 @@ mod recording;
 #[cfg(all(feature = "snakedance", target_arch = "x86_64", target_os = "linux"))]
 mod runtime;
 #[cfg(all(feature = "snakedance", target_arch = "x86_64", target_os = "linux"))]
+pub(crate) use compiler::array;
+#[cfg(all(feature = "snakedance", target_arch = "x86_64", target_os = "linux"))]
 pub(super) use recording::Recording;
 #[cfg(all(feature = "snakedance", target_arch = "x86_64", target_os = "linux"))]
 pub use runtime::LoopStats;

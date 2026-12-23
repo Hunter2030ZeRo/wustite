@@ -9,6 +9,8 @@
 //! [spec]: https://tc39.es/ecma262/#sec-array-objects
 //! [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Array
 
+#[cfg(all(feature = "snakedance", target_arch = "x86_64", target_os = "linux"))]
+use crate::vm::jit::array::{ArrayOp, batch};
 use boa_gc::{Finalize, Trace};
 use thin_vec::ThinVec;
 
@@ -300,6 +302,113 @@ impl BuiltInConstructor for Array {
 }
 
 impl Array {
+    #[cfg(all(feature = "snakedance", target_arch = "x86_64", target_os = "linux"))]
+    fn publish_numbers(a: &JsObject, values: Vec<f64>, context: &mut Context) -> JsResult<()> {
+        // Species creation may return an existing array. Only replace empty
+        // storage on an extensible canonical array without shrinking length.
+        if a.extensible() {
+            let mut obj = a.borrow_mut();
+            if obj.shape().to_addr_usize()
+                == context
+                    .intrinsics()
+                    .templates()
+                    .array()
+                    .shape()
+                    .to_addr_usize()
+                && obj.properties().index_property_keys().next().is_none()
+                && obj.properties().storage[0]
+                    .as_number()
+                    .is_some_and(|n| n <= values.len() as f64)
+            {
+                let props = obj.properties_mut();
+                props.storage[0] = JsValue::new(values.len() as u32);
+                props.indexed_properties =
+                    IndexedProperties::DenseF64(values.into_iter().collect());
+                return Ok(());
+            }
+        }
+        for (i, v) in values.into_iter().enumerate() {
+            a.create_data_property_or_throw(i as u32, JsValue::from(v), context)?;
+        }
+        Ok(())
+    }
+
+    // The array template has writable length in slot 0. Require a
+    // hole-free dense prefix and recheck the template on every call.
+    fn dense_stack(
+        o: &JsObject,
+        len: u64,
+        items: Option<&[JsValue]>,
+        ctx: &Context,
+    ) -> Option<JsValue> {
+        if !o.is_array() || !o.extensible() || len > i32::MAX as u64 {
+            return None;
+        }
+        if let Some(items) = items {
+            if (len as usize).checked_add(items.len())? > i32::MAX as usize {
+                return None;
+            }
+            // Set must observe inherited setters and non-writable indices.
+            let mut proto = o.prototype();
+            for _ in 0..16 {
+                let Some(ref holder) = proto else {
+                    break;
+                };
+                if !holder.is_ordinary() && !holder.is_array() {
+                    return None;
+                }
+                let next = {
+                    let obj = holder.try_borrow().ok()?;
+                    if obj.properties().index_property_keys().next().is_some() {
+                        return None;
+                    }
+                    obj.prototype()
+                };
+                proto = next;
+            }
+            if proto.is_some() {
+                return None;
+            }
+        }
+        let mut array = o.try_borrow_mut().ok()?;
+        if array.shape().to_addr_usize()
+            != ctx.intrinsics().templates().array().shape().to_addr_usize()
+        {
+            return None;
+        }
+        let props = array.properties_mut();
+        let dense = &mut props.indexed_properties;
+        let size = match dense {
+            IndexedProperties::DenseI32(v) => v.len(),
+            IndexedProperties::DenseF64(v) => v.len(),
+            IndexedProperties::DenseElement(v) => v.len(),
+            _ => return None,
+        };
+        if size != len as usize {
+            return None;
+        }
+        if let Some(items) = items {
+            for v in items {
+                // push_dense only fails on sparse storage. Its transitions
+                // between integer, double and tagged vectors stay dense.
+                let pushed = dense.push_dense(v);
+                debug_assert!(pushed);
+            }
+            let length = JsValue::new((size + items.len()) as u32);
+            props.storage[0] = length.clone();
+            Some(length)
+        } else {
+            let value = match dense {
+                IndexedProperties::DenseI32(v) => JsValue::from(v.pop()?),
+                IndexedProperties::DenseF64(v) => JsValue::from(v.pop()?),
+                IndexedProperties::DenseElement(v) => v.pop()?,
+                _ => unreachable!(),
+            };
+            props.storage[0] = JsValue::new((size - 1) as u32);
+            Some(value)
+        }
+    }
+
     /// Optimized helper function, that sets the length of the array.
     fn set_length(o: &JsObject, len: u64, context: &mut Context) -> JsResult<()> {
         if o.is_array() && len < (2u64.pow(32) - 1) {
@@ -874,6 +983,9 @@ impl Array {
         let o = this.to_object(context)?;
         // 2. Let len be ? LengthOfArrayLike(O).
         let mut len = o.length_of_array_like(context)?;
+        if let Some(result) = Self::dense_stack(&o, len, Some(args), context) {
+            return Ok(result);
+        }
         // 3. Let argCount be the number of elements in items.
         let arg_count = args.len() as u64;
         // 4. If len + argCount > 2^53 - 1, throw a TypeError exception.
@@ -913,6 +1025,9 @@ impl Array {
         let o = this.to_object(context)?;
         // 2. Let len be ? LengthOfArrayLike(O).
         let len = o.length_of_array_like(context)?;
+        if let Some(result) = Self::dense_stack(&o, len, None, context) {
+            return Ok(result);
+        }
         // 3. If len = 0, then
         if len == 0 {
             // a. Perform ? Set(O, "length", +0𝔽, true).
@@ -1417,6 +1532,14 @@ impl Array {
 
         // 4. Let A be ? ArraySpeciesCreate(O, len).
         let a = Self::array_species_create(&o, len, context)?;
+        #[cfg(all(feature = "snakedance", target_arch = "x86_64", target_os = "linux"))]
+        if a.is_array()
+            && !JsObject::equals(&o, &a)
+            && let Some(values) = batch(context, ArrayOp::Map, &o, len, &callback, None)
+        {
+            Self::publish_numbers(&a, values, context)?;
+            return Ok(a.into());
+        }
 
         let this_arg = args.get_or_undefined(1);
 
@@ -2551,6 +2674,14 @@ impl Array {
 
         // 4. Let A be ? ArraySpeciesCreate(O, 0).
         let a = Self::array_species_create(&o, 0, context)?;
+        #[cfg(all(feature = "snakedance", target_arch = "x86_64", target_os = "linux"))]
+        if a.is_array()
+            && !JsObject::equals(&o, &a)
+            && let Some(values) = batch(context, ArrayOp::Filter, &o, length, &callback, None)
+        {
+            Self::publish_numbers(&a, values, context)?;
+            return Ok(a.into());
+        }
 
         // 5. Let k be 0.
         // 6. Let to be 0.
@@ -2841,6 +2972,11 @@ impl Array {
             JsNativeError::typ()
                 .with_message("Array.prototype.reduce: callback function is not callable")
         })?;
+
+        #[cfg(all(feature = "snakedance", target_arch = "x86_64", target_os = "linux"))]
+        if let Some(result) = batch(context, ArrayOp::Reduce, &o, len, &callback, args.get(1)) {
+            return Ok(result[0].into());
+        }
 
         // 4. If len = 0 and initialValue is not present, throw a TypeError exception.
         if len == 0 && args.get(1).is_none() {

@@ -3,6 +3,7 @@ use super::lowering::{Frame, Plan};
 mod graviton;
 #[cfg(feature = "jit-inferno")]
 mod inferno;
+pub(crate) use number::array;
 mod number;
 #[cfg(feature = "jit-graviton")]
 mod simplify;
