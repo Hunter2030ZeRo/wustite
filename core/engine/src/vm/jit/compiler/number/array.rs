@@ -142,12 +142,14 @@ fn compile(fun: &OrdinaryFunction, op: ArrayOp) -> Option<Executable> {
     }
     #[cfg(not(feature = "jit-number-bench"))]
     {
-        #[cfg(feature = "jit-inferno")]
-        if let Some(code) = Executable::upper(&plan, 2) {
-            return Some(code);
-        }
+        // These straight-line batches have no VM joins or repeated
+        // property checks to eliminate. Prefer Graviton's cheaper loop.
         #[cfg(feature = "jit-graviton")]
         if let Some(code) = Executable::upper(&plan, 1) {
+            return Some(code);
+        }
+        #[cfg(feature = "jit-inferno")]
+        if let Some(code) = Executable::upper(&plan, 2) {
             return Some(code);
         }
         Some(Executable::SnakeDance(
