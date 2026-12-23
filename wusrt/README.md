@@ -241,7 +241,10 @@ child.stdio[4].end(new Uint8Array([0, 255]));
 
 One extra `ipc` entry enables Node's JSON protocol for a compatible child.
 Use `child.send(value)`, the `message` event, `child.connected`, and
-`child.disconnect()`. Passing handles and advanced serialization are
+`child.disconnect()`. On Linux, macOS and Android, a WusRT child can also
+receive a channel from a WusRT or Node.js parent. Use `process.on("message", fn)`,
+`process.send(value)` and `process.disconnect()` in the child.
+Passing handles and advanced serialization are
 unsupported. Shell wrapping, detached execution, and changing credentials
 are unsupported. Named and numeric signals are implemented on Linux.
 

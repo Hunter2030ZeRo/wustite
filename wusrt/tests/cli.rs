@@ -32,6 +32,17 @@ fn rejected_entry_stops_event_loop() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("entry failed"));
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "android"))]
+#[test]
+fn child_inherited_json_ipc() {
+    let out = fixture("child-peer.mjs");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn child_stdout_and_duplex_descriptor() {

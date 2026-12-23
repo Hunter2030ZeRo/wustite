@@ -236,5 +236,25 @@
     });
     return child;
   }
+  const parentFd = host("parent");
+  if (parentFd !== null) {
+    const parent = channel(0, parentFd);
+    messages(process, parent.stream);
+    // An idle inherited channel should not keep a script alive. Start
+    // polling when it has a consumer or an outbound write to flush.
+    const active = () =>
+      process.listenerCount("message") > 0 ||
+      process.listenerCount("disconnect") > 0 ||
+      parent.stream.writableLength > 0;
+    const watch = () => __wusrtEvents.child(0, parent.event, active);
+    process.on("newListener", (name) => {
+      if (process.connected && (name === "message" || name === "disconnect")) watch();
+    });
+    const send = process.send;
+    process.send = (...args) => {
+      if (process.connected) watch();
+      return send(...args);
+    };
+  }
   globalThis.__wusrtSpawn = spawn;
 })();

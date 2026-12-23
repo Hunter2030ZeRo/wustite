@@ -32,24 +32,33 @@ pub(super) fn which(name: &str) -> Option<PathBuf> {
 
 #[derive(Default)]
 pub(super) struct Processes {
+    // Handle zero is reserved for the channel inherited from our parent.
+    parent: Option<Pipes>,
     next: u32,
     children: HashMap<u32, Running>,
 }
 struct Running {
     child: Child,
+    status: Option<Value>,
+    pipes: Pipes,
+}
+struct Pipes {
     writers: HashMap<usize, Sender<Vec<u8>>>,
     #[cfg(unix)]
     sockets: HashMap<usize, UnixStream>,
     output: Receiver<Event>,
-    status: Option<Value>,
 }
 struct Event(usize, &'static str, Value);
-impl Drop for Running {
+impl Drop for Pipes {
     fn drop(&mut self) {
         #[cfg(unix)]
         for socket in self.sockets.values() {
             drop(socket.shutdown(Shutdown::Both));
         }
+    }
+}
+impl Drop for Running {
+    fn drop(&mut self) {
         if self.status.is_none() {
             drop(self.child.kill());
             drop(self.child.wait());
@@ -184,17 +193,26 @@ impl Running {
         if modes.iter().skip(3).any(|mode| mode != "ignore") {
             return Err(io::Error::other("extra descriptors require Unix"));
         }
-        let (tx, output) = mpsc::sync_channel(64);
-        let mut running = Self {
-            child: command.spawn()?,
-            writers: HashMap::new(),
-            output,
-            status: None,
+        let mut child = command.spawn()?;
+        let (pipes, tx) = match Pipes::new(
             #[cfg(unix)]
             sockets,
+        ) {
+            Ok(pair) => pair,
+            Err(err) => {
+                drop(child.kill());
+                drop(child.wait());
+                return Err(err);
+            }
+        };
+        let mut running = Self {
+            child,
+            status: None,
+            pipes,
         };
         if let Some(input) = running.child.stdin.take() {
             running
+                .pipes
                 .writers
                 .insert(0, writer(0, input, tx.clone(), || {})?);
         }
@@ -203,17 +221,6 @@ impl Running {
         }
         if let Some(err) = running.child.stderr.take() {
             reader(2, err, tx.clone())?;
-        }
-        #[cfg(unix)]
-        for (&fd, socket) in &running.sockets {
-            reader(fd, socket.try_clone()?, tx.clone())?;
-            let end = socket.try_clone()?;
-            running.writers.insert(
-                fd,
-                writer(fd, socket.try_clone()?, tx.clone(), move || {
-                    drop(end.shutdown(Shutdown::Write));
-                })?,
-            );
         }
         Ok(running)
     }
@@ -249,31 +256,55 @@ impl Running {
         }
     }
 }
-impl Processes {
-    pub(super) fn command(&mut self, op: &str, data: &Value) -> io::Result<Value> {
-        if op == "spawn" {
-            let child = Running::spawn(data)?;
-            self.next = self
-                .next
-                .checked_add(1)
-                .ok_or_else(|| io::Error::other("child ID overflow"))?;
-            let pid = child.child.id();
-            self.children.insert(self.next, child);
-            return Ok(json!([self.next, pid]));
-        }
-        let id: u32 = serde_json::from_value(data[0].clone())?;
-        let Some(child) = self.children.get_mut(&id) else {
-            return Ok(json!(false));
+impl Pipes {
+    fn new(
+        #[cfg(unix)] sockets: HashMap<usize, UnixStream>,
+    ) -> io::Result<(Self, SyncSender<Event>)> {
+        let (tx, output) = mpsc::sync_channel(64);
+        let mut pipes = Self {
+            writers: HashMap::new(),
+            output,
+            #[cfg(unix)]
+            sockets,
         };
-        if op == "kill" {
-            return child.kill(&data[1]).map(Value::Bool);
+        #[cfg(unix)]
+        for (&fd, socket) in &pipes.sockets {
+            reader(fd, socket.try_clone()?, tx.clone())?;
+            let end = socket.try_clone()?;
+            pipes.writers.insert(
+                fd,
+                writer(fd, socket.try_clone()?, tx.clone(), move || {
+                    drop(end.shutdown(Shutdown::Write));
+                })?,
+            );
         }
+
+        Ok((pipes, tx))
+    }
+
+    fn drain(&self, id: u32, out: &mut Vec<Value>) -> bool {
+        let mut drained = false;
+        for _ in 0..64 {
+            match self.output.try_recv() {
+                Ok(Event(fd, name, data)) => out.push(json!([id, name, data, fd])),
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    drained = true;
+                    break;
+                }
+            }
+        }
+
+        drained
+    }
+
+    fn command(&mut self, op: &str, data: &Value) -> io::Result<Value> {
         let fd: usize = serde_json::from_value(data[1].clone())?;
         if op == "end" || op == "destroy" {
-            child.writers.remove(&fd);
+            self.writers.remove(&fd);
             #[cfg(unix)]
             if op == "destroy"
-                && let Some(socket) = child.sockets.remove(&fd)
+                && let Some(socket) = self.sockets.remove(&fd)
             {
                 drop(socket.shutdown(Shutdown::Both));
             }
@@ -287,32 +318,85 @@ impl Processes {
             )
             .map_err(io::Error::other)?;
         Ok(json!(
-            child
-                .writers
+            self.writers
                 .get(&fd)
                 .is_some_and(|writer| writer.send(bytes).is_ok())
         ))
     }
+}
+
+impl Processes {
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android"))]
+    fn inherit_parent(&mut self) -> io::Result<Value> {
+        let Ok(value) = env::var("NODE_CHANNEL_FD") else {
+            return Ok(Value::Null);
+        };
+        let fd = value.parse::<i32>().map_err(io::Error::other)?;
+        if fd < 3 || env::var("NODE_CHANNEL_SERIALIZATION_MODE").is_ok_and(|mode| mode != "json") {
+            return Err(io::Error::other(
+                "expected a JSON IPC socket on an extra descriptor",
+            ));
+        }
+        let owned = command_fds::inherited::take_fd_ownership(fd).map_err(io::Error::other)?;
+        let stream = UnixStream::from(owned);
+        stream.peer_addr()?;
+        stream.set_nonblocking(false)?;
+        let (pipes, _) = Pipes::new(HashMap::from([(
+            usize::try_from(fd).map_err(io::Error::other)?,
+            stream,
+        )]))?;
+        self.parent = Some(pipes);
+        Ok(json!(fd))
+    }
+
+    pub(super) fn command(&mut self, op: &str, data: &Value) -> io::Result<Value> {
+        if op == "parent" {
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android"))]
+            return self.inherit_parent();
+            #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android")))]
+            return Ok(Value::Null);
+        }
+        if op == "spawn" {
+            let child = Running::spawn(data)?;
+            self.next = self
+                .next
+                .checked_add(1)
+                .ok_or_else(|| io::Error::other("child ID overflow"))?;
+            let pid = child.child.id();
+            self.children.insert(self.next, child);
+            return Ok(json!([self.next, pid]));
+        }
+        let id: u32 = serde_json::from_value(data[0].clone())?;
+        if id == 0
+            && op != "kill"
+            && let Some(parent) = self.parent.as_mut()
+        {
+            return parent.command(op, data);
+        }
+        let Some(child) = self.children.get_mut(&id) else {
+            return Ok(json!(false));
+        };
+        if op == "kill" {
+            return child.kill(&data[1]).map(Value::Bool);
+        }
+        child.pipes.command(op, data)
+    }
 
     pub(super) fn events(&mut self) -> io::Result<Vec<Value>> {
         let mut out = Vec::new();
+        if let Some(parent) = &self.parent
+            && parent.drain(0, &mut out)
+        {
+            self.parent = None;
+            out.push(json!([0, "close"]));
+        }
         let mut finished = Vec::new();
         for (&id, child) in &mut self.children {
-            let mut drained = false;
-            for _ in 0..64 {
-                match child.output.try_recv() {
-                    Ok(Event(fd, name, data)) => out.push(json!([id, name, data, fd])),
-                    Err(mpsc::TryRecvError::Empty) => break,
-                    Err(mpsc::TryRecvError::Disconnected) => {
-                        drained = true;
-                        break;
-                    }
-                }
-            }
+            let drained = child.pipes.drain(id, &mut out);
             if child.status.is_none()
                 && let Some(status) = child.child.try_wait()?
             {
-                child.writers.clear();
+                child.pipes.writers.clear();
                 #[cfg(unix)]
                 let signal = {
                     use std::os::unix::process::ExitStatusExt as _;

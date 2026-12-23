@@ -88,7 +88,7 @@ impl Host {
             "which" => Ok(json!(crate::process::which(
                 data.as_str().unwrap_or_default()
             ))),
-            "spawn" | "kill" | "write" | "end" | "destroy" => {
+            "parent" | "spawn" | "kill" | "write" | "end" | "destroy" => {
                 self.processes.borrow_mut().command(op, data)
             }
             _ => Err(io::Error::other(format!("unknown host operation {op}"))),

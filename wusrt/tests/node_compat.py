@@ -24,6 +24,12 @@ def main():
     parser.add_argument("binary", type=Path)
     parser.add_argument("--node", default="node")
     args = parser.parse_args()
+    subprocess.run(
+        [args.node, FIXTURES / "child-peer.mjs", "--child-runtime", args.binary.resolve()],
+        check=True,
+        timeout=15,
+    )
+    print("IPC: Node.js parent and WusRT child exchanged JSON messages")
     cases = [("os", ["interfaces"])]
     cases.append(("child-process", [shutil.which(args.node) or args.node]))
     cases.extend((name, []) for name in ("path", "events", "buffer", "fs", "crypto", "util", "stream"))

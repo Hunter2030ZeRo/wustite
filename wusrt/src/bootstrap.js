@@ -3,6 +3,7 @@
   const host = globalThis.__wusrt;
   const children = new Map();
   let scheduled = false;
+  let parentActive;
   AbortSignal.timeout ??= (ms) => {
     if (!Number.isSafeInteger(ms) || ms < 0)
       throw new RangeError("invalid timeout");
@@ -27,6 +28,7 @@
       if (name === "close") children.delete(id);
       child?.(name, value, fd);
     }
+    if (children.has(0) && !parentActive()) children.delete(0);
     schedule();
   }
   function spawn(argv, options = {}) {
@@ -89,7 +91,8 @@
     stringWidth: WusRT.stringWidth,
   };
   globalThis.__wusrtEvents = {
-    child(id, fn) {
+    child(id, fn, active) {
+      if (id === 0) parentActive = active;
       children.set(id, fn);
       schedule();
     },

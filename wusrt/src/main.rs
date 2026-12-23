@@ -47,6 +47,16 @@ enum Action {
 }
 
 fn main() -> ExitCode {
+    // Take inventory before the executor, TLS or any other service owns FDs.
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android"))]
+    if std::env::var_os("NODE_CHANNEL_FD").is_some() {
+        // SAFETY: this is the first action in main, before we open any files
+        // or start threads. Only descriptors inherited at exec are eligible.
+        if let Err(err) = unsafe { command_fds::inherited::init_inherited_fds() } {
+            drop(writeln!(io::stderr(), "wrt: cannot initialize IPC: {err}"));
+            return ExitCode::FAILURE;
+        }
+    }
     let Cli {
         command: Action::Run {
             file,
