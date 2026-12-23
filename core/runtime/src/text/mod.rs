@@ -235,6 +235,54 @@ impl TextEncoder {
         js_string!("utf-8")
     }
 
+    /// Writes complete UTF-8 sequences into a byte view. Counts input in
+    /// UTF-16 code units, including two units for supplementary characters.
+    ///
+    /// # Errors
+    /// Returns an error for invalid or detached destination views.
+    #[boa(rename = "encodeInto")]
+    pub fn encode_into(
+        &self,
+        text: JsValue,
+        dest: JsValue,
+        context: &mut Context,
+    ) -> JsResult<JsValue> {
+        use boa_engine::{object::ObjectInitializer, property::Attribute, string::CodePoint};
+        let text = text.to_string(context)?;
+        let view = JsUint8Array::try_from_js(&dest, context)?;
+        let buffer = JsArrayBuffer::try_from_js(&view.buffer(context)?, context)?;
+        let offset = view.byte_offset(context)?;
+        let length = view.byte_length(context)?;
+        let mut read = 0usize;
+        let mut written = 0usize;
+        {
+            let mut bytes = buffer
+                .data_mut()
+                .ok_or_else(|| js_error!(TypeError:"detached destination"))?;
+            let output = bytes
+                .get_mut(offset..offset + length)
+                .ok_or_else(|| js_error!(RangeError:"invalid destination range"))?;
+            for point in text.code_points() {
+                let ch = match point {
+                    CodePoint::Unicode(ch) => ch,
+                    CodePoint::UnpairedSurrogate(_) => char::REPLACEMENT_CHARACTER,
+                };
+                let n = ch.len_utf8();
+                if output.len() - written < n {
+                    break;
+                }
+                ch.encode_utf8(&mut output[written..]);
+                read += ch.len_utf16();
+                written += n;
+            }
+        }
+        Ok(ObjectInitializer::new(context)
+            .property(js_string!("read"), read, Attribute::all())
+            .property(js_string!("written"), written, Attribute::all())
+            .build()
+            .into())
+    }
+
     /// The [`TextEncoder.encode()`][mdn] method takes a string as input, and returns
     /// a `Uint8Array` containing the string encoded using UTF-8.
     ///

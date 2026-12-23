@@ -476,3 +476,24 @@ fn decoder_handle_data_view_offset_and_length() {
         context,
     );
 }
+
+#[test]
+fn encode_into_respects_view_boundaries_and_utf16_counts() {
+    let context = &mut Context::default();
+    text::register(None, context).unwrap();
+    run_test_actions_with(
+        [TestAction::run(indoc! {r#"
+        const enc = new TextEncoder();
+        const bytes = new Uint8Array(10).fill(42);
+        const result = enc.encodeInto("한🎵a", bytes.subarray(1, 8));
+        if (result.read !== 3 || result.written !== 7 || bytes.join() !== "42,237,149,156,240,159,142,181,42,42")
+          throw Error("incorrect encoding or view offset");
+        const short = enc.encodeInto("🎵", bytes.subarray(1, 4));
+        if (short.read || short.written || bytes[1] !== 237) throw Error("partial code point");
+        const replacement = enc.encodeInto("\uD800", bytes);
+        if (replacement.read !== 1 || replacement.written !== 3 || bytes[0] !== 239)
+          throw Error("unpaired surrogate");
+    "#})],
+        context,
+    );
+}
