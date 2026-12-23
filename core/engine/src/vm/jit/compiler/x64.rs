@@ -17,6 +17,7 @@ impl Image {
 pub(super) struct Writer(pub(super) Vec<u8>);
 
 impl Writer {
+    #[inline]
     pub(super) fn rex(&mut self, reg: u8, rm: u8) {
         let prefix = 0x40 | ((reg >> 3) << 2) | (rm >> 3);
         if prefix != 0x40 {
@@ -42,6 +43,7 @@ impl Writer {
             .extend([opcode, 0x47 | ((r & 7) << 3), (slot * 4) as u8]);
     }
 
+    #[inline]
     pub(super) fn jcc(&mut self, condition: u8) -> usize {
         self.0.extend([0x0f, condition, 0, 0, 0, 0]);
         self.0.len() - 4
@@ -65,6 +67,7 @@ impl Writer {
         self.0.len() - 4
     }
 
+    #[inline]
     pub(super) fn bind(&mut self, at: usize, target: usize) {
         // All loop images are bounded well below the rel32 range.
         let disp = target as i32 - (at as i32 + 4);
@@ -83,6 +86,7 @@ impl Writer {
 }
 
 impl Writer {
+    #[inline]
     pub(super) fn xmm(&mut self, prefix: u8, op: u8, dst: u8, src: u8) {
         self.0.push(prefix);
         self.rex(dst, src);
@@ -92,12 +96,14 @@ impl Writer {
 
     // Only the low f64 is live. MOVAPD also overwrites the unused upper lane,
     // avoiding MOVSD's dependency on the previous destination register.
+    #[inline]
     pub(super) fn copy_number(&mut self, dst: u8, src: u8) {
         if dst != src {
             self.xmm(0x66, 0x28, dst, src);
         }
     }
 
+    #[inline]
     pub(super) fn scalar(&mut self, opcode: u8, reg: u8, offset: usize) {
         self.0.push(0xf2);
         self.rex(reg, 7);
@@ -113,6 +119,7 @@ impl Writer {
         }
     }
 
+    #[inline]
     pub(super) fn literal(&mut self, dst: u8, bits: u64) {
         if bits == 0 {
             self.xmm(0x66, 0x57, dst, dst);

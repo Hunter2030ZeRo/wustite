@@ -12,13 +12,18 @@ pub(in crate::vm::jit::compiler) fn compile(kernel: Kernel<'_>) -> Option<Image>
     let mut links = Vec::new();
     // Reserve the common index guard fixups up front. Track modified
     // lanes while emitting, without building an analysis or a second IR.
-    let mut fail = Vec::with_capacity(kernel.arrays.len() * 4);
+    let mut fail = Vec::with_capacity(kernel.arrays.len() * 4 + kernel.ops.len() / 2);
     let mut dirty = 0u16;
     let mut done = None;
     writer.0.extend([0xf3, 0x0f, 0x1e, 0xfa, 0x31, 0xc9]); // endbr64, xor ecx,ecx
 
     for r in 0..kernel.slots {
         writer.scalar(0x10, r as u8, offset_of!(Frame, values) + 8 * r);
+    }
+    // RSI is scratch in this call-free ABI. One fixed assignment removes
+    // the repeated base load for a single view without a use-count pass.
+    if !kernel.arrays.is_empty() {
+        writer.view_base(0, 6);
     }
     writer.literal(14, 1f64.to_bits());
     let head = writer.0.len();
@@ -155,16 +160,21 @@ pub(in crate::vm::jit::compiler) fn compile(kernel: Kernel<'_>) -> Option<Image>
             Inst::Index(dst, view, key) | Inst::StoreIndex(dst, view, key) => {
                 writer.exact_index(key, &mut fail);
                 writer.check_length(view, &mut fail);
-                writer.view_base(view, 2);
+                let base = if view == 0 {
+                    6
+                } else {
+                    writer.view_base(view, 2);
+                    2
+                };
                 let kind = kernel.arrays[view as usize].1;
                 if matches!(op, Inst::StoreIndex(..)) {
                     let Kind::Scratch(format) = kind else {
                         return None;
                     };
-                    writer.store_element(format, dst, 2, &mut fail)?;
+                    writer.store_element(format, dst, base, &mut fail)?;
                     continue;
                 }
-                writer.read_view(kind, dst, view, 2)?;
+                writer.read_view(kind, dst, view, base)?;
                 dst
             }
         };
@@ -183,10 +193,11 @@ pub(in crate::vm::jit::compiler) fn compile(kernel: Kernel<'_>) -> Option<Image>
         .extend((offset_of!(Frame, limit) as u32).to_le_bytes());
     writer.backedge(0x82, head);
     writer.bind(done?, writer.0.len());
-    for r in 0..kernel.slots {
-        if dirty & (1 << r) != 0 {
-            writer.scalar(0x11, r as u8, offset_of!(Frame, values) + 8 * r);
-        }
+    dirty &= (1 << kernel.slots) - 1;
+    while dirty != 0 {
+        let r = dirty.trailing_zeros() as usize;
+        writer.scalar(0x11, r as u8, offset_of!(Frame, values) + 8 * r);
+        dirty &= dirty - 1;
     }
     writer.0.extend([0x89, 0xc8, 0xc3]);
     if fail.is_empty() {
