@@ -1148,9 +1148,6 @@ impl NumberCode {
         if let Some(math) = &p.math {
             math.check(ctx)?;
         }
-        if let Some(guard) = &p.guard {
-            guard.check(ctx)?;
-        }
         if !p.bindings.is_empty() {
             let frame = ctx.vm.frame();
             let global = frame.realm.environment();
@@ -1175,6 +1172,9 @@ impl NumberCode {
             limit: limit as u32,
             ..Frame::default()
         };
+        if let Some(guard) = &p.guard {
+            guard.check(ctx, &mut f.fields)?;
+        }
         for (i, &r) in p.regs.iter().enumerate() {
             let v = ctx.vm.get_register(r);
             if let Some(n) = v.as_number() {

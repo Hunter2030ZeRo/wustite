@@ -1693,3 +1693,32 @@ fn dynamic_record_keys_refresh_prototype_and_preserve_accessors() {
         2048.
     );
 }
+
+#[test]
+fn closure_captures_are_read_from_the_live_target() {
+    let ctx = &mut Context::default();
+    let f = function(
+        ctx,
+        "function fold(a,f){let n=0;for(let i=0;i<a.length;i++)n+=f(a[i]);return n} fold",
+    );
+    let mut eval = |s: &str| {
+        ctx.eval(Source::from_bytes(s))
+            .unwrap()
+            .as_number()
+            .unwrap()
+    };
+    assert_eq!(
+        eval(
+            "let a=Array(2048).fill(2); function make(k){return [x=>x*k,v=>k=v]} let [mul,set]=make(3);fold(a,mul)"
+        ),
+        12288.
+    );
+    assert!(stats(&f).number_iterations > 1900, "{:?}", stats(&f));
+    assert_eq!(eval("fold(a,make(5)[0])"), 20480.);
+    assert_eq!(eval("set(7);fold(a,mul)"), 28672.);
+    assert_eq!(
+        eval("let calls=0;set({valueOf(){calls++;return 3}});fold(a,mul)"),
+        12288.
+    );
+    assert_eq!(eval("calls"), 2048.);
+}

@@ -502,6 +502,7 @@ impl<'a> Input<'a> {
                     if matches!(
                         self.value(v)?.origin,
                         ValueOrigin::Argument(0..=2)
+                            | ValueOrigin::Binding(_)
                             | ValueOrigin::Integer(_)
                             | ValueOrigin::NumberBits(_)
                             | ValueOrigin::Move(_)

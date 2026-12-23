@@ -148,10 +148,11 @@ pub(super) struct Guard {
     map: Rc<Maps>,
     names: Vec<JsString>,
     arity: usize,
+    captures: Vec<u32>,
 }
 
 impl Guard {
-    pub(super) fn check(&self, ctx: &Context) -> Option<()> {
+    pub(super) fn check(&self, ctx: &Context, fields: &mut [f64; FIELDS]) -> Option<()> {
         // The interpreter checks limits with this, function and argument pushed.
         ctx.check_runtime_limits().ok()?;
         if ctx.vm.stack.stack.len().checked_add(2 + self.arity)?
@@ -166,9 +167,35 @@ impl Guard {
         if code.traceable() {
             return None;
         }
-        let same = Rc::ptr_eq(&self.map, &code.structure_map);
-        same.then_some(())
+        if !Rc::ptr_eq(&self.map, &code.structure_map) {
+            return None;
+        }
+        // A code block is shared by closures with different environments.
+        // Fetch the actual bindings after checking identity on every entry.
+        for (&index, field) in self.captures.iter().zip(fields.iter_mut().rev()) {
+            *field = capture(&function, index)?;
+        }
+        Some(())
     }
+}
+
+fn capture(fun: &OrdinaryFunction, index: u32) -> Option<f64> {
+    let binding = fun.codeblock().bindings.get(index as usize)?;
+    let envs = &fun.environments;
+    let global = fun.realm().environment();
+    let current = envs.current_declarative_ref(global)?;
+    if current.with() || current.poisoned() {
+        return None;
+    }
+    let env = match binding.scope() {
+        BindingLocatorScope::GlobalDeclarative => global,
+        BindingLocatorScope::Stack(i) => envs.get(i as usize)?.as_declarative()?,
+        BindingLocatorScope::GlobalObject => return None,
+    };
+    if env.with() || env.poisoned() {
+        return None;
+    }
+    env.get(binding.binding_index())?.as_number()
 }
 
 pub(super) struct Expansion<'a> {
@@ -306,6 +333,7 @@ impl Expansion<'_> {
         let mut projected = false;
         let mut numeric = false;
         let mut names = Vec::new();
+        let mut captures = Vec::new();
         let source = call.result_at.checked_sub(3)?;
         for fact in expr {
             let (register, slot) = match fact.action {
@@ -314,6 +342,14 @@ impl Expansion<'_> {
                     let value = match def.origin {
                         V::Argument(i) => (*args.get(i as usize)?)?,
                         V::Move(src) => slots[src.register as usize]?,
+                        V::Binding(index) => {
+                            capture(&fun, index)?;
+                            let field = FIELDS.checked_sub(captures.len() + 1)?;
+                            captures.push(index);
+                            let output = self.scratch()?;
+                            out.push(Inst::Field(output, field as u8));
+                            output
+                        }
                         V::Integer(_) | V::NumberBits(_) => {
                             let bits = match def.origin {
                                 V::Integer(n) => f64::from(n).to_bits(),
@@ -434,7 +470,11 @@ impl Expansion<'_> {
             }
         }
         self.ops.splice(call.result_at..=call.result_at, out);
+        if self.fields.len() + captures.len() > FIELDS {
+            return None;
+        }
         Some(Guard {
+            captures,
             target,
             map: Rc::clone(&code.structure_map),
             names,
