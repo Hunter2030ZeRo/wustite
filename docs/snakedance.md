@@ -152,8 +152,9 @@ changes on promotion. The benchmark pin disables Number promotion.
 
 ### Global Math methods
 
-Number loops accept direct calls to `Math.abs(x)`, `Math.sqrt(x)`,
-`Math.fround(x)` and `Math.pow(x, 2)`. On x86-64 with SSE4.1 they also
+Number loops accept calls to `Math.abs(x)`, `Math.sqrt(x)`,
+`Math.fround(x)`, `Math.pow(x, 2)`, `Math.min(x, y)`, `Math.max(x, y)` and
+`Math.imul(x, y)`. On x86-64 with SSE4.1 they also
 accept `Math.floor(x)`, `Math.ceil(x)` and `Math.trunc(x)`. The latter
 three use ROUNDSD with an explicit rounding direction. Square root and
 float32 rounding use SSE2. Each batch verifies call limits, the global binding,
@@ -163,9 +164,21 @@ The calls require straight-line argument evaluation with no jumps into
 the call sequence. Numeric absolute value clears the IEEE sign bit.
 Squaring uses one multiplication in both the VM and generated code.
 The VM still performs both JavaScript conversions before this fast path.
-For `pow` the JIT requires the literal integer exponent 2. It excludes ordinary
-leaf calls and stores in the same region. These guards need a live frame
-and are unavailable for offline compilation.
+For `pow` the JIT requires the literal integer exponent 2.
+
+The planner saves earlier operands before evaluating later ones, including
+nested calls such as `Math.max(-30, Math.min(30, a[i]))`. The min and max
+emitters handle ties and unordered operands separately to preserve signed
+zero and NaN. Inferno also keeps these nodes in its counted loop graph.
+The imul emitter truncates guarded numeric inputs to signed 64-bit integers
+and multiplies the low words with wrapping 32-bit IMUL. Invalid conversions,
+including the ambiguous minimum i64 sentinel, replay in the VM.
+For straight-line counted loops without stores or cyclic indexing,
+Inferno can encode one constant operand as an immediate. This keeps the
+loop index intact for replay when the other conversion fails.
+These guards need a live frame and are unavailable for offline compilation.
+See the [x86-64 measurements](jit-inline.md) for coverage, compilation costs
+and warm execution by backend.
 
 ### Leaf calls with one to three arguments and object arrays
 
@@ -190,7 +203,12 @@ The call target must be invariant in a register or available via a guarded
 global binding. A plain function must pass the structure map checks and
 fit 32 callee instructions, 24 callee registers and the existing expanded
 region limits. The planner substitutes argument values and allocates private
-temporaries within the 14 available slots. Only VM registers are committed.
+temporaries within the 14 available slots. A backwards liveness pass reuses
+a lane after the final read of all aliases, including saved arguments.
+Only VM registers are committed. Numeric leaves may use remainder or
+return a guarded Math call, including nested calls. For the latter, the
+guard checks the extra frame against runtime limits and verifies Math
+and its properties in the actual closure's environment.
 A leaf can read numeric captures from a declarative environment. The guard
 reloads them from the actual function each batch, so closures with the same
 code can have different values. Captures share eight fields with projections.
