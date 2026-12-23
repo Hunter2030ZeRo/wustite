@@ -147,6 +147,7 @@ pub(in crate::vm::jit::compiler) fn compile(kernel: Kernel<'_>) -> Option<Image>
     }
     w.literal(14, 1f64.to_bits());
     let mut words = words::Words::default();
+    let mut joins = words::Joins::new(entries, ops.len());
     for constant in constants {
         words.record(constant);
         match constant {
@@ -161,9 +162,7 @@ pub(in crate::vm::jit::compiler) fn compile(kernel: Kernel<'_>) -> Option<Image>
         labels.push(w.0.len());
         let check = checks[i];
         w.check_tags(op, check, &mut fail);
-        if entries & (1 << i) != 0 {
-            words.join(kernel.width);
-        }
+        joins.enter(i, &mut words);
         match op {
             Inst::Nop | Inst::Intrinsic(..) | Inst::NumberLiteral(..) | Inst::TypeOfNumber(..) => {}
             Inst::Exit => fail.push(w.jump()),
@@ -287,6 +286,7 @@ pub(in crate::vm::jit::compiler) fn compile(kernel: Kernel<'_>) -> Option<Image>
             }
             _ => words.record(op),
         }
+        joins.branch(i, op, &words)?;
         if let Some(tag) = check.tag {
             w.number_tag(op.destination()?, tag);
         }
@@ -432,6 +432,24 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn branch_words_match_checked_execution_on_both_arms() {
+        for dst in [3, 4] {
+            let ops = [
+                STEP,
+                END,
+                Inst::Word(O::BitAnd, 2, 0, 1),
+                Inst::Truth(2, false, 6),
+                Inst::Math(O::BitXor, 3, 0, 1),
+                Inst::Jump(7),
+                Inst::Math(O::UnsignedShiftRight, dst, 0, 1),
+                Inst::Math(O::BitOr, 5, 3, 1),
+                Inst::Math(O::Add, 6, 6, 5),
+            ];
+            compare(&ops, &[], |_| {});
         }
     }
 

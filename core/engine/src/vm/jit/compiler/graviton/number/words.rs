@@ -1,9 +1,9 @@
-//! Straight-line ToInt32/ToUint32 reuse. Only the low 32 bits are known.
+//! ToInt32/ToUint32 reuse across forward edges. Only the low 32 bits are known.
 //! XMM values and VM tags remain authoritative at exits and guard failures.
 use super::{Inst, N, O, Writer};
 use crate::vm::jit::compiler::x64::isa;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Words {
     // Bitsets of XMM slots with the same low word as each register.
     eax: u16,
@@ -11,12 +11,77 @@ pub(super) struct Words {
     literals: [Option<u32>; N],
 }
 
+// One state per internal branch target, not per instruction. The implicit
+// batch backedge enters with no register assumptions.
+pub(super) struct Joins {
+    targets: u128,
+    pending: Vec<Option<Words>>,
+    reachable: bool,
+}
+
+impl Joins {
+    pub(super) fn new(entries: u128, len: usize) -> Self {
+        let targets = entries & ((1u128 << len) - 1);
+        Self {
+            targets,
+            pending: vec![None; targets.count_ones() as usize],
+            reachable: true,
+        }
+    }
+
+    fn state(&mut self, i: usize) -> &mut Option<Words> {
+        let earlier = self.targets & ((1u128 << i) - 1);
+        &mut self.pending[earlier.count_ones() as usize]
+    }
+
+    pub(super) fn enter(&mut self, i: usize, words: &mut Words) {
+        if self.targets & (1 << i) != 0
+            && let Some(incoming) = self.state(i).take()
+        {
+            if self.reachable {
+                words.intersect(&incoming);
+            } else {
+                *words = incoming;
+            }
+            self.reachable = true;
+        }
+    }
+
+    pub(super) fn branch(&mut self, i: usize, op: Inst, words: &Words) -> Option<()> {
+        if let Inst::Jump(t)
+        | Inst::Truth(_, _, t)
+        | Inst::Unless(_, _, _, t)
+        | Inst::UnlessUnits(_, _, _, t) = op
+        {
+            // Only forward branches can be resolved in emission order.
+            if t <= i {
+                return None;
+            }
+            if self.reachable && t != usize::MAX && self.targets & (1 << t) != 0 {
+                match self.state(t) {
+                    Some(previous) => previous.intersect(words),
+                    slot => *slot = Some(words.clone()),
+                }
+            }
+        }
+        if matches!(op, Inst::Jump(_) | Inst::Exit) {
+            self.reachable = false;
+        }
+        Some(())
+    }
+}
+
 impl Words {
-    pub(super) fn join(&mut self, width: usize) {
-        self.eax = 0;
-        self.r8 = 0;
-        // Only the hoisted constants above the kernel width dominate joins.
-        self.literals[..width].fill(None);
+    // The values on two paths may differ. It is the relation between each
+    // register and slot that must hold on every incoming path.
+    fn intersect(&mut self, other: &Self) {
+        self.eax &= other.eax;
+        self.r8 &= other.r8;
+        for (value, incoming) in self.literals.iter_mut().zip(other.literals) {
+            if *value != incoming {
+                *value = None;
+            }
+        }
     }
 
     pub(super) fn forget(&mut self, d: u8) {
@@ -32,6 +97,8 @@ impl Words {
             | Inst::CopyPrimitive(..)
             | Inst::Nop
             | Inst::Math(O::Add | O::Sub | O::Mul | O::Div | O::Inc | O::Dec, ..)
+            | Inst::Jump(_)
+            | Inst::Truth(..)
             | Inst::Unless(..)
             | Inst::UnlessUnits(..) => {}
             _ => {
@@ -105,7 +172,7 @@ impl Words {
 }
 
 #[test]
-fn checked_operands_survive_copies_but_not_joins_or_clobbers() {
+fn checked_operands_survive_copies_but_not_conflicts_or_clobbers() {
     let mut words = Words::default();
     let mut w = Writer::default();
     let mut fail = Vec::new();
@@ -133,7 +200,7 @@ fn checked_operands_survive_copies_but_not_joins_or_clobbers() {
         .emit(&mut w, Inst::Math(O::ShiftLeft, 3, 2, 0), &mut fail)
         .unwrap();
     assert_eq!(fail.len(), 4);
-    words.join(8);
+    words.intersect(&Words::default());
     words
         .emit(&mut w, Inst::Math(O::BitAnd, 3, 2, 0), &mut fail)
         .unwrap();
@@ -143,4 +210,40 @@ fn checked_operands_survive_copies_but_not_joins_or_clobbers() {
         .emit(&mut w, Inst::Math(O::BitAnd, 3, 3, 0), &mut fail)
         .unwrap();
     assert_eq!(fail.len(), 8);
+}
+
+#[test]
+fn merge_only_common_proofs_from_reachable_edges() {
+    let mut joins = Joins::new((1 << 3) | (1 << 5), 6);
+    let mut words = Words {
+        eax: 1,
+        r8: 2,
+        ..Words::default()
+    };
+    words.literals[6] = Some(17);
+    joins.branch(0, Inst::Truth(0, false, 3), &words).unwrap();
+    words.eax = 12;
+    joins.branch(1, Inst::Jump(5), &words).unwrap();
+    // Dead fallthrough may neither contribute a predecessor nor pollute 3.
+    joins.branch(2, Inst::Jump(5), &Words::default()).unwrap();
+    joins.enter(3, &mut words);
+    assert_eq!(words.eax, 1);
+    words.eax = 4;
+    words.literals[6] = Some(18);
+    joins
+        .branch(3, Inst::Unless(0, 1, true, 5), &words)
+        .unwrap();
+    words.r8 = 0;
+    joins.enter(5, &mut words);
+    assert_eq!((words.eax, words.r8, words.literals[6]), (4, 0, None));
+    let mut fail = Vec::new();
+    words
+        .emit(
+            &mut Writer::default(),
+            Inst::Math(O::BitAnd, 3, 2, 1),
+            &mut fail,
+        )
+        .unwrap();
+    assert_eq!(fail.len(), 1); // Only the RHS requires another conversion.
+    assert!(joins.branch(5, Inst::Jump(3), &words).is_none());
 }
