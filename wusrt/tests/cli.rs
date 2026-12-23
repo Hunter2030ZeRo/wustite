@@ -362,3 +362,20 @@ fn streams_decode_split_characters_and_drain() {
         ])
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn stdio_streams_preserve_binary_pipe_data() {
+    use std::{io::Write as _, process::Stdio};
+    let mut child = Command::new(env!("CARGO_BIN_EXE_wrt"))
+        .args(["run", "tests/fixtures/tty.mjs"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let bytes = b"hello\x00\xff";
+    child.stdin.take().unwrap().write_all(bytes).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, bytes);
+}

@@ -8,6 +8,7 @@ mod host;
 mod loader;
 mod os;
 mod process;
+mod terminal;
 
 use boa_engine::{
     Context, JsError, JsResult, JsValue, NativeFunction, Source, builtins::promise::PromiseState,
