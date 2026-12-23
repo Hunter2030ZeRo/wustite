@@ -5773,6 +5773,7 @@ dependencies = [
 name = "wusrt"
 version = "0.22.0"
 dependencies = [
+ "base64",
  "boa_engine",
  "boa_gc",
  "boa_runtime",

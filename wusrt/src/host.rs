@@ -49,22 +49,48 @@ pub(super) fn call(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult
         let width = data.as_str().unwrap_or_default().width();
         return Ok(JsValue::from(width));
     }
-    let value = host.dispatch(&op, &data).map_err(JsError::from_rust)?;
+    let value = match host.dispatch(&op, &data) {
+        Ok(value) => value,
+        Err(err) if op == "spawn" => {
+            return Err(JsError::from_opaque(JsValue::from_json(
+                &io_error(&err),
+                ctx,
+            )?));
+        }
+        Err(err) => return Err(JsError::from_rust(err)),
+    };
     JsValue::from_json(&value, ctx)
+}
+
+pub(super) fn io_error(e: &io::Error) -> Value {
+    let errno = e.raw_os_error().unwrap_or(0);
+    #[cfg(target_os = "linux")]
+    let code = match e.raw_os_error() {
+        Some(id) => format!("{:?}", nix::errno::Errno::from_raw(id)),
+        None if e.kind() == io::ErrorKind::IsADirectory => "EISDIR".into(),
+        None => "EINVAL".into(),
+    };
+    #[cfg(not(target_os = "linux"))]
+    let code = match e.kind() {
+        io::ErrorKind::NotFound => "ENOENT",
+        io::ErrorKind::AlreadyExists => "EEXIST",
+        io::ErrorKind::PermissionDenied => "EACCES",
+        _ => "EIO",
+    };
+    json!({"code":code,"errno":-errno,"message":e.to_string()})
 }
 
 impl Host {
     fn dispatch(&self, op: &str, data: &Value) -> io::Result<Value> {
         match op {
             op if op.starts_with("os.") => crate::os::query(&op[3..], data),
-            "poll" => {
-                std::thread::sleep(Duration::from_millis(16));
-                self.processes.borrow_mut().events().map(Value::Array)
-            }
+            "poll" => self.processes.borrow_mut().events().map(Value::Array),
             "which" => Ok(json!(crate::process::which(
                 data.as_str().unwrap_or_default()
             ))),
-            "spawn" | "kill" | "write" => self.processes.borrow_mut().command(op, data),
+            "spawn" | "kill" | "write" | "end" | "destroy" => {
+                self.processes.borrow_mut().command(op, data)
+            }
             _ => Err(io::Error::other(format!("unknown host operation {op}"))),
         }
     }

@@ -359,26 +359,7 @@ fn result(out: io::Result<Output>, ctx: &mut Context) -> JsResult<JsValue> {
         Ok(Output::None) => Ok(JsValue::undefined()),
         Ok(Output::Bytes(bytes)) => Ok(JsUint8Array::from_iter(bytes, ctx)?.into()),
         Ok(Output::Json(data)) => JsValue::from_json(&data, ctx),
-        Err(e) => {
-            let errno = e.raw_os_error().unwrap_or(0);
-            #[cfg(target_os = "linux")]
-            let code = match e.raw_os_error() {
-                Some(id) => format!("{:?}", nix::errno::Errno::from_raw(id)),
-                None if e.kind() == io::ErrorKind::IsADirectory => "EISDIR".into(),
-                None => "EINVAL".into(),
-            };
-            #[cfg(not(target_os = "linux"))]
-            let code = match e.kind() {
-                io::ErrorKind::NotFound => "ENOENT",
-                io::ErrorKind::AlreadyExists => "EEXIST",
-                io::ErrorKind::PermissionDenied => "EACCES",
-                _ => "EIO",
-            };
-            JsValue::from_json(
-                &json!({"code":code,"errno":-errno,"message":e.to_string()}),
-                ctx,
-            )
-        }
+        Err(e) => JsValue::from_json(&crate::host::io_error(&e), ctx),
     }
 }
 

@@ -16,25 +16,30 @@
   function schedule() {
     if (!scheduled && children.size) {
       scheduled = true;
-      setTimeout(poll, 0);
+      setTimeout(poll, 4);
     }
   }
   function poll() {
     scheduled = false;
     const messages = host("poll");
-    for (const [id, name, value] of messages) {
+    for (const [id, name, value, fd] of messages) {
       const child = children.get(id);
-      if (name === "exit") children.delete(id);
-      child?.(name, value);
+      if (name === "close") children.delete(id);
+      child?.(name, value, fd);
     }
     schedule();
   }
   function spawn(argv, options = {}) {
     if (options.signal?.aborted) throw options.signal.reason;
-    const [id, pid] = host("spawn", [argv, false]);
+    const [id, pid] = host("spawn", [
+      argv,
+      ["ignore", "pipe", "ignore"],
+      options.cwd,
+      options.env,
+    ]);
     let resolve,
       reject,
-      output = "";
+      output = [];
     const exited = new Promise((ok, fail) => {
       resolve = ok;
       reject = fail;
@@ -45,12 +50,12 @@
       : undefined;
     options.signal?.addEventListener("abort", kill);
     children.set(id, (type, value) => {
-      if (type === "data") output += value;
+      if (type === "data") output.push(Buffer.from(value, "base64"));
       if (type === "error") reject(new Error(value));
-      if (type === "exit") {
+      if (type === "close") {
         if (timeout !== undefined) clearTimeout(timeout);
         options.signal?.removeEventListener("abort", kill);
-        resolve(value);
+        resolve(value[0] ?? -1);
       }
     });
     schedule();
@@ -61,7 +66,7 @@
       stdout: {
         async text() {
           await exited;
-          return output;
+          return Buffer.concat(output).toString();
         },
       },
     };

@@ -2,6 +2,7 @@
 import argparse
 import json
 import subprocess
+import shutil
 import tempfile
 from pathlib import Path
 
@@ -24,6 +25,7 @@ def main():
     parser.add_argument("--node", default="node")
     args = parser.parse_args()
     cases = [("os", ["interfaces"])]
+    cases.append(("child-process", [shutil.which(args.node) or args.node]))
     cases.extend((name, []) for name in ("path", "events", "buffer", "fs", "crypto", "util", "stream"))
     check_ffi = "process.exit(require('module').isBuiltin('node:ffi') ? 0 : 1)"
     if subprocess.run([args.node, "-e", check_ffi]).returncode == 0:

@@ -206,17 +206,46 @@ through the supported interfaces. It does not change package resolution.
   installation are unsupported.
 - Boa supplies console, timers, URL, encoding and Fetch API objects. HTTP
   work runs on Tokio workers. Responses are buffered. The event loop uses
-  Boa's simple executor and polls active child processes every 16 ms.
+  Boa's simple executor and schedules a poll every 4 ms while children are active.
   When only timers remain, WusRT sleeps until the next timer in intervals
   of at most 8 ms.
 - `process` and `node:process` expose argv, env, cwd, pid, platform and arch. The small `Bun`
   compatibility object exposes argv, env, which, stringWidth and a subprocess
-  API for captured UTF-8 stdout. `node:child_process.spawn` supports only
-  line-oriented duplex IPC on Unix file descriptor 3.
+  API for captured UTF-8 stdout.
 - All three native tiers are enabled by default on Linux x86-64. To compare
   against the interpreter, build the isolated package with
   `--no-default-features`. Cargo may unify engine features across a wider
   workspace build.
+
+### Child processes
+
+`node:child_process.spawn(file[, args][, options])` defaults to separate
+binary stdin, stdout and stderr pipes. Set `cwd`, `env`, `signal`, `timeout`
+or `killSignal` as needed. Standard descriptors accept `pipe`, `ignore`,
+`inherit`, and on Unix the parent descriptor numbers 0, 1 and 2.
+Use `close` to wait for output to drain. `exit` reports the process status
+and may arrive earlier.
+
+On Unix, each extra `pipe` is an independent duplex socket. Writes accept
+strings and byte views, and `end()` closes the sending half. Incoming chunks
+are Buffers unless you call `setEncoding()`. They can split or combine messages.
+
+```js
+import { spawn } from "node:child_process";
+const child = spawn("sh", ["-c", "cat <&4 >&5"], {
+  stdio: ["ignore", "ignore", "inherit", null, "pipe", "pipe"],
+});
+child.stdio[5].on("data", bytes => console.log(bytes.toString("hex")));
+child.stdio[4].end(new Uint8Array([0, 255]));
+```
+
+One extra `ipc` entry enables Node's JSON protocol for a compatible child.
+Use `child.send(value)`, the `message` event, `child.connected`, and
+`child.disconnect()`. Passing handles and advanced serialization are
+unsupported. Shell wrapping, detached execution, and changing credentials
+are unsupported. Named and numeric signals are implemented on Linux.
+
+### JIT statistics
 
 Inspect native loop activity from JavaScript with `WusRT.jitStats(fn)`.
 The per-loop `iterations` and `compileNs` arrays use SnakeDance, Graviton,
