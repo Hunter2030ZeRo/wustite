@@ -933,15 +933,19 @@ impl Executable {
     }
 
     #[cfg(feature = "jit-number-bench")]
-    fn pinned(plan: &Plan) -> Option<Self> {
+    fn pinned_backend() -> &'static str {
         use std::sync::OnceLock;
         static BACKEND: OnceLock<String> = OnceLock::new();
-        match BACKEND
+        BACKEND
             .get_or_init(|| {
                 std::env::var("WUSTITE_NUMBER_BACKEND").unwrap_or_else(|_| "snakedance".into())
             })
             .as_str()
-        {
+    }
+
+    #[cfg(feature = "jit-number-bench")]
+    fn pinned(plan: &Plan) -> Option<Self> {
+        match Self::pinned_backend() {
             "snakedance" => Some(Self::SnakeDance(
                 snakedance::number::compile(Kernel::new(plan))?.install()?,
             )),

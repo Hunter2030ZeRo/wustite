@@ -149,14 +149,26 @@ fn compile(fun: &OrdinaryFunction, op: ArrayOp, captures: &mut Vec<u32>) -> Opti
         return None;
     }
     let plan = lower(input, op, captures)?;
+    #[cfg(feature = "jit-inferno")]
+    {
+        #[cfg(feature = "jit-number-bench")]
+        let enabled = Executable::pinned_backend() == "inferno";
+        #[cfg(not(feature = "jit-number-bench"))]
+        let enabled = true;
+        if enabled
+            && let Some(page) = super::inferno::number::batch::compile(super::Kernel::new(&plan))
+                .and_then(|image| image.install())
+        {
+            return Some(Executable::Inferno(page));
+        }
+    }
     #[cfg(feature = "jit-number-bench")]
     {
         Executable::pinned(&plan)
     }
     #[cfg(not(feature = "jit-number-bench"))]
     {
-        // These straight-line batches have no VM joins or repeated
-        // property checks to eliminate. Prefer Graviton's cheaper loop.
+        // For index-dependent callbacks prefer Graviton's checked loop.
         #[cfg(feature = "jit-graviton")]
         if let Some(code) = Executable::upper(&plan, 1) {
             return Some(code);
@@ -379,4 +391,38 @@ fn aot_only_skips_callback_codegen() {
         .unwrap();
     assert_eq!(v.as_number(), Some(1792.));
     CACHE.with(|cache| assert!(cache.borrow().is_empty()));
+}
+
+#[cfg(all(test, feature = "jit-inferno", not(feature = "fuzz")))]
+#[test]
+fn dense_callbacks_match_scalar_order_at_pair_boundaries() {
+    use crate::Source;
+    let ctx = &mut Context::default();
+    let js = r"
+    (function(){
+        const vals = [NaN, -0, 0, Infinity, -Infinity, 1, -1, 0.125];
+        const fs = [x=>x<0, x=>x<=0, x=>x>0, x=>x>=0, x=>x===0, x=>x!==0, x=>x];
+        for (let n of [128,129,255,257]){
+            const a=Array.from({length:n},(_,i)=>vals[i%8]);
+            const m=a.map(x=>(x-0)*3/2);
+            for(let i=0;i<n;i++)if(!Object.is(m[i],(a[i]-0)*3/2))return false;
+            for(const f of fs){
+                let j=0;
+                const b=a.filter(f);
+                for(let i=0;i<n;i++)if(f(a[i])&&!Object.is(a[i],b[j++]))return false;
+                if(j!==b.length)return false;
+            }
+            const nums=Array(n).fill(1);
+            nums[0]=1e20; nums[1]=1; nums[2]=-1e20;
+            if(nums.reduce((s,x)=>s+x,0)!==n-3)return false;
+            if(nums.map((x,i)=>i)[n-1]!==n-1)return false;
+        }
+        const big=Array(65536).fill(2);
+        return big.map(x=>x*2)[65535]===4 && big.reduce((s,x)=>s+x,0)===131072;
+    })()
+    ";
+    assert_eq!(
+        ctx.eval(Source::from_bytes(js)).unwrap().as_boolean(),
+        Some(true)
+    );
 }

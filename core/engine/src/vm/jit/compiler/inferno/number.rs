@@ -1,4 +1,5 @@
 //! Lower a checked Number region to register operations before emitting text.
+pub(in crate::vm::jit::compiler) mod batch;
 mod reduction;
 use super::super::{
     number::{
@@ -269,7 +270,7 @@ impl Pool {
 
 fn emit(kernel: Kernel<'_>, prefix: &[u8], prelude: &[Inst], program: &[Machine]) -> Option<Image> {
     use Machine as M;
-    let mut w = Writer::default();
+    let mut w = Writer(Vec::with_capacity(prefix.len() + 128 + program.len() * 9));
     let mut pool = Pool::default();
     let mut fail = Vec::new();
     let mut links = Vec::new();
@@ -342,8 +343,7 @@ fn emit(kernel: Kernel<'_>, prefix: &[u8], prelude: &[Inst], program: &[Machine]
     labels[kernel.ops.len()] = w.0.len();
     w.0.extend([0xff, 0xc1, 0x3b, 0x8f]);
     w.0.extend((offset_of!(Frame, limit) as u32).to_le_bytes());
-    let more = w.jcc(0x82);
-    w.bind(more, head);
+    w.backedge(0x82, head);
     for (at, t) in links {
         w.bind(
             at,

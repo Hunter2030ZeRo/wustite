@@ -555,7 +555,7 @@ impl Reduction {
         let mut free_at = [0; N];
         regs.resize(end, 0);
         // Constants survive backedges. Save the live index around MOVABS.
-        w.mov(8, 0);
+        let mut saved_index = false;
         for (i, node) in self.nodes.iter().enumerate() {
             if matches!(node, Expr::Constant(_) | Expr::Field(_) | Expr::First(_))
                 && last[N + i] != 0
@@ -564,6 +564,10 @@ impl Reduction {
                 regs[N + i] = r as u8;
                 free_at[r] = end;
                 last[N + i] = end;
+                if !saved_index && matches!(node, Expr::First(_) | Expr::Constant(1..)) {
+                    w.mov(8, 0);
+                    saved_index = true;
+                }
                 match *node {
                     Expr::Constant(bits) => w.literal(r as u8, bits),
                     Expr::First(view) => {
@@ -580,7 +584,9 @@ impl Reduction {
                 }
             }
         }
-        w.mov(0, 8);
+        if saved_index {
+            w.mov(0, 8);
+        }
         let head = w.0.len();
         for (i, node) in self.nodes.iter().enumerate() {
             let id = N + i;
@@ -916,8 +922,7 @@ impl Reduction {
                 w.0.extend([0x75, 0x02, 0x31, 0xc0]); // jne +2; xor eax,eax
             }
             w.0.extend([0xff, 0xca]); // dec edx
-            let more = w.jcc(0x85);
-            w.bind(more, head);
+            w.backedge(0x85, head);
         } else {
             // A write-only private field is observed only at the batch
             // boundary. Evaluate just the last assignment of the prefix.
@@ -929,8 +934,7 @@ impl Reduction {
             let scaled = self.scaled_add(&mut w);
             let head = self.body(&mut w, arrays, &mut fail)?;
             w.0.extend([0xff, 0xc0, 0x39, 0xd0]); // inc eax; cmp eax,edx
-            let more = w.jcc(0x82);
-            w.bind(more, head);
+            w.backedge(0x82, head);
             if let Some(at) = scaled {
                 w.bind(at, w.0.len());
             }
