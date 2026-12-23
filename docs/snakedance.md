@@ -245,7 +245,9 @@ requires a numeric initial value and preserves the original order. Holes,
 effects and nonnumeric inputs take the standard path. Species creation
 precedes the fast path. The result is private until execution succeeds.
 Map writes into the final dense numeric buffer. Filter compacts its mask in
-place and releases excess capacity if at most half the elements survived.
+place. If the result uses at most three quarters of the buffer, it copies
+the surviving prefix to a smaller allocation so the next batch can reuse
+the full-size allocation.
 An empty, extensible array with the canonical layout can take ownership
 of that buffer if doing so preserves its length or grows it. Other species
 results still use checked property creation.

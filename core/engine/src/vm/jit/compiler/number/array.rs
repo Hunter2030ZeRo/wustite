@@ -304,11 +304,13 @@ pub(crate) fn batch(
                     written += 1;
                 }
             }
-            out.truncate(written);
-            // A sparse result should not retain a full input-sized buffer.
-            if written <= out.capacity() / 2 {
-                out.shrink_to_fit();
+            // Keep the mask allocation reusable by the allocator for sparse
+            // results. In-place shrinking can split it and force fresh pages
+            // on the next call. Copy only when it saves at least a quarter.
+            if written * 4 <= out.len() * 3 {
+                return Some(ThinVec::from(&out[..written]));
             }
+            out.truncate(written);
         }
         ArrayOp::Map => {}
     }
@@ -384,6 +386,27 @@ fn batch_results_own_storage_and_respect_species() {
         Some(true)
     );
     CACHE.with(|cache| assert_eq!(cache.borrow().len(), 3));
+}
+
+#[cfg(all(test, not(feature = "fuzz")))]
+#[test]
+fn partial_filter_does_not_retain_the_entire_mask() {
+    use crate::Source;
+    let ctx = &mut Context::default();
+    let array = ctx
+        .eval(Source::from_bytes("Array(257).fill(1.25).fill(0,0,128)"))
+        .unwrap()
+        .as_object()
+        .unwrap();
+    let keep = ctx
+        .eval(Source::from_bytes("x=>x>1"))
+        .unwrap()
+        .as_object()
+        .unwrap();
+    let result = batch(ctx, ArrayOp::Filter, &array, 257, &keep, None).unwrap();
+    assert_eq!(result.len(), 129);
+    assert!(result.capacity() < 257);
+    assert!(result.iter().all(|&n| n.to_bits() == 1.25_f64.to_bits()));
 }
 
 #[cfg(all(test, not(feature = "fuzz")))]
