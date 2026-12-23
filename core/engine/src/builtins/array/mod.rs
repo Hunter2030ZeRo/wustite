@@ -153,8 +153,30 @@ impl IntrinsicObject for Array {
             .method(Self::keys, js_string!("keys"), 0)
             .method(Self::last_index_of, js_string!("lastIndexOf"), 1)
             .method(Self::map, js_string!("map"), 1)
-            .method(Self::pop, js_string!("pop"), 0)
-            .method(Self::push, js_string!("push"), 1)
+            .property(
+                js_string!("pop"),
+                BuiltInBuilder::callable_with_object(
+                    realm,
+                    realm.intrinsics().objects().array_pop().into(),
+                    Self::pop,
+                )
+                .name(js_string!("pop"))
+                .length(0)
+                .build(),
+                Attribute::WRITABLE | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
+            )
+            .property(
+                js_string!("push"),
+                BuiltInBuilder::callable_with_object(
+                    realm,
+                    realm.intrinsics().objects().array_push().into(),
+                    Self::push,
+                )
+                .name(js_string!("push"))
+                .length(1)
+                .build(),
+                Attribute::WRITABLE | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
+            )
             .method(Self::reduce, js_string!("reduce"), 1)
             .method(Self::reduce_right, js_string!("reduceRight"), 1)
             .method(Self::reverse, js_string!("reverse"), 0)

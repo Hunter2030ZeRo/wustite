@@ -141,6 +141,7 @@ fn a_slow_candidate_restores_the_original_mapping_once() {
         math: None,
         text: None,
         concat: None,
+        stack: None,
         sink: None,
         width: 2,
         arrays: vec![],

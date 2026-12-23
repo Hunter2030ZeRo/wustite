@@ -115,6 +115,7 @@ fn lower(input: Input<'_>, op: ArrayOp) -> Option<Plan> {
         math: None,
         text: None,
         concat: None,
+        stack: None,
         sink: None,
         bindings: Vec::new(),
         roots: 0,

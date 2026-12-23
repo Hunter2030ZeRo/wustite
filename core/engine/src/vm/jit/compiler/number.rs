@@ -6,6 +6,7 @@ mod inline;
 mod math;
 pub(super) use math::Unary;
 mod numeric;
+mod stack;
 mod stores;
 mod text;
 #[cfg(all(feature = "jit-inferno", not(feature = "jit-number-bench")))]
@@ -218,6 +219,7 @@ pub(in crate::vm::jit) struct Plan {
     math: Option<math::Guard>,
     text: Option<text::Method>,
     concat: Option<text::Concat>,
+    stack: Option<u32>,
     sink: Option<Sink>,
     width: usize,
     arrays: Vec<(u8, Kind)>,
@@ -275,6 +277,7 @@ impl Plan {
         let mut call = None;
         let mut text = None;
         let mut concat = None;
+        let mut stack = None;
         let mut roots = 0u16;
         let mut arrays = Vec::new();
         if site.summary.calls > 0 {
@@ -282,6 +285,11 @@ impl Plan {
             if let Some(calls) = math::Calls::read(ctx, map) {
                 replacements = calls.lower(body.len(), &mut slot)?;
                 math = Some(calls.guard);
+            } else if site.summary.calls == 2 {
+                replacements.resize(body.len(), None);
+                let base = stack::lower(ctx, map, &mut replacements, &mut slot)?;
+                roots |= 1 << slot(base)?;
+                stack = Some(base);
             } else {
                 let leaf = map.leaf_call()?;
                 if let Some((method, receiver, kind)) = text::Method::read(ctx, map, leaf) {
@@ -790,6 +798,7 @@ impl Plan {
             math,
             text,
             concat,
+            stack,
             sink,
             width,
             arrays,
@@ -1020,7 +1029,7 @@ impl NumberCode {
         let stats = LoopStats {
             region_compilations: 1,
             number_compilations: 1,
-            inlined_calls: if plan.math.is_some() || plan.text.is_some() {
+            inlined_calls: if plan.math.is_some() || plan.text.is_some() || plan.stack.is_some() {
                 input.summary.calls
             } else {
                 u32::from(plan.guard.is_some())
@@ -1193,6 +1202,9 @@ impl NumberCode {
 
     fn run_batch(&self, ctx: &Context, limit: i32) -> Option<BatchResult> {
         let p = &self.plan;
+        if let Some(base) = p.stack {
+            stack::check(ctx, base)?;
+        }
         if let Some(method) = p.text {
             method.check(ctx)?;
         }
@@ -1294,8 +1306,9 @@ impl NumberCode {
                 }
             } else if f.tags[i] == BOOLEAN {
                 JsValue::from(f.values[i] != 0.)
-            } else if let Some(object) =
-                math::restore(ctx, f.tags[i]).or_else(|| text::Method::restore(ctx, f.tags[i]))
+            } else if let Some(object) = math::restore(ctx, f.tags[i])
+                .or_else(|| text::Method::restore(ctx, f.tags[i]))
+                .or_else(|| stack::restore(ctx, f.tags[i]))
             {
                 object.into()
             } else if f.tags[i] as usize > N {

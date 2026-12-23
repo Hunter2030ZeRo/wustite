@@ -63,10 +63,12 @@ impl Recording {
         if matches!(
             action,
             Action::Call
+                | Action::CallZero
                 | Action::CallOne
                 | Action::CallTwo
                 | Action::CallThree
                 | Action::Opaque
+                | Action::Discard
                 | Action::StoreNamed { .. }
                 | Action::StoreElement { .. }
                 | Action::Push(_)

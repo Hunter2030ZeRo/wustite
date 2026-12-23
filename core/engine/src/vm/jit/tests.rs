@@ -1766,3 +1766,21 @@ fn indexed_concat_length_guards_the_method() {
         Some(4096)
     );
 }
+
+#[test]
+fn balanced_push_pop_forwards_only_guarded_values() {
+    let ctx = &mut Context::default();
+    let f = function(
+        ctx,
+        "(function(a){let n=0,b=[];for(let i=0;i<a.length;i++){b.push(a[i]);n+=b.pop()}return n+b.length})",
+    );
+    let a = ctx.eval(Source::from_bytes("Array(2048).fill(2)")).unwrap();
+    assert_eq!(call(ctx, &f, a.clone()), 4096.);
+    assert!(stats(&f).number_iterations > 1900, "{:?}", stats(&f));
+    ctx.eval(Source::from_bytes("let hits=0; const oldPop=Array.prototype.pop; Array.prototype.pop=function(){hits++;return oldPop.call(this)+1}")).unwrap();
+    assert_eq!(call(ctx, &f, a), 6144.);
+    assert_eq!(
+        ctx.eval(Source::from_bytes("hits")).unwrap().as_i32(),
+        Some(2048)
+    );
+}

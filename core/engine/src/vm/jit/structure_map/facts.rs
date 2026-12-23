@@ -238,6 +238,10 @@ pub enum Action {
     Push(u32),
     /// Pop the top operand into this register.
     Pop(u32),
+    /// Discard a stack value.
+    Discard,
+    /// Ordinary call without arguments.
+    CallZero,
     /// Call with one explicit positional argument.
     CallOne,
     /// Call with two explicit positional arguments.
@@ -519,6 +523,10 @@ impl Facts {
             I::Mod { dst, lhs, rhs } => {
                 return self.compute(pc, O::Rem, lhs.into(), Some(rhs.into()), Some(dst.into()));
             }
+            I::Pop => return Action::Discard,
+            I::Call { argument_count } if u32::from(argument_count) == 0 => {
+                return Action::CallZero;
+            }
             I::PushFromRegister { src } => return Action::Push(src.into()),
             I::PopIntoRegister { dst } => return Action::Pop(dst.into()),
             I::SetAccumulator { src } => return Action::Result(src.into()),
@@ -726,6 +734,8 @@ impl Facts {
                 | Action::StoreNamed { .. }
                 | Action::StoreElement { .. }
                 | Action::Call
+                | Action::Discard
+                | Action::CallZero
                 | Action::CallOne
                 | Action::CallTwo
                 | Action::CallThree

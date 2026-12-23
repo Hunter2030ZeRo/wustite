@@ -1092,6 +1092,8 @@ pub struct IntrinsicObjects {
     string_char_code_at: JsFunction,
     string_substring: JsFunction,
     string_concat: JsFunction,
+    array_push: JsFunction,
+    array_pop: JsFunction,
     math_abs: JsFunction,
     math_sqrt: JsFunction,
     math_floor: JsFunction,
@@ -1187,6 +1189,8 @@ impl IntrinsicObjects {
             string_char_code_at: JsFunction::empty_intrinsic_function(false),
             string_substring: JsFunction::empty_intrinsic_function(false),
             string_concat: JsFunction::empty_intrinsic_function(false),
+            array_push: JsFunction::empty_intrinsic_function(false),
+            array_pop: JsFunction::empty_intrinsic_function(false),
             math_abs: JsFunction::empty_intrinsic_function(false),
             math_sqrt: JsFunction::empty_intrinsic_function(false),
             math_floor: JsFunction::empty_intrinsic_function(false),
@@ -1247,6 +1251,14 @@ impl IntrinsicObjects {
 
     pub(crate) fn string_concat(&self) -> JsFunction {
         self.string_concat.clone()
+    }
+
+    pub(crate) fn array_push(&self) -> JsFunction {
+        self.array_push.clone()
+    }
+
+    pub(crate) fn array_pop(&self) -> JsFunction {
+        self.array_pop.clone()
     }
 
     pub(crate) fn math_abs(&self) -> JsFunction {

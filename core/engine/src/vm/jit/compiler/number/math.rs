@@ -126,7 +126,11 @@ impl Calls {
             let square = match f.action {
                 Action::CallOne if counted => false,
                 Action::CallTwo if counted => true,
-                Action::Call | Action::CallOne | Action::CallTwo | Action::CallThree => {
+                Action::Call
+                | Action::CallZero
+                | Action::CallOne
+                | Action::CallTwo
+                | Action::CallThree => {
                     return None;
                 }
                 Action::Count => {
