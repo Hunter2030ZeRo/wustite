@@ -1743,3 +1743,26 @@ fn dense_stack_respects_holes_length_and_inherited_setters() {
         .unwrap();
     assert_eq!(ok.as_boolean(), Some(true));
 }
+
+#[test]
+fn indexed_concat_length_guards_the_method() {
+    let ctx = &mut Context::default();
+    let f = function(
+        ctx,
+        "(function(s){let n=0;for(let i=0;i<s.length;i++)n+=s[i].concat('a','b','c').length;return n})",
+    );
+    let arg = ctx
+        .eval(Source::from_bytes("'가😀x'.repeat(1024)"))
+        .unwrap();
+    assert_eq!(call(ctx, &f, arg.clone()), 16384.);
+    assert!(stats(&f).number_iterations > 3900, "{:?}", stats(&f));
+    ctx.eval(Source::from_bytes(
+        "let hits=0;String.prototype.concat=function(){hits++;return 'Q'}",
+    ))
+    .unwrap();
+    assert_eq!(call(ctx, &f, arg), 4096.);
+    assert_eq!(
+        ctx.eval(Source::from_bytes("hits")).unwrap().as_i32(),
+        Some(4096)
+    );
+}

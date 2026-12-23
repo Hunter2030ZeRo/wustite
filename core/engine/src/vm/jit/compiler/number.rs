@@ -217,6 +217,7 @@ pub(in crate::vm::jit) struct Plan {
     guard: Option<Guard>,
     math: Option<math::Guard>,
     text: Option<text::Method>,
+    concat: Option<text::Concat>,
     sink: Option<Sink>,
     width: usize,
     arrays: Vec<(u8, Kind)>,
@@ -273,6 +274,7 @@ impl Plan {
         let mut math = None;
         let mut call = None;
         let mut text = None;
+        let mut concat = None;
         let mut roots = 0u16;
         let mut arrays = Vec::new();
         if site.summary.calls > 0 {
@@ -289,6 +291,20 @@ impl Plan {
                     replacements.resize(body.len(), None);
                     method.lower(leaf, &mut replacements, &mut slot)?;
                     text = Some(method);
+                } else if leaf.callee_at >= 5
+                    && let Action::Compute(site) = facts[leaf.callee_at - 2].action
+                    && let O::Named(ic) = map.operation_site(site)?.kind
+                    && ctx.vm.frame().code_block.ic.get(ic as usize)?.name
+                        == crate::js_string!("concat")
+                {
+                    replacements.resize(body.len(), None);
+                    let (join, receiver, kind) =
+                        text::Concat::lower(ctx, map, leaf, &mut replacements, &mut slot)?;
+                    let root = slot(receiver)?;
+                    roots |= 1 << root;
+                    arrays.push((root, kind));
+                    text = Some(text::Method::Concat);
+                    concat = Some(join);
                 } else {
                     call = Some(leaf);
                 }
@@ -773,6 +789,7 @@ impl Plan {
             guard,
             math,
             text,
+            concat,
             sink,
             width,
             arrays,
@@ -1265,7 +1282,16 @@ impl NumberCode {
             } else if f.tags[i] == NUMBER_NAME {
                 JsValue::from(crate::js_string!("number"))
             } else if f.tags[i] == UNIT {
-                crate::js_string!([f.values[i] as u16].as_slice()).into()
+                if let Some(join) = &p.concat
+                    && join.result as usize == r
+                    && n > 0
+                {
+                    let mut units = [f.values[i] as u16; 4];
+                    units[1..=join.suffix.len()].copy_from_slice(&join.suffix);
+                    crate::js_string!(&units[..=join.suffix.len()]).into()
+                } else {
+                    crate::js_string!([f.values[i] as u16].as_slice()).into()
+                }
             } else if f.tags[i] == BOOLEAN {
                 JsValue::from(f.values[i] != 0.)
             } else if let Some(object) =

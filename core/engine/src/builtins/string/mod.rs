@@ -121,7 +121,18 @@ impl IntrinsicObject for String {
             )
             .method(Self::code_point_at, js_string!("codePointAt"), 1)
             .method(Self::to_string, js_string!("toString"), 0)
-            .method(Self::concat, js_string!("concat"), 1)
+            .property(
+                js_string!("concat"),
+                BuiltInBuilder::callable_with_object(
+                    realm,
+                    realm.intrinsics().objects().string_concat().into(),
+                    Self::concat,
+                )
+                .name(js_string!("concat"))
+                .length(1)
+                .build(),
+                Attribute::WRITABLE | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
+            )
             .method(Self::repeat, js_string!("repeat"), 1)
             .method(Self::slice, js_string!("slice"), 2)
             .method(Self::starts_with, js_string!("startsWith"), 1)
