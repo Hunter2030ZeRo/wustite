@@ -10,7 +10,7 @@
 //! [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Array
 
 #[cfg(all(feature = "snakedance", target_arch = "x86_64", target_os = "linux"))]
-use crate::vm::jit::array::{ArrayOp, batch};
+use crate::vm::jit::array::{ArrayOp, BatchResult, batch};
 use boa_gc::{Finalize, Trace};
 use thin_vec::ThinVec;
 
@@ -1556,7 +1556,8 @@ impl Array {
         #[cfg(all(feature = "snakedance", target_arch = "x86_64", target_os = "linux"))]
         if a.is_array()
             && !JsObject::equals(&o, &a)
-            && let Some(values) = batch(context, ArrayOp::Map, &o, len, &callback, None)
+            && let Some(BatchResult::Array(values)) =
+                batch(context, ArrayOp::Map, &o, len, &callback, None)
         {
             Self::publish_numbers(&a, values, context)?;
             return Ok(a.into());
@@ -2698,7 +2699,8 @@ impl Array {
         #[cfg(all(feature = "snakedance", target_arch = "x86_64", target_os = "linux"))]
         if a.is_array()
             && !JsObject::equals(&o, &a)
-            && let Some(values) = batch(context, ArrayOp::Filter, &o, length, &callback, None)
+            && let Some(BatchResult::Array(values)) =
+                batch(context, ArrayOp::Filter, &o, length, &callback, None)
         {
             Self::publish_numbers(&a, values, context)?;
             return Ok(a.into());
@@ -2995,8 +2997,10 @@ impl Array {
         })?;
 
         #[cfg(all(feature = "snakedance", target_arch = "x86_64", target_os = "linux"))]
-        if let Some(result) = batch(context, ArrayOp::Reduce, &o, len, &callback, args.get(1)) {
-            return Ok(result[0].into());
+        if let Some(BatchResult::Scalar(result)) =
+            batch(context, ArrayOp::Reduce, &o, len, &callback, args.get(1))
+        {
+            return Ok(result.into());
         }
 
         // 4. If len = 0 and initialValue is not present, throw a TypeError exception.

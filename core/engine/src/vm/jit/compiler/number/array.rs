@@ -23,6 +23,18 @@ pub(crate) enum ArrayOp {
     Reduce,
 }
 
+pub(crate) enum BatchResult {
+    Array(ThinVec<f64>),
+    Scalar(f64),
+}
+
+// One pair per thread, independent of the number of cached callbacks.
+// Both buffers hold only numbers. No JS references or input pointers escape.
+struct Scratch {
+    converted: Vec<f64>,
+    mask: ThinVec<f64>,
+}
+
 struct Cached {
     owner: Weak<Maps>,
     op: ArrayOp,
@@ -30,7 +42,11 @@ struct Cached {
     captures: Vec<u32>,
 }
 thread_local! {
-    static CACHE:RefCell<Vec<Cached>>=const {RefCell::new(Vec::new())};
+    static CACHE: RefCell<Vec<Cached>> = const { RefCell::new(Vec::new()) };
+    static SCRATCH: RefCell<Scratch> = const { RefCell::new(Scratch {
+        converted: Vec::new(),
+        mask: ThinVec::new(),
+    }) };
 }
 
 fn lower(input: Input<'_>, op: ArrayOp, captures: &mut Vec<u32>) -> Option<Plan> {
@@ -192,7 +208,7 @@ pub(crate) fn batch(
     len: u64,
     callback: &JsObject,
     initial: Option<&JsValue>,
-) -> Option<ThinVec<f64>> {
+) -> Option<BatchResult> {
     if cfg!(feature = "fuzz")
         || ctx.vm.runtime_limits.loop_iteration_limit() != u64::MAX
         || !(128..=LIMIT as u64).contains(&len)
@@ -235,86 +251,121 @@ pub(crate) fn batch(
         frame.values[3] = initial?.as_number()?;
     }
     let obj = array.try_borrow().ok()?;
-    let converted: Vec<f64>;
-    let data = match &obj.properties().indexed_properties {
-        IndexedProperties::DenseF64(v) if v.len() == len as usize => v.as_slice(),
-        IndexedProperties::DenseI32(v) if v.len() == len as usize => {
-            converted = v.iter().copied().map(f64::from).collect();
-            &converted
-        }
-        IndexedProperties::DenseElement(v) if v.len() == len as usize => {
-            converted = v.iter().map(JsValue::as_number).collect::<Option<_>>()?;
-            &converted
-        }
-        _ => return None,
-    };
-    // Write directly into the eventual DenseF64 allocation. Keep it private
-    // and initialized until the entire batch has completed without bailout.
-    let mut out = if op == ArrayOp::Reduce {
-        ThinVec::new()
-    } else {
-        std::iter::repeat_n(0., len as usize).collect()
-    };
-    frame.views[0] = View {
-        data: data.as_ptr().cast(),
-        len,
-    };
-    frame.views[1] = View {
-        data: out.as_mut_ptr().cast(),
-        len: out.len() as u64,
-    };
-    CACHE.with(|cache| {
-        let mut cache = cache.try_borrow_mut().ok()?;
-        let owner = Rc::downgrade(&code.structure_map);
-        let found = cache
-            .iter()
-            .position(|e| e.op == op && e.owner.ptr_eq(&owner));
-        let index = if let Some(i) = found {
-            i
-        } else {
-            let mut captures = Vec::new();
-            let executable = compile(&fun, op, &mut captures)?;
-            if cache.len() == 8 {
-                cache.remove(0);
+    SCRATCH.with(|scratch| {
+        let mut scratch = scratch.try_borrow_mut().ok()?;
+        let Scratch { converted, mask } = &mut *scratch;
+        let input = &obj.properties().indexed_properties;
+        let len = frame.limit as usize;
+        let data = match input {
+            IndexedProperties::DenseF64(v) if v.len() == len => v.as_slice(),
+            IndexedProperties::DenseI32(v) if v.len() == len => {
+                converted.clear();
+                converted.reserve_exact(len);
+                converted.extend(v.iter().copied().map(f64::from));
+                converted.as_slice()
             }
-            cache.push(Cached {
-                owner,
-                op,
-                executable,
-                captures,
-            });
-            cache.len() - 1
-        };
-        let entry = &cache[index];
-        for (&binding, field) in entry.captures.iter().zip(&mut frame.fields[1..]) {
-            *field = super::inline::capture(&fun, binding)?;
-        }
-        // SAFETY: The only reads use a bounded live f64 slice. The only
-        // writable view is disjoint private output, kept alive until return.
-        let n = unsafe { entry.executable.invoke(&mut frame) };
-        (n == len as i32).then_some(())
-    })?;
-    match op {
-        ArrayOp::Reduce => out.push(frame.values[3]),
-        ArrayOp::Filter => {
-            let mut written = 0;
-            for (i, &x) in data.iter().enumerate() {
-                if out[i] != 0. && !out[i].is_nan() {
-                    out[written] = x;
-                    written += 1;
+            IndexedProperties::DenseElement(v) if v.len() == len => {
+                converted.clear();
+                converted.reserve_exact(len);
+                for x in v {
+                    converted.push(x.as_number()?);
                 }
+                converted.as_slice()
             }
-            // Keep the mask allocation reusable by the allocator for sparse
-            // results. In-place shrinking can split it and force fresh pages
-            // on the next call. Copy only when it saves at least a quarter.
-            if written * 4 <= out.len() * 3 {
-                return Some(ThinVec::from(&out[..written]));
+            _ => return None,
+        };
+        CACHE.with(|cache| {
+            let mut cache = cache.try_borrow_mut().ok()?;
+            let owner = Rc::downgrade(&code.structure_map);
+            let found = cache
+                .iter()
+                .position(|e| e.op == op && e.owner.ptr_eq(&owner));
+            let index = if let Some(i) = found {
+                i
+            } else {
+                let mut captures = Vec::new();
+                let executable = compile(&fun, op, &mut captures)?;
+                if cache.len() == 8 {
+                    cache.remove(0);
+                }
+                cache.push(Cached {
+                    owner,
+                    op,
+                    executable,
+                    captures,
+                });
+                cache.len() - 1
+            };
+            let entry = &cache[index];
+            for (&binding, field) in entry.captures.iter().zip(&mut frame.fields[1..]) {
+                *field = super::inline::capture(&fun, binding)?;
             }
-            out.truncate(written);
+            entry.run(data, mask, &mut frame)
+        })
+    })
+}
+
+impl Cached {
+    fn run(
+        &self,
+        data: &[f64],
+        buffer: &mut ThinVec<f64>,
+        frame: &mut Frame,
+    ) -> Option<BatchResult> {
+        let len = data.len();
+        frame.views[0] = View {
+            data: data.as_ptr().cast(),
+            len: len as u64,
+        };
+        let mut mapped = ThinVec::new();
+        if self.op != ArrayOp::Reduce {
+            let out: &mut ThinVec<f64> = if self.op == ArrayOp::Map {
+                mapped = std::iter::repeat_n(0., len).collect();
+                &mut mapped
+            } else {
+                // A successful kernel overwrites every lane. On a miss,
+                // construct a fresh initialized buffer so LLVM can use memset
+                // without updating a shared ThinVec length on every push.
+                if buffer.len() < len {
+                    *buffer = std::iter::repeat_n(0., len).collect();
+                }
+                buffer
+            };
+            frame.views[1] = View {
+                data: out[..len].as_mut_ptr().cast(),
+                len: len as u64,
+            };
         }
-        ArrayOp::Map => {}
+        // SAFETY: Both views are live and disjoint. The kernel has no calls
+        // and can only publish a value after writing the whole batch.
+        if unsafe { self.executable.invoke(frame) } != frame.limit as i32 {
+            return None;
+        }
+        match self.op {
+            ArrayOp::Reduce => Some(BatchResult::Scalar(frame.values[3])),
+            ArrayOp::Map => Some(BatchResult::Array(mapped)),
+            ArrayOp::Filter => {
+                let mut written = 0;
+                let mask = &mut buffer[..len];
+                for (i, &x) in data.iter().enumerate() {
+                    let keep = mask[i];
+                    if keep != 0. && !keep.is_nan() {
+                        mask[written] = x;
+                        written += 1;
+                    }
+                }
+                // Compare with actual capacity, since a previous call may
+                // have used a larger array. A published buffer is never reused.
+                let result = if written * 4 <= buffer.capacity() * 3 {
+                    ThinVec::from(&buffer[..written])
+                } else {
+                    buffer.truncate(written);
+                    std::mem::take(buffer)
+                };
+                Some(BatchResult::Array(result))
+            }
+        }
     }
-    Some(out)
 }
 
 #[cfg(all(test, not(feature = "fuzz")))]
@@ -403,10 +454,59 @@ fn partial_filter_does_not_retain_the_entire_mask() {
         .unwrap()
         .as_object()
         .unwrap();
-    let result = batch(ctx, ArrayOp::Filter, &array, 257, &keep, None).unwrap();
+    let Some(BatchResult::Array(result)) = batch(ctx, ArrayOp::Filter, &array, 257, &keep, None)
+    else {
+        panic!("expected a compiled filter")
+    };
     assert_eq!(result.len(), 129);
     assert!(result.capacity() < 257);
     assert!(result.iter().all(|&n| n.to_bits() == 1.25_f64.to_bits()));
+}
+
+#[cfg(all(test, not(feature = "fuzz")))]
+#[test]
+fn batches_reuse_only_private_storage_across_lengths_and_failures() {
+    use crate::Source;
+    let ctx = &mut Context::default();
+    let mut eval = |src: &str| ctx.eval(Source::from_bytes(src)).unwrap();
+    let buffers = || {
+        SCRATCH.with_borrow(|s| {
+            (
+                s.converted.as_ptr(),
+                s.mask.as_ptr(),
+                s.converted.capacity(),
+                s.mask.capacity(),
+            )
+        })
+    };
+    eval("let nums=Array(1024).fill(1), above=x=>x>1; nums[0]=9; let saved=nums.filter(above)");
+    let first = buffers();
+    assert!(first.2 >= 1024 && first.3 >= 1024);
+    assert_eq!(
+        eval("nums[0]=1; nums.filter(above).length").as_i32(),
+        Some(0)
+    );
+    assert_eq!(
+        eval("Array(128).fill(7).filter(above)[127]").as_i32(),
+        Some(7)
+    );
+    assert_eq!(first, buffers());
+    assert_eq!(
+        eval("nums[500]='3'; nums.filter(above)[0]")
+            .as_string()
+            .unwrap()
+            .to_std_string_escaped(),
+        "3"
+    );
+    assert_eq!(eval("nums[500]=2; nums.filter(above)[0]").as_i32(), Some(2));
+    assert_eq!(first, buffers());
+    assert_eq!(eval("saved[0]").as_i32(), Some(9));
+    assert_eq!(
+        eval("let full=Array(1024).fill(3).filter(above); full.length").as_i32(),
+        Some(1024)
+    );
+    SCRATCH.with_borrow(|s| assert_eq!(s.mask.capacity(), 0));
+    assert_eq!(eval("nums.filter(above); full[500]").as_i32(), Some(3));
 }
 
 #[cfg(all(test, not(feature = "fuzz")))]

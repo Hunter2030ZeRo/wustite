@@ -244,10 +244,15 @@ captures and arithmetic. A filter may end in a comparison. Reduction
 requires a numeric initial value and preserves the original order. Holes,
 effects and nonnumeric inputs take the standard path. Species creation
 precedes the fast path. The result is private until execution succeeds.
-Map writes into the final dense numeric buffer. Filter compacts its mask in
-place. If the result uses at most three quarters of the buffer, it copies
-the surviving prefix to a smaller allocation so the next batch can reuse
-the full-size allocation.
+Map writes into the final dense numeric buffer. Reduce returns its scalar
+directly. Filter compacts its mask in place. If the result uses at most
+three quarters of the buffer's capacity, it copies only the surviving
+prefix and retains the mask for the next batch. Otherwise it transfers
+ownership to the JS result. Each thread retains at most one mask and one
+input conversion buffer for dense integers or mixed numeric storage. Each
+buffer holds up to 65,536 doubles (512 KiB). Each call refreshes the input
+and limits both views to the current length. Only a completed kernel can
+publish its output. Failed conversions and reentrant borrows fall back.
 An empty, extensible array with the canonical layout can take ownership
 of that buffer if doing so preserves its length or grows it. Other species
 results still use checked property creation.
