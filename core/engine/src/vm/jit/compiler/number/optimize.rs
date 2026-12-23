@@ -1,5 +1,5 @@
 //! Block-local tag proofs and immutable input hoisting for optimizing tiers.
-use super::{Checks, Inst, Kernel, N, NUMBER_NAME};
+use super::{Checks, Inst, Kernel, N, NUMBER_NAME, UNIT};
 
 // Freeze facts on the lowered structure map, after inlining and alias binding.
 // Both optimizing tiers consume these facts from the original, unrewritten IR.
@@ -154,7 +154,12 @@ pub(in crate::vm::jit::compiler) fn reduce_checks(
                 tags[s as usize] = Some(0);
             }
         }
+        // The comparison itself uses the same ordered SSE operation.
+        // A proven pair needs neither unit guard. check.inputs stays empty.
+        let units = |a: u8, b: u8| tags[a as usize] == Some(UNIT) && tags[b as usize] == Some(UNIT);
         match *op {
+            Inst::CompareUnits(kind, d, a, b) if units(a, b) => *op = Inst::Compare(kind, d, a, b),
+            Inst::UnlessUnits(a, b, eq, t) if units(a, b) => *op = Inst::Unless(a, b, eq, t),
             Inst::CopyPrimitive(d, s) if tags[s as usize] == Some(0) => {
                 *op = Inst::Move(d, s);
                 check.tag = Some(0);
@@ -263,4 +268,32 @@ fn index_masks_expire_on_writes_and_backward_edges() {
         let facts = LoopFacts::from_ops(&ops, 3, 0, 1);
         assert_eq!(facts.indices.zero | facts.indices.direct, 0);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn unit_checks_are_elided_only_before_a_join() {
+    let ops = [
+        Inst::Unit(0, 65),
+        Inst::Unit(1, 66),
+        Inst::UnlessUnits(0, 1, false, 4),
+        Inst::CompareUnits(super::O::StrictEq, 2, 0, 1),
+        Inst::CompareUnits(super::O::StrictEq, 2, 0, 1),
+    ];
+    let checks = ops.map(|op| Checks::new(op, 0, 7, &[]));
+    let kernel = Kernel {
+        facts: &LoopFacts::from_ops(&ops, 3, 0, 0),
+        slots: 3,
+        width: 3,
+        roots: 0,
+        arrays: &[],
+        ops: &ops,
+        checks: &checks,
+    };
+    let mut optimized = ops;
+    let reduced = reduce_checks(kernel, &mut optimized, kernel.facts.joins);
+    assert!(matches!(optimized[2], Inst::Unless(..)));
+    assert!(matches!(optimized[3], Inst::Compare(..)));
+    assert_eq!(reduced[3].inputs, [None, None]);
+    assert!(matches!(optimized[4], Inst::CompareUnits(..)));
 }

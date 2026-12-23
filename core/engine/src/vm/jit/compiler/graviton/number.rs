@@ -32,6 +32,14 @@ fn fold_moves(ops: &mut [Inst], entries: u128, roots: u16) -> u128 {
     elided
 }
 
+// The first index and signed overflow need the full f64 round trip.
+// Place that path after the normal return, outside the common loop body.
+struct ColdIndex {
+    branch: usize,
+    resume: usize,
+    src: u8,
+}
+
 impl Indices {
     fn start(&self, w: &mut Writer) {
         if (self.direct | self.modulo) != 0 {
@@ -42,15 +50,23 @@ impl Indices {
         }
     }
 
-    fn address(&self, w: &mut Writer, i: usize, src: u8, fail: &mut Vec<usize>) {
+    fn address(
+        &self,
+        w: &mut Writer,
+        i: usize,
+        src: u8,
+        fail: &mut Vec<usize>,
+        cold: &mut Option<ColdIndex>,
+    ) {
         let bit = 1u128 << i;
         if self.direct & bit != 0 {
             if self.modulo == 0 && self.direct.trailing_zeros() as usize == i {
                 w.0.extend([0x41, 0xff, 0xc3]); // inc r11d
-                let valid = w.jcc(0x89); // jns: first access and overflow recheck the JS value
-                w.exact_index(src, fail);
-                w.mov(11, 0);
-                w.bind(valid, w.0.len());
+                *cold = Some(ColdIndex {
+                    branch: w.jcc(0x88),
+                    resume: w.0.len(),
+                    src,
+                });
             }
             w.mov(0, 11);
         } else if self.modulo & bit != 0 {
@@ -101,6 +117,7 @@ pub(in crate::vm::jit::compiler) fn compile(kernel: Kernel<'_>) -> Option<Image>
     .then_some((N - 1) as u8);
     let mut w = Writer(Vec::with_capacity(256 + ops.len() * 28));
     let mut fail = Vec::with_capacity(ops.len());
+    let mut cold = None;
     let mut edges = Vec::with_capacity(4);
     let mut labels = Vec::with_capacity(ops.len() + 1);
     let limit = (offset_of!(Frame, limit) as u32).to_le_bytes();
@@ -194,7 +211,7 @@ pub(in crate::vm::jit::compiler) fn compile(kernel: Kernel<'_>) -> Option<Image>
                 None => w.scalar(0x11, s, offset_of!(Frame, property)),
             },
             Inst::Index(r, v, key) | Inst::StoreIndex(r, v, key) => {
-                indices.address(&mut w, i, key, &mut fail);
+                indices.address(&mut w, i, key, &mut fail, &mut cold);
                 // A validated key says nothing about another view's extent.
                 w.check_length(v, &mut fail);
                 let base = bases.get(v as usize).copied().unwrap_or_else(|| {
@@ -252,8 +269,7 @@ pub(in crate::vm::jit::compiler) fn compile(kernel: Kernel<'_>) -> Option<Image>
     }
     labels.push(w.0.len());
     w.0.extend([0xff, 0xc9]);
-    let more = w.jcc(0x85);
-    w.bind(more, head);
+    w.backedge(0x85, head);
     for (at, t) in edges {
         w.bind(
             at,
@@ -267,13 +283,27 @@ pub(in crate::vm::jit::compiler) fn compile(kernel: Kernel<'_>) -> Option<Image>
     if let Some(r) = property {
         w.scalar(0x11, r, offset_of!(Frame, property));
     }
+    // The initial induction update is recorded separately from other writes.
+    let dirty = kernel.facts.writes | kernel.facts.counter.map_or(0, |r| 1 << r);
     for r in 0..kernel.slots {
-        w.scalar(0x11, r as u8, offset_of!(Frame, values) + 8 * r);
+        if dirty & (1 << r) != 0 {
+            w.scalar(0x11, r as u8, offset_of!(Frame, values) + 8 * r);
+        }
     }
     w.0.extend([0x8b, 0x87]);
     w.0.extend(limit);
     w.rr(0x29, 0, 1);
     w.0.push(0xc3);
+    if let Some(cold) = cold {
+        w.bind(cold.branch, w.0.len());
+        w.exact_index(cold.src, &mut fail);
+        w.mov(11, 0);
+        let resume = w.jump();
+        w.bind(resume, cold.resume);
+    }
+    if fail.is_empty() {
+        return Some(Image(w.0));
+    }
     for at in fail {
         w.bind(at, w.0.len());
     }
