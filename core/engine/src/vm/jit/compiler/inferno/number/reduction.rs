@@ -1,7 +1,7 @@
 //! Counted Number loops. The checked kernel runs the last iteration
 //! so every VM temporary and tag is materialized at the poll. Only the
 //! private property and scratch views can change before batch commit.
-use super::{Frame, Inst, Kernel, Kind, N, O, Unary, VIEW_BASE, View, Writer};
+use super::{Binary, Frame, Inst, Kernel, Kind, N, O, Unary, VIEW_BASE, View, Writer};
 use crate::vm::jit::compiler::number::typed_kind;
 use std::mem::offset_of;
 
@@ -21,6 +21,7 @@ enum Expr {
     Constant(u64),
     Unary(Unary, Id),
     Binary(O, Id, Id),
+    Extremum(bool, Id, Id),
 }
 
 #[derive(Clone, Copy)]
@@ -442,6 +443,11 @@ impl Reduction {
                     let a = self.number(get(s))?;
                     Value::Number(self.define(Expr::Unary(op, a)))
                 }
+                Inst::Binary(op @ (Binary::Min | Binary::Max), _, a, b) => {
+                    let lhs = self.number(get(a))?;
+                    let rhs = self.number(get(b))?;
+                    Value::Number(self.define(Expr::Extremum(op == Binary::Min, lhs, rhs)))
+                }
                 Inst::Math(O::Pos, _, src, _) => Value::Number(self.number(get(src))?),
                 Inst::Math(kind @ (O::Inc | O::Dec), _, src, _) => {
                     let lhs = self.number(get(src))?;
@@ -558,7 +564,7 @@ impl Reduction {
                 | Expr::Field(_)
                 | Expr::First(_) => {}
                 Expr::Unary(_, a) => last[a] = last[a].max(id),
-                Expr::Binary(_, a, b) => {
+                Expr::Binary(_, a, b) | Expr::Extremum(_, a, b) => {
                     last[a] = last[a].max(id);
                     last[b] = last[b].max(id);
                 }
@@ -644,7 +650,7 @@ impl Reduction {
                 regs[id] = 14;
                 continue;
             }
-            let reuse = if let Expr::Binary(_, a, _) = *node
+            let reuse = if let Expr::Binary(_, a, _) | Expr::Extremum(_, a, _) = *node
                 && last[a] == id
                 && regs[a] != 14
                 && (a >= N
@@ -720,6 +726,7 @@ impl Reduction {
                     w.xmm(0x66, 0x55, d, regs[src]);
                 }
                 Expr::Unary(op, src) => w.unary_number(op, d, regs[src]),
+                Expr::Extremum(min, a, b) => w.extremum(min, d, regs[a], regs[b]),
                 Expr::Binary(op, a, b) => binary(w, op, d, regs[a], regs[b])?,
             }
             regs[id] = d;
@@ -1161,7 +1168,7 @@ fn compact_loop_header_accepts_code_units_and_initialized_inline_slots() {
 
 #[cfg(test)]
 mod tests {
-    use super::{Frame, Inst, Kernel, Kind, O, Reduction, View, prefix};
+    use super::{Binary, Frame, Inst, Kernel, Kind, O, Reduction, View, prefix};
     use crate::vm::jit::compiler::{
         number::{BOOLEAN, Checks},
         snakedance,
@@ -1235,6 +1242,38 @@ mod tests {
                     other.values.map(f64::to_bits)
                 );
             }
+        }
+    }
+
+    #[test]
+    fn extrema_match_checked_kernel_including_signed_zero_and_nan() {
+        for op in [Binary::Min, Binary::Max] {
+            let ops = [
+                STEP,
+                EXIT,
+                Inst::Binary(op, 4, 2, 3),
+                Inst::Math(O::Mul, 5, 5, 4),
+            ];
+            with_kernel(&ops, &[], |kernel| {
+                let run = compare(kernel);
+                for (x, y) in [
+                    (0., -0.),
+                    (-0., 0.),
+                    (f64::NAN, 1.),
+                    (3., f64::NAN),
+                    (-1., 2.),
+                    (2., -1.),
+                ] {
+                    for limit in [1, 2, 37, 129] {
+                        let mut f = Frame {
+                            limit,
+                            ..Frame::default()
+                        };
+                        f.values[..6].copy_from_slice(&[0., 100., x, y, 0., 1.]);
+                        run(f);
+                    }
+                }
+            });
         }
     }
 
