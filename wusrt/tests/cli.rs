@@ -293,3 +293,25 @@ fn fs_sync_callbacks_and_promises_share_binary_files() {
     assert_eq!(values[34], "234bc");
     assert!(temp.path().read_dir().unwrap().next().is_none());
 }
+
+#[test]
+fn incremental_hash_and_random_buffer_ranges() {
+    let out = fixture("crypto.mjs");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let values: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        values[1],
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    assert_eq!(values[1], values[3]);
+    assert_eq!(values[17], "2a2a2a");
+    assert_eq!(values[18], "2a2a2a");
+    assert_eq!(values[21], true);
+    assert_eq!(values[22], false);
+    assert_eq!(values[24], true);
+    assert_eq!(values[25], -7);
+}

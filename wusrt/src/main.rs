@@ -1,5 +1,6 @@
 //! `WusRT` runs JavaScript modules in Wustite. The host owns child process handles.
 mod commonjs;
+mod crypto;
 mod fetch;
 mod ffi;
 mod fs;
