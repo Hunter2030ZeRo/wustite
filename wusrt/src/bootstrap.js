@@ -1,34 +1,24 @@
-// Keep native resources alive only while an input listener or child is active.
+// Poll the host only while child processes are active.
 (() => {
   const host = globalThis.__wusrt;
   const children = new Map();
-  let screen;
   let scheduled = false;
-  const deadlines = new Map();
   AbortSignal.timeout ??= (ms) => {
     if (!Number.isSafeInteger(ms) || ms < 0)
       throw new RangeError("invalid timeout");
     const controller = new AbortController();
-    if (screen) deadlines.set(controller, Date.now() + ms);
-    else setTimeout(() => controller.abort(new Error("TimeoutError")), ms);
+    setTimeout(() => controller.abort(new Error("TimeoutError")), ms);
     return controller.signal;
   };
   function schedule() {
-    if (!scheduled && (screen || children.size)) {
+    if (!scheduled && children.size) {
       scheduled = true;
       setTimeout(poll, 0);
     }
   }
   function poll() {
     scheduled = false;
-    const [event, messages] = host("poll");
-    const now = Date.now();
-    for (const [controller, deadline] of deadlines)
-      if (now >= deadline) {
-        deadlines.delete(controller);
-        controller.abort(new Error("TimeoutError"));
-      }
-    if (event && screen) screen(event);
+    const messages = host("poll");
     for (const [id, name, value] of messages) {
       const child = children.get(id);
       if (name === "exit") children.delete(id);
@@ -91,11 +81,6 @@
     stringWidth: WusRT.stringWidth,
   };
   globalThis.__wusrtEvents = {
-    screen(fn) {
-      screen = fn;
-      if (!fn) deadlines.clear();
-      schedule();
-    },
     child(id, fn) {
       children.set(id, fn);
       schedule();

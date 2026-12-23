@@ -29,7 +29,6 @@ http.workspace = true
 reqwest.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "time"] }
 unicode-width = "0.2"
-unicode-segmentation = "1"
 clap = { workspace = true, features = ["derive"] }
 
 oxc_allocator = "=0.158.0"
@@ -40,7 +39,6 @@ oxc_semantic = "=0.158.0"
 oxc_transformer = "=0.158.0"
 oxc_codegen = "=0.158.0"
 oxc_resolver = "11"
-crossterm = "0.29"
 
 [target.'cfg(unix)'.dependencies]
 command-fds = "0.3"

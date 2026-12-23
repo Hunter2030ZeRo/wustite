@@ -1,4 +1,4 @@
-use crate::{process::Processes, terminal::Terminal};
+use crate::process::Processes;
 use boa_engine::{Context, JsError, JsResult, JsValue};
 use serde_json::{Value, json};
 use std::{cell::RefCell, io, time::Duration};
@@ -6,7 +6,6 @@ use unicode_width::UnicodeWidthStr;
 
 #[derive(Default)]
 pub(super) struct Host {
-    terminal: RefCell<Option<Terminal>>,
     processes: RefCell<Processes>,
 }
 
@@ -40,36 +39,10 @@ pub(super) fn call(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult
 
 impl Host {
     fn dispatch(&self, op: &str, data: &Value) -> io::Result<Value> {
-        let mut terminal = self.terminal.borrow_mut();
         match op {
-            "open" => {
-                if terminal.is_some() {
-                    return Err(io::Error::other("terminal already in use"));
-                }
-                let (screen, size) = Terminal::open()?;
-                *terminal = Some(screen);
-                Ok(size)
-            }
-            "close" => {
-                drop(terminal.take());
-                Ok(Value::Null)
-            }
-            "draw" => {
-                terminal
-                    .as_mut()
-                    .ok_or_else(|| io::Error::other("terminal is closed"))?
-                    .draw(data)?;
-                Ok(Value::Null)
-            }
             "poll" => {
-                let delay = Duration::from_millis(16);
-                let key = if let Some(t) = terminal.as_mut() {
-                    t.read(delay)?
-                } else {
-                    std::thread::sleep(delay);
-                    Value::Null
-                };
-                Ok(json!([key, self.processes.borrow_mut().events()?]))
+                std::thread::sleep(Duration::from_millis(16));
+                self.processes.borrow_mut().events().map(Value::Array)
             }
             "which" => Ok(json!(crate::process::which(
                 data.as_str().unwrap_or_default()

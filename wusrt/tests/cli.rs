@@ -142,3 +142,61 @@ fn ffi_requires_opt_in_and_preserves_native_representations() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[test]
+fn package_exports_are_preserved_with_and_without_ffi() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    // This version used to trigger a host-side replacement.
+    let package = root.join("node_modules/@opentui/core");
+    std::fs::create_dir_all(&package).unwrap();
+    std::fs::write(
+        package.join("package.json"),
+        r#"{"name":"@opentui/core","version":"0.9.17","type":"module","exports":"./entry.mjs"}"#,
+    )
+    .unwrap();
+    std::fs::write(package.join("entry.mjs"), "export const marker = {};").unwrap();
+    let entry = root.join("check.mjs");
+    std::fs::write(
+        &entry,
+        r"
+        import { marker } from '@opentui/core';
+        import { marker as local } from './node_modules/@opentui/core/entry.mjs';
+        if (marker !== local || (await import('@opentui/core')).marker !== local)
+            throw Error('package was replaced or evaluated twice');
+    ",
+    )
+    .unwrap();
+    for allow_ffi in [false, true] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_wrt"));
+        cmd.arg("run");
+        if allow_ffi {
+            cmd.arg("--allow-ffi");
+        }
+        let out = cmd.arg(&entry).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[test]
+fn unsupported_builtin_identifies_the_importer() {
+    let temp = tempfile::tempdir().unwrap();
+    let entry = temp.path().join("unknown.mjs");
+    std::fs::write(&entry, "import 'node:unknown-test-module';").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_wrt"))
+        .arg("run")
+        .arg(entry)
+        .output()
+        .unwrap();
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(
+        error.contains("unsupported built-in module node:unknown-test-module"),
+        "{error}"
+    );
+    assert!(error.contains("unknown.mjs"), "{error}");
+}

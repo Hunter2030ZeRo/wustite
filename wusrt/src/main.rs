@@ -1,11 +1,10 @@
-//! `WusRT` runs JavaScript modules in Wustite. The host owns all terminal and process handles.
+//! `WusRT` runs JavaScript modules in Wustite. The host owns child process handles.
 mod commonjs;
 mod fetch;
 mod ffi;
 mod host;
 mod loader;
 mod process;
-mod terminal;
 
 use boa_engine::{
     Context, JsError, JsResult, JsValue, NativeFunction, Source, builtins::promise::PromiseState,
@@ -71,7 +70,7 @@ fn run(
     let file = file
         .canonicalize()
         .map_err(|err| format!("{}: {err}", file.display()))?;
-    let loader = Rc::new(Loader::new(file.clone(), allow_ffi));
+    let loader = Rc::new(Loader::new(file.clone()));
     let executor = Rc::new(boa_engine::job::SimpleJobExecutor::new());
     let mut context = Context::builder()
         .job_executor(executor)
@@ -83,7 +82,7 @@ fn run(
     ];
     argv.extend(arguments);
     let result = execute(&mut context, &loader, &file, &argv, allow_ffi);
-    // Restore the terminal even if a JS error interrupts the renderer.
+    // Reap any remaining children even if the entry module threw.
     drop(context.remove_data::<host::Host>());
     result.map_err(|err| err.into_erased(&mut context).into())
 }
@@ -116,7 +115,7 @@ fn execute(
     commonjs::install(ctx)?;
     let module = loader.load(file, ctx)?;
     let promise = module.load_link_evaluate(ctx);
-    // A rejected entry must not keep polling a renderer or orphan a child.
+    // A rejected entry must not keep polling child processes.
     let stop = NativeFunction::from_fn_ptr(|_, _, ctx| {
         if let Some(executor) = ctx.downcast_job_executor::<boa_engine::job::SimpleJobExecutor>() {
             executor

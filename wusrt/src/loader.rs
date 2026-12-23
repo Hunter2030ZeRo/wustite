@@ -6,8 +6,7 @@ use boa_engine::{
 use oxc_resolver::{ResolveOptions, Resolver};
 use std::{
     cell::RefCell,
-    collections::{HashMap, HashSet},
-    fmt::Write as _,
+    collections::HashMap,
     path::{Path, PathBuf},
     rc::Rc,
 };
@@ -16,8 +15,6 @@ pub(super) struct Loader {
     resolver: Resolver,
     pub(super) require: Resolver,
     entry: PathBuf,
-    adapters: RefCell<HashSet<PathBuf>>,
-    native_images: bool,
     cache: RefCell<HashMap<PathBuf, Module>>,
 }
 
@@ -48,7 +45,7 @@ fn transform(path: &Path, source: &str) -> Result<String, String> {
 }
 
 impl Loader {
-    pub(super) fn new(entry: PathBuf, allow_ffi: bool) -> Self {
+    pub(super) fn new(entry: PathBuf) -> Self {
         let resolver = Resolver::new(ResolveOptions {
             condition_names: vec!["node".into(), "import".into()],
             extensions: vec![
@@ -69,8 +66,6 @@ impl Loader {
         });
         Self {
             entry,
-            native_images: allow_ffi && cfg!(all(target_os = "linux", target_arch = "x86_64")),
-            adapters: RefCell::default(),
             require,
             resolver,
             cache: RefCell::default(),
@@ -99,20 +94,6 @@ impl Loader {
             }
             Some("node:url") => builtin("url", "fileURLToPath,pathToFileURL,URL,URLSearchParams"),
             Some("node:process") => builtin("process", "argv,env,cwd"),
-            Some("wusrt:opentui") => include_str!("opentui.js").to_string(),
-            _ if self.adapters.borrow().contains(path) => {
-                let mut adapter = include_str!("opentui.js").to_string();
-                if self.native_images {
-                    let package = if cfg!(target_env = "musl") {
-                        "@opentui/core-linux-x64-musl"
-                    } else {
-                        "@opentui/core-linux-x64"
-                    };
-                    writeln!(adapter, "\nimport nativePath from '{package}';").unwrap();
-                    adapter.push_str(include_str!("opentui_image.js"));
-                }
-                adapter
-            }
             _ => {
                 let text = commonjs::read(path)?;
                 if commonjs::is_commonjs(self, path, &text)? {
@@ -185,7 +166,7 @@ impl Loader {
         }
         let spec = request.specifier().to_std_string_escaped();
         let path = match spec.as_str() {
-            "wusrt:opentui" | "node:ffi" | "bun:ffi" | "wusrt:ffi" => PathBuf::from(&spec),
+            "node:ffi" | "bun:ffi" | "wusrt:ffi" => PathBuf::from(&spec),
             _ if matches!(
                 spec.strip_prefix("node:").unwrap_or(&spec),
                 "process" | "module" | "child_process" | "url"
@@ -200,38 +181,32 @@ impl Loader {
                 .canonicalize()
                 .map_err(boa_engine::JsError::from_rust)?,
             _ => {
-                let parent = referrer
+                let from = referrer
                     .path()
-                    .and_then(Path::parent)
                     .ok_or_else(|| JsNativeError::typ().with_message("missing module referrer"))?;
-                let resolved = self.resolver.resolve(parent, &spec).map_err(|err| {
-                    JsNativeError::typ().with_message(format!(
-                        "cannot resolve {spec} from {}: {err}",
-                        parent.display()
-                    ))
-                })?;
-                // Only the tested package version has a text adapter. Other packages
-                // must keep their own resolution, even when the names look alike.
-                if spec == "@opentui/core"
-                    && resolved.package_json().is_some_and(|pkg| {
-                        pkg.name() == Some("@opentui/core") && pkg.version() == Some("0.9.17")
-                    })
+                if spec.starts_with("node:")
+                    || spec.starts_with("bun:")
+                    || spec.starts_with("wusrt:")
                 {
-                    // Keep the package's real path as the referrer so the native
-                    // companion resolves beside it even with nested node_modules.
-                    if self
-                        .adapters
-                        .borrow_mut()
-                        .insert(resolved.path().to_path_buf())
-                    {
-                        use std::io::Write as _;
-                        drop(writeln!(
-                            std::io::stderr(),
-                            "wrt: using the built-in text adapter for @opentui/core 0.9.17"
-                        ));
-                    }
+                    return Err(JsNativeError::typ()
+                        .with_message(format!(
+                            "unsupported built-in module {spec} imported by {}",
+                            from.display()
+                        ))
+                        .into());
                 }
-                resolved.into_path_buf()
+                let parent = from
+                    .parent()
+                    .ok_or_else(|| JsNativeError::typ().with_message("missing module directory"))?;
+                self.resolver
+                    .resolve(parent, &spec)
+                    .map_err(|err| {
+                        JsNativeError::typ().with_message(format!(
+                            "cannot resolve {spec} from {}: {err}",
+                            from.display()
+                        ))
+                    })?
+                    .into_path_buf()
             }
         };
         if !request.attributes().is_empty() && path.extension().is_none_or(|ext| ext != "json") {

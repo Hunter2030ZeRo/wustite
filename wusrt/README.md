@@ -74,32 +74,12 @@ try {
   JS memory across calls or use native pointers after unloading their library.
   Callbacks, variadic calls, by-value structs and reentry into JS are unsupported.
 
-## OpenTerMu
+## Package compatibility
 
-The first target is OpenTerMu at commit `b5669c8` on Linux x86-64.
-Install the project's locked dependencies in its checkout first. The
-player uses mpv and yt-dlp. OpenTerMu also explicitly selects Bun as a
-JavaScript helper for yt-dlp. WusRT itself parses TypeScript with Oxc
-and executes the result in Wustite.
-
-```sh
-(cd ~/opentermu && bun install --frozen-lockfile)
-./target/release/wrt run ~/opentermu/src/index.ts
-./target/release/wrt run --allow-ffi ~/opentermu/src/index.ts
-```
-
-Use `/` to edit a search, `2` for the queue, `3` for lyrics, `?` for
-help and `q` to leave. The app needs an interactive terminal.
-
-When resolution finds `@opentui/core` 0.9.17, WusRT announces and loads
-its own `wusrt:opentui` text adapter. Only the subset used by this app
-is implemented. It handles terminal size, keys, text input, colors and
-sampled RGBA artwork. With `--allow-ffi` on Linux x86-64, it imports the companion package
-and uses libopentui.so context ABI 2 to decode compressed thumbnails.
-The adapter copies pixels into JavaScript memory and releases each native
-image and context. Without FFI the application uses generated sleeves.
-The full OpenTUI JS renderer still needs additional Node modules such as
-events and stream. Other versions follow ordinary package resolution.
+Installed packages use their own entry points and exports in both FFI modes.
+The loader reports an unsupported built-in ES import with its specifier
+and the path of the importing module. Enabling FFI permits native calls
+through the supported interfaces. It does not change package resolution.
 
 ## Current scope
 
@@ -109,11 +89,11 @@ events and stream. Other versions follow ordinary package resolution.
   installation are unsupported.
 - Boa supplies console, timers, URL, encoding and Fetch API objects. HTTP
   work runs on Tokio workers. Responses are buffered. The event loop uses
-  Boa's simple executor and polls terminal and child events every 16 ms.
+  Boa's simple executor and polls active child processes every 16 ms.
 - `process` and `node:process` expose argv, env and cwd. The small `Bun`
   compatibility object exposes argv, env, which, stringWidth and a subprocess
   API for captured UTF-8 stdout. `node:child_process.spawn` supports only
-  the Unix descriptor-3 duplex line protocol needed by the player.
+  line-oriented duplex IPC on Unix file descriptor 3.
 - All three native tiers are enabled by default on Linux x86-64. To compare
   against the interpreter, build the isolated package with
   `--no-default-features`. Cargo may unify engine features across a wider
@@ -128,17 +108,8 @@ The function returns null when built without JIT support.
 
 ```sh
 cargo test --locked -p wusrt
-cargo build --locked --release -p wusrt
-python3 wusrt/tests/opentermu.py target/release/wrt ~/opentermu
 ```
 
-The Python test uses a pseudo-terminal. It opens the original entry point,
-navigates tabs, enters Korean text and verifies terminal restoration. A
-second run repeats navigation with FFI enabled. The search run feeds a
-synthetic search response through the installed
-youtubei.js library and checks queue edits. The artwork
-test loads emoji-regex via CommonJS and ES import, then checks the exact
-RGBA pixels produced by the original Artwork class from an offline PNG.
-A final run uses the original
-MPVPlayer with a temporary silent WAV and mpv's null audio output. No
-external music service is contacted by these tests.
+The separate `tests/opentermu.py` integration test exercises an external
+application. Its UI and artwork checks remain unsupported while the
+installed OpenTUI package requires additional Node.js APIs.
