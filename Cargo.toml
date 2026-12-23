@@ -12,6 +12,7 @@ members = [
     # OTHERS
     "examples",
     "cli",
+    "wusrt",
     # UTILS
     # BENCHES
     "utils/*",

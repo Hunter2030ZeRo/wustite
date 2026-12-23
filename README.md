@@ -153,6 +153,13 @@ Run `cargo run` to see `"22"`. The first addition produces a number. The second 
 
 ## ⚙️ Command line
 
+[WusRT](wusrt/README.md) runs JavaScript and TypeScript ES modules with the
+`wrt` command. Its default Linux x86-64 build enables all three JIT tiers.
+
+```sh
+cargo run --locked --release -p wusrt -- run examples/scripts/helloworld.js
+```
+
 Run `cargo run --locked -p boa_cli` to open the REPL. The executable is still called `boa`.
 Pass the engine feature through Cargo to enable native loops in a script.
 
