@@ -16,13 +16,31 @@ from pathlib import Path
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 
 
-def check(binary, project, search=False, ffi=False):
+def check_raw_error(binary):
+    master, slave = pty.openpty()
+    try:
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 32, 90, 0, 0))
+        initial = termios.tcgetattr(slave)
+        result = subprocess.run(
+            [binary, "run", FIXTURES / "tty.mjs", "raw"],
+            stdin=slave, stdout=slave, stderr=subprocess.PIPE, timeout=10,
+        )
+        assert result.returncode != 0 and b"raw input cleanup" in result.stderr, result.stderr
+        assert select.select([master], [], [], 1)[0] and os.read(master, 128) == b"90x32"
+        assert termios.tcgetattr(slave) == initial
+        print("ok terminal size and raw mode restoration on error", flush=True)
+    finally:
+        os.close(master)
+        os.close(slave)
+
+
+def check(binary, project, search=False):
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 28, 100, 0, 0))
     initial = termios.tcgetattr(slave)
     entry = [FIXTURES / "search.js", project / "src/index.ts"] if search else ["src/index.ts"]
     proc = subprocess.Popen(
-        [binary, "run", *(["--allow-ffi"] if ffi else []), *entry],
+        [binary, "run", "--allow-ffi", *entry],
         cwd=project, stdin=slave, stdout=slave, stderr=slave,
     )
 
@@ -40,6 +58,10 @@ def check(binary, project, search=False, ffi=False):
 
     try:
         expect("WusRT song" if search else "Midnight jazz")
+        if not search:
+            # The initial frame cannot address row 32. Require a real repaint.
+            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 32, 110, 0, 0))
+            expect("\x1b[32;")
         steps = [
             ("a", "Queued"),
             ("2", "Play queue"),
@@ -72,9 +94,15 @@ if __name__ == "__main__":
     parser.add_argument("project", type=Path)
     args = parser.parse_args()
     binary, project = args.binary.resolve(), args.project.resolve()
+    check_raw_error(binary)
+    denied = subprocess.run(
+        [binary, "run", "src/index.ts"], cwd=project, stdin=subprocess.DEVNULL,
+        capture_output=True, timeout=40,
+    )
+    assert denied.returncode != 0 and b"--allow-ffi" in denied.stderr, denied.stderr
+    print("ok native renderer requires explicit FFI permission", flush=True)
     check(binary, project)
-    check(binary, project, ffi=True)
-    check(binary, project, search=True, ffi=True)
+    check(binary, project, search=True)
     subprocess.run(
         [binary, "run", "--allow-ffi", FIXTURES / "artwork.mjs", project / "src/tui/art.ts"],
         check=True, timeout=40,

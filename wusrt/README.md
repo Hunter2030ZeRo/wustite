@@ -70,6 +70,25 @@ try {
 | `crypto` | SHA-256/384/512, incremental hashing, HMAC, timingSafeEqual, random bytes, random integers, UUIDs and random filling. The Web Crypto subset exposes getRandomValues and randomUUID. |
 | `util`, `util/types`, `console` | Callback and promise adapters, inheritance, common type tests, text codecs, basic inspection and formatting, ANSI stripping and Console instances with separate writable output and error targets. Inspection and color options are partial. |
 
+### Terminal applications on Linux
+
+`node:stream` exposes Stream, Readable, Writable and finished.
+The readable subset supports piping into writable streams, pause/resume,
+async iteration and Readable.from. Writable streams support custom write
+and final hooks, backpressure, drain events and corking. Use
+`node:stream/promises` for promise-based finished and `node:string_decoder`
+to join split character sequences. Duplex, Transform and pipeline remain
+unsupported. TextEncoder.encodeInto counts UTF-16 input units and UTF-8
+output bytes, stopping before an incomplete character.
+
+`node:tty` handles the three standard descriptors. WusRT polls for input
+while stdin is active, reports window changes during terminal input and
+restores the previous termios settings on normal exit or JS failure.
+Pause stdin when done. The process object is an EventEmitter with binary
+stdio, nextTick (queued as a microtask), hrtime and RSS measurements.
+`node:perf_hooks` exposes the monotonic performance clock. A pending
+AbortSignal.timeout does not keep the process running by itself.
+
 ### Files and buffers
 
 Use `readFile`, `writeFile`, `appendFile`, `stat`, `lstat`, `readdir`,
@@ -86,7 +105,7 @@ writeFile, appendFile, stat, truncate, sync, datasync and close. Use an
 append mode for appending. Close waits for operations in progress.
 Positioned I/O uses Unix file operations. Check the byte count from
 individual reads and writes. Reads may return at most 1 MiB per call.
-Whole-file APIs buffer their input. Streams, watchers, numeric descriptor
+Whole-file APIs buffer their input. File streams, watchers, numeric descriptor
 APIs, recursive directory listings and BigInt stats remain unsupported.
 
 ## Native libraries
@@ -183,6 +202,8 @@ through the supported interfaces. It does not change package resolution.
 - Boa supplies console, timers, URL, encoding and Fetch API objects. HTTP
   work runs on Tokio workers. Responses are buffered. The event loop uses
   Boa's simple executor and polls active child processes every 16 ms.
+  When only timers remain, WusRT sleeps until the next timer in intervals
+  of at most 8 ms.
 - `process` and `node:process` expose argv, env, cwd, pid, platform and arch. The small `Bun`
   compatibility object exposes argv, env, which, stringWidth and a subprocess
   API for captured UTF-8 stdout. `node:child_process.spawn` supports only
@@ -211,6 +232,21 @@ The FFI comparison is skipped if Node.js lacks `node:ffi`. Only the FFI
 fixture receives `--allow-ffi`. Volatile values such as free memory and
 random data are checked against expected ranges and formats.
 
-The separate `tests/opentermu.py` integration test exercises an external
-application. Its UI and artwork checks remain unsupported while the
-installed OpenTUI package requires additional Node.js APIs.
+### OpenTerMu integration test
+
+Use a local checkout with dependencies installed, including the OpenTUI
+native library for your host. Install mpv for the playback check.
+OpenTUI loads a native library, so only run this with trusted dependencies.
+
+```sh
+python3 wusrt/tests/opentermu.py target/release/wrt /path/to/opentermu
+cd /path/to/opentermu
+/path/to/wustite/target/release/wrt run --allow-ffi src/index.ts
+```
+
+The test checks FFI denial, terminal cleanup on errors, rendering in a
+PTY, resizing, navigation, Korean input, search, queue changes and exit.
+Search uses the installed youtubei.js with a local response. Artwork uses
+a two-pixel PNG decoded by the installed native library. Playback uses a
+local silent WAV through mpv with null audio output and descriptor 3 IPC.
+These checks do not contact YouTube or verify audible playback.
