@@ -514,7 +514,7 @@ fills the unused tail with INT3 and switches back to RX before publication.
 A live fallback retained for a tier trial remains outside the pool.
 
 With the optional [Inferno AOT feature](inferno-aot.md), a caller can
-compile a scalar loop before the first call and install it in a separate
+compile a guarded loop before the first call and install it in a separate
 process. Only trusted local images from the same build are supported.
 The loader rebuilds the register mapping from the target's structure map
 and reuses the normal VM guards, poll boundaries and rollback path.

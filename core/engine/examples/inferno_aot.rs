@@ -72,7 +72,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         Err(e) => return Err(e.into()),
                     }
                 }
-                return Err("no hot scalar loop eligible for AOT".into());
+                return Err("no hot loop eligible for AOT".into());
             }
             ("jit-profiled", [profile, n]) => {
                 let start = Instant::now();

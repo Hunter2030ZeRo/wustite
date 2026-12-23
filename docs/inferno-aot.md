@@ -112,8 +112,41 @@ taskset -c 2 python3 benches/compare_aot.py "$bin" > aot.csv
 
 The cross-process test launches a new compiler for each image. After it
 exits, the test runs the interpreter, automatic JIT and trusted loader in
-separate processes, rotating their order. The original four scalar cases ran nine times each. Those 36 comparisons returned the
-same printed numbers. Every AOT run committed 149,997 iterations in
+separate processes, rotating their order.
+
+### Guarded loop measurements
+
+On the same 14 selected inputs, the compiler at `82a26d43` accepted four
+scalar loops. The expanded compiler accepted all 14. This measures the
+specific patterns in [the driver](../benches/compare_aot.py), not a share
+of all JavaScript programs. [Seven rounds](measurements/jit-aot-guarded-cpu2.csv)
+gave 98 matching results, each with 149,997 Inferno iterations, zero
+runtime compilation and zero bailouts. Each image also failed installation
+on a different function. The driver uses the ordinary adaptive JIT build
+with `inferno-aot` and no backend pinning.
+
+Medians in microseconds on a Core Ultra 9 185H, Linux x86-64, CPU 2,
+Rust 1.100.1. The first column sums load and call per run before taking
+the median. All columns exclude source evaluation, VM startup and the
+separate offline compilation step. JIT call time includes compilation.
+
+| Loop | Load + AOT call | AOT call | JIT call |
+| --- | ---: | ---: | ---: |
+| Packed array | 224.0 | 166.6 | 606.1 |
+| Uint16Array | 279.9 | 213.4 | 670.5 |
+| Record field | 233.6 | 172.7 | 620.3 |
+| charCodeAt | 236.6 | 175.0 | 980.8 |
+| Math.sqrt | 501.4 | 436.2 | 592.9 |
+| Moving average | 503.9 | 421.5 | 484.9 |
+| Bit mask | 1210.4 | 1148.1 | 1215.4 |
+
+The moving average lost its advantage once loading was included. The bit
+mask timings were close. CPU frequency was uncontrolled.
+
+### Historical scalar measurements
+
+The original four scalar cases ran nine times each. Those 36 comparisons
+returned the same printed numbers. Every AOT run committed 149,997 iterations in
 Inferno with no JIT compiles or bailouts. Loading each image against
 a different function failed with `Mismatch`. Unit tests also check
 bitwise results, malformed records, overflow, retry, iteration limits

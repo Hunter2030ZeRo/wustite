@@ -1567,9 +1567,16 @@ impl Writer {
                 self.bind(positive, self.0.len());
                 self.bind(unchanged, self.0.len());
             }
-            Unary::Sqrt => self.xmm(0xf2, 0x51, d, src),
+            Unary::Sqrt => {
+                // Legacy scalar SSE preserves the high lane. A full-register
+                // move breaks the dependency on the previous iteration's
+                // destination. In-place operations already depend on src.
+                self.copy_number(d, src);
+                self.xmm(0xf2, 0x51, d, d);
+            }
             Unary::Fround => {
-                self.xmm(0xf2, 0x5a, d, src);
+                self.copy_number(d, src);
+                self.xmm(0xf2, 0x5a, d, d);
                 self.xmm(0xf3, 0x5a, d, d);
             }
             Unary::Floor | Unary::Ceil | Unary::Trunc => {

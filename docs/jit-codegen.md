@@ -7,6 +7,39 @@ moves invariant arithmetic ahead of counted loops and specializes dense
 callback kernels. Only an installed Inferno image can run natively during
 [AOT execution](inferno-aot.md). Code without an image interprets.
 
+## Scalar SSE dependencies on x86-64
+
+Legacy SQRTSD and CVTSD2SS preserve the upper destination bits. When the
+source and destination differ, a loop can depend on the previous result
+even though only the low scalar is live. The shared emitter copies the
+full source with MOVAPD before computing in place. Equal register numbers
+need no copy. This adds no optimization pass or CPU feature requirement.
+
+[Measurements](measurements/jit-unary-cpu2.csv) compare the guarded-loop
+build at `dcbe51e6` and the updated emitter. Each entry is the median of
+11 fresh-process first calls in milliseconds, including JIT compilation.
+Each function summed 1,500,000 results with a single backend selected.
+The comparison runs each case against the interpreter and checks the
+selected tier, native iterations and bailout counts. The last two columns
+measure newly supported calls in the updated build only.
+
+| Backend | sqrt before → after | fround before → after | sign | clz32 |
+| --- | ---: | ---: | ---: | ---: |
+| SnakeDance | 13.226 → 5.332 | 5.671 → 5.737 | 5.858 | 6.221 |
+| Graviton | 13.126 → 4.332 | 4.451 → 3.368 | 3.479 | 3.934 |
+| Inferno | 12.457 → 4.288 | 4.330 → 2.245 | 1.741 | 2.593 |
+
+The small SnakeDance fround increase is inconclusive. These are isolated
+loops on one Intel Core Ultra 9 185H with CPU 2 affinity and uncontrolled
+clock frequency. Rebuild the example at each revision with Rust 1.100.1
+and save the first executable separately.
+
+```sh
+export CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+cargo build --release --locked -p boa_engine --features inferno-aot,jit-number-bench --example inferno_aot
+taskset -c 2 python3 benches/compare_unary.py "$before" target/release/examples/inferno_aot
+```
+
 ## Eight explicit loops
 
 [Raw results](measurements/jit-codegen.csv) compare `0c80bda4` with
