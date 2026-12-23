@@ -244,12 +244,17 @@ captures and arithmetic. A filter may end in a comparison. Reduction
 requires a numeric initial value and preserves the original order. Holes,
 effects and nonnumeric inputs take the standard path. Species creation
 precedes the fast path. The result is private until execution succeeds.
+Map writes into the final dense numeric buffer. Filter compacts its mask in
+place and releases excess capacity if at most half the elements survived.
+An empty, extensible array with the canonical layout can take ownership
+of that buffer if doing so preserves its length or grows it. Other species
+results still use checked property creation.
 
 A per-thread cache holds at most eight images keyed by operation and weak
 structure map identity. These kernels have no VM backedge for promotion.
 Inferno first tries a [dense callback selector](../core/engine/src/vm/jit/compiler/inferno/number/batch.rs)
-when the expression is independent of the index. Map and filter use two
-SSE2 f64 lanes and one scalar tail for odd lengths. The filter converts
+when the expression is independent of the index. Map and filter use four
+AVX2 or two SSE2 f64 lanes and a scalar tail. The filter converts
 comparison masks to 0.0 or 1.0 before compaction. Reduce uses a single
 accumulator in source order. The caller proves that storage is dense,
 the limit equals the input length and the output is private. When the

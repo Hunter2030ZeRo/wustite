@@ -14,6 +14,7 @@ use std::{
     cell::RefCell,
     rc::{Rc, Weak},
 };
+use thin_vec::ThinVec;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ArrayOp {
@@ -191,7 +192,7 @@ pub(crate) fn batch(
     len: u64,
     callback: &JsObject,
     initial: Option<&JsValue>,
-) -> Option<Vec<f64>> {
+) -> Option<ThinVec<f64>> {
     if cfg!(feature = "fuzz")
         || ctx.vm.runtime_limits.loop_iteration_limit() != u64::MAX
         || !(128..=LIMIT as u64).contains(&len)
@@ -247,10 +248,12 @@ pub(crate) fn batch(
         }
         _ => return None,
     };
+    // Write directly into the eventual DenseF64 allocation. Keep it private
+    // and initialized until the entire batch has completed without bailout.
     let mut out = if op == ArrayOp::Reduce {
-        Vec::new()
+        ThinVec::new()
     } else {
-        vec![0.; len as usize]
+        std::iter::repeat_n(0., len as usize).collect()
     };
     frame.views[0] = View {
         data: data.as_ptr().cast(),
@@ -302,6 +305,10 @@ pub(crate) fn batch(
                 }
             }
             out.truncate(written);
+            // A sparse result should not retain a full input-sized buffer.
+            if written <= out.capacity() / 2 {
+                out.shrink_to_fit();
+            }
         }
         ArrayOp::Map => {}
     }
@@ -340,6 +347,43 @@ fn array_batches_use_compiled_callbacks_and_preserve_fallbacks() {
             .unwrap()
             .is_nan()
     );
+}
+
+#[cfg(all(test, not(feature = "fuzz")))]
+#[test]
+fn batch_results_own_storage_and_respect_species() {
+    use crate::Source;
+    let ctx = &mut Context::default();
+    CACHE.with(|cache| cache.borrow_mut().clear());
+    let js = r"
+        (() => {
+            const a = Array(257).fill(1.25);
+            const twice = x => x * 2;
+            const m = a.map(twice);
+            m[1] = 5;
+            if (a[1] !== 1.25 || a.map(twice)[1] !== 2.5) return false;
+            const none = a.filter(x => x < 0);
+            none.push(8);
+            if (none.length !== 1 || none[0] !== 8) return false;
+            a[256] = 4.5;
+            const one = a.filter(x => x > 4);
+            if (one.length !== 1 || one[0] !== 4.5) return false;
+
+            const target = Array(300);
+            target[299] = 42;
+            a.constructor = { [Symbol.species]: function() { return target } };
+            if (a.map(twice) !== target || target[256] !== 9 ||
+                target.length !== 300 || target[299] !== 42) return false;
+            Object.freeze(target);
+            try { a.map(twice) } catch (err) { return err instanceof TypeError }
+            return false;
+        })()
+    ";
+    assert_eq!(
+        ctx.eval(Source::from_bytes(js)).unwrap().as_boolean(),
+        Some(true)
+    );
+    CACHE.with(|cache| assert_eq!(cache.borrow().len(), 3));
 }
 
 #[cfg(all(test, not(feature = "fuzz")))]

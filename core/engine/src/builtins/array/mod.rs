@@ -325,7 +325,7 @@ impl BuiltInConstructor for Array {
 
 impl Array {
     #[cfg(all(feature = "snakedance", target_arch = "x86_64", target_os = "linux"))]
-    fn publish_numbers(a: &JsObject, values: Vec<f64>, context: &mut Context) -> JsResult<()> {
+    fn publish_numbers(a: &JsObject, values: ThinVec<f64>, context: &mut Context) -> JsResult<()> {
         // Species creation may return an existing array. Only replace empty
         // storage on an extensible canonical array without shrinking length.
         if a.extensible() {
@@ -344,8 +344,7 @@ impl Array {
             {
                 let props = obj.properties_mut();
                 props.storage[0] = JsValue::new(values.len() as u32);
-                props.indexed_properties =
-                    IndexedProperties::DenseF64(values.into_iter().collect());
+                props.indexed_properties = IndexedProperties::DenseF64(values);
                 return Ok(());
             }
         }
