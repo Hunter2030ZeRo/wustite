@@ -80,6 +80,21 @@ await w.writeFile(Buffer.from("1234").subarray(1));
 const write = w.write(Buffer.from("abcd"), 1, 2, null);
 await w.close();
 out.push((await write).bytesWritten, readFileSync(file, "utf8"));
+const stop = new AbortController();
+stop.abort();
+for (const operation of [
+  () => promises.copyFile(copy + "2", file, fs.constants.COPYFILE_EXCL),
+  () => promises.writeFile(file, "unexpected", { signal: stop.signal }),
+]) {
+  try {
+    await operation();
+    out.push("unexpected success");
+  } catch (err) {
+    out.push(err.code);
+  }
+}
+await promises.copyFile(file, file);
+out.push(readFileSync(file, "utf8"));
 await promises.unlink(file);
 await promises.rm(file, { force: true });
 fs.rmSync(path.join(root, "work"), { recursive: true });

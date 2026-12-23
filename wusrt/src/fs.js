@@ -1,5 +1,5 @@
 ((sync, asyncIO, moduleHost) => {
-  const constants = Object.freeze({ F_OK: 0, R_OK: 4, W_OK: 2, X_OK: 1 });
+  const constants = Object.freeze({ F_OK: 0, R_OK: 4, W_OK: 2, X_OK: 1, COPYFILE_EXCL: 1 });
   const type = Symbol("file type");
   class Dirent {
     constructor(name, parentPath, kind) {
@@ -49,9 +49,24 @@
     let options = second,
       data;
     const opts = {};
+    const signal =
+      op === "readFile"
+        ? second?.signal
+        : op === "writeFile" || op === "appendFile"
+          ? third?.signal
+          : undefined;
+    if (signal?.aborted)
+      throw Object.assign(Error("The operation was aborted", { cause: signal.reason }), {
+        code: "ABORT_ERR",
+        name: "AbortError",
+      });
     if (op === "rename" || op === "copyFile") {
       opts.dest = filename(second);
-      if (op === "copyFile" && third) throw TypeError("copyFile flags are unsupported");
+      if (op === "copyFile") {
+        if (third !== undefined && third !== 0 && third !== constants.COPYFILE_EXCL)
+          throw TypeError("unsupported copyFile flags");
+        opts.exclusive = third === constants.COPYFILE_EXCL;
+      }
       options = undefined;
     } else if (op === "access") {
       if (second !== undefined && (!Number.isInteger(second) || second < 0 || second > 7))
@@ -98,7 +113,13 @@
       if (result.code === "ENOENT" && (opts.force || opts.throwIfNoEntry === false))
         return undefined;
       const syscall =
-        { readFile: "open", writeFile: "open", appendFile: "open", readdir: "scandir" }[op] ?? op;
+        {
+          readFile: "open",
+          writeFile: "open",
+          appendFile: "open",
+          copyFile: "copyfile",
+          readdir: "scandir",
+        }[op] ?? op;
       const err = Object.assign(
         Error(result.code + ": " + result.message + ", " + syscall + " '" + path + "'"),
         { code: result.code, errno: result.errno, path, syscall },

@@ -117,6 +117,42 @@ fn access(path: &Path, mode: u32) -> io::Result<()> {
     Ok(())
 }
 
+fn copy_file(path: &Path, dest: &Path, exclusive: bool) -> io::Result<()> {
+    let mut source = File::open(path)?;
+    let meta = source.metadata()?;
+    if !meta.is_file() {
+        return Err(io::ErrorKind::IsADirectory.into());
+    }
+    let mut options = fs::OpenOptions::new();
+    options
+        .write(true)
+        .create(true)
+        .create_new(exclusive)
+        .truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        options.mode(meta.mode() & 0o777);
+    }
+    let mut target = options.open(dest)?;
+    // Compare the opened descriptors before truncation, including hard links.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let other = target.metadata()?;
+        if meta.dev() == other.dev() && meta.ino() == other.ino() {
+            return Ok(());
+        }
+    }
+    #[cfg(not(unix))]
+    if fs::canonicalize(path)? == fs::canonicalize(dest)? {
+        return Ok(());
+    }
+    target.set_len(0)?;
+    io::copy(&mut source, &mut target)?;
+    Ok(())
+}
+
 fn mkdir(path: &Path, mode: u32, recursive: bool) -> io::Result<Output> {
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
@@ -290,7 +326,7 @@ impl Request {
             "mkdir" => return mkdir(path, mode, recursive),
             "rename" => fs::rename(path, dest()?)?,
             "copyFile" => {
-                fs::copy(path, dest()?)?;
+                copy_file(path, Path::new(dest()?), opts["exclusive"] == true)?;
             }
             "unlink" => fs::remove_file(path)?,
             "rmdir" => fs::remove_dir(path)?,

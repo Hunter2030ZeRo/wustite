@@ -291,6 +291,9 @@ fn fs_sync_callbacks_and_promises_share_binary_files() {
     assert_eq!(values[30], "00ff6f6b");
     assert_eq!(values[31], "EBADF");
     assert_eq!(values[34], "234bc");
+    assert_eq!(values[35], "EEXIST");
+    assert_eq!(values[36], "ABORT_ERR");
+    assert_eq!(values[37], "234bc");
     assert!(temp.path().read_dir().unwrap().next().is_none());
 }
 
