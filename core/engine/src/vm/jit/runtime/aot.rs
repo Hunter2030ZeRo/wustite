@@ -1,4 +1,4 @@
-//! Offline compilation of a single complete scalar loop. Only the loader
+//! Offline compilation of a single complete guarded loop. Only the loader
 //! allocates executable memory. The target VM always supplies register indices.
 use super::{Active, Code, LIMIT, LoopStats, MAX_OPS, NumberCode, Plan, RegionId, WARMUP};
 use crate::vm::{
@@ -11,14 +11,14 @@ use crate::vm::{
 
 // Bump for changes to the bytecode, lowering, frame layouts or return convention.
 // Linux x86-64 SysV only. All integral fields are little endian.
-const MAGIC: &[u8; 8] = b"WIA64L\0\x03";
+const MAGIC: &[u8; 8] = b"WIA64L\0\x04";
 const HEADER: usize = MAGIC.len() + 4 + 4;
 const MAX_TEXT: usize = 64 * 1024;
 
 /// A failure preparing or installing an Inferno loop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum AotError {
-    /// The requested region is not a supported scalar loop.
+    /// The requested region is not a supported loop.
     #[error("unsupported Inferno AOT loop")]
     Unsupported,
     /// The artifact has an invalid header, length or checksum.
@@ -44,14 +44,14 @@ pub struct InfernoAot {
     text_start: usize,
 }
 
-enum Scalar {
+enum LoopPlan {
     Integer(Plan),
     Number(Box<NumberPlan>),
 }
 
-impl Scalar {
+impl LoopPlan {
     fn lower(block: &CodeBlock, input: Input<'_>) -> Option<Self> {
-        if input.summary.instructions as usize > MAX_OPS + 2 || input.summary.calls != 0 {
+        if input.summary.instructions as usize > MAX_OPS + 2 {
             return None;
         }
         // An interior jump can count as a barrier even in an integer CFG.
@@ -61,13 +61,14 @@ impl Scalar {
         if input.summary.barriers == 0 {
             return None;
         }
-        NumberPlan::read(block.register_count, input, None)
+        NumberPlan::read(block, input, None)
             .map(Box::new)
             .map(Self::Number)
     }
 
-    // Scalar literals are embedded in the bytecode. Compare the whole block
-    // and selected bounds, never trust register IDs supplied by the file.
+    // Bytecode alone cannot distinguish Math.abs from Math.sqrt, or two
+    // different code-unit literals. Bind all external names and literal slots
+    // used by lowering to the image. No realm object or pointer is serialized.
     fn identity(&self, block: &CodeBlock, input: Input<'_>) -> Vec<u8> {
         let mut bytes = Vec::new();
         bytes.extend(concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes());
@@ -81,7 +82,30 @@ impl Scalar {
         ] {
             bytes.extend(value.to_le_bytes());
         }
+        bytes.extend((block.bytecode.bytes.len() as u64).to_le_bytes());
         bytes.extend_from_slice(&block.bytecode.bytes);
+        if matches!(self, Self::Number(_)) {
+            fn string(bytes: &mut Vec<u8>, value: &crate::JsString) {
+                bytes.extend((value.len() as u64).to_le_bytes());
+                for unit in value {
+                    bytes.extend(unit.to_le_bytes());
+                }
+            }
+            bytes.extend((block.ic.len() as u64).to_le_bytes());
+            for site in &block.ic {
+                string(&mut bytes, &site.name);
+            }
+            bytes.extend((block.bindings.len() as u64).to_le_bytes());
+            for binding in &block.bindings {
+                string(&mut bytes, binding.name());
+            }
+            for (i, c) in block.constants.iter().enumerate() {
+                if let crate::vm::Constant::String(text) = c {
+                    bytes.extend((i as u64).to_le_bytes());
+                    string(&mut bytes, text);
+                }
+            }
+        }
         bytes
     }
 }
@@ -121,10 +145,10 @@ impl CodeBlock {
     /// Returns [`AotError::Unsupported`] for unsupported bytecode or loop IDs.
     pub fn compile_inferno_aot(&self, id: RegionId) -> Result<InfernoAot, AotError> {
         let input = loop_input(self, id).ok_or(AotError::Unsupported)?;
-        let plan = Scalar::lower(self, input).ok_or(AotError::Unsupported)?;
+        let plan = LoopPlan::lower(self, input).ok_or(AotError::Unsupported)?;
         let text = match &plan {
-            Scalar::Integer(p) => integer_text(p),
-            Scalar::Number(p) => p.inferno_text(),
+            LoopPlan::Integer(p) => integer_text(p),
+            LoopPlan::Number(p) => p.inferno_text(),
         }
         .filter(|t| !t.is_empty() && t.len() <= MAX_TEXT)
         .ok_or(AotError::Unsupported)?;
@@ -200,7 +224,7 @@ impl InfernoAot {
     /// is installed and the normal interpreter/JIT path remains available.
     pub fn install(&self, block: &CodeBlock) -> Result<(), AotError> {
         let input = loop_input(block, self.id).ok_or(AotError::Mismatch)?;
-        let plan = Scalar::lower(block, input).ok_or(AotError::Mismatch)?;
+        let plan = LoopPlan::lower(block, input).ok_or(AotError::Mismatch)?;
         if self.bytes[HEADER..self.text_start] != plan.identity(block, input) {
             return Err(AotError::Mismatch);
         }
@@ -215,7 +239,7 @@ impl InfernoAot {
             ..Default::default()
         };
         match plan {
-            Scalar::Integer(plan) => {
+            LoopPlan::Integer(plan) => {
                 *state.inner.borrow_mut() = Some(Box::new(Active {
                     plan,
                     code: Code::Inferno(page),
@@ -228,7 +252,7 @@ impl InfernoAot {
                     promotion: super::Promotion::default(),
                 }));
             }
-            Scalar::Number(plan) => {
+            LoopPlan::Number(plan) => {
                 *state.number.borrow_mut() =
                     Some(Box::new(NumberCode::from_aot(*plan, page, &counters)));
             }

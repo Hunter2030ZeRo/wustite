@@ -71,7 +71,12 @@ impl Method {
 
     // Recognize s.charAt(i), s.charCodeAt(i) and s.substring(i, i+1).
     // The receiver copy and end expression still produce their VM values.
-    pub(super) fn read(ctx: &Context, map: Input<'_>, call: LeafCall) -> Option<(Self, u32, Kind)> {
+    pub(super) fn read(
+        block: &crate::vm::CodeBlock,
+        ctx: Option<&Context>,
+        map: Input<'_>,
+        call: LeafCall,
+    ) -> Option<(Self, u32, Kind)> {
         let code = map.instructions;
         let at = call.callee_at.checked_sub(2)?;
         let Action::Define(id) = code.get(at.checked_sub(1)?)?.action else {
@@ -89,18 +94,32 @@ impl Method {
         if op.lhs.register != copy.register
             || map.value(op.output?)?.register != call.callee
             || code[at + 1].action != Action::Push(copy.register)
-            || call.first_at != at + 3
-            || [copy.register, call.callee].contains(&call.argument)
+            // The leaf proof permits straight-line argument expressions.
+            // They execute normally between the saved callee and the push.
+            || call.first_at < at + 3
+            // After both pushes the compiler may reuse their temporary
+            // registers for a computed index. Require a fresh definition.
+            || ([copy.register, call.callee].contains(&call.argument)
+                && !code[at+3..call.first_at].iter().any(|f| {
+                    let value=match f.action {
+                        Action::Define(id)=>Some(id),
+                        Action::Compute(id)=>map.operation_site(id).and_then(|op|op.output),
+                        _=>None,
+                    };
+                    value.and_then(|id|map.value(id)).is_some_and(|v|v.register==call.argument)
+                }))
             || copy.register == call.callee
             || call.third.is_some()
         {
             return None;
         }
-        let name = &ctx.vm.frame().code_block.ic.get(ic as usize)?.name;
+        let name = &block.ic.get(ic as usize)?.name;
         let method = [Self::CharAt, Self::Code, Self::Part]
             .into_iter()
             .find(|m| m.name() == *name)?;
-        method.check(ctx)?;
+        if let Some(ctx) = ctx {
+            method.check(ctx)?;
+        }
         if method == Self::Part {
             let second = call.second?;
             if call.second_at? != call.first_at + 3 || second == call.argument {
@@ -126,6 +145,16 @@ impl Method {
         } else if call.second.is_some() {
             return None;
         }
+        let Some(ctx) = ctx else {
+            // The cold plan accepts both string representations. Widen
+            // Latin-1 at entry, preserving UTF-16 indexing semantics.
+            let kind = if method == Self::Code {
+                Kind::U16
+            } else {
+                Kind::Utf16
+            };
+            return Some((method, src.register, kind));
+        };
         let s = ctx.vm.get_register(src.register as usize).as_string()?;
         let kind = match (s.variant(), method == Self::Code) {
             (boa_string::JsStrVariant::Latin1(_), true) => Kind::U8,

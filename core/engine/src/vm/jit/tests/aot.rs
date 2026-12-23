@@ -22,6 +22,11 @@ fn cold_images_run_without_jit_or_redecoding() {
     for src in [
         COUNT,
         SUM,
+        "(function(n){let a=[1,2];let x=0;for(let i=0;i<n;i++)x+=a[i%2];return x;})",
+        "(function(n){let a=[{x:1},{x:2}],s=0;for(let i=0;i<n;i++)s+=a[i%2].x;return s})",
+        "(function(n){let x=0;for(let i=0;i<n;i++)x+=Math.sqrt(i);return x;})",
+        "(function(n){let s=0;for(let i=0;i<n;i++)s+=Math.max(1,Math.min(i,10));return s})",
+        "(function(n){let o={scale:2},s=0;for(let i=0;i<n;i++)s+=o.scale;return s;})",
         "(function(n){let x=0;for(let i=0;i<n;i++){if(x<10)x++;else x=0;}return x;})",
         "(function(n){let x=0.75;for(let i=0;i<n;i++)x=x*0.99+i*0.01;return x;})",
         "(function(n){let x=0;for(let i=0;i<n;i++)x=(x+i)&65535;return x;})",
@@ -100,7 +105,7 @@ fn mismatches_leave_normal_jit_available() {
         Err(AotError::Busy)
     );
     for src in [
-        "(function(n){let a=[1,2];let x=0;for(let i=0;i<n;i++)x+=a[i%2];return x;})",
+        "(function(n){let a=[1,2];for(let i=0;i<n;i++)a[i%2]=i;return a[0];})",
         "(function(n){let f=x=>x+1;let s=0;for(let i=0;i<n;i++)s+=f(i);return s;})",
     ] {
         let f = function(ctx, src);
@@ -215,16 +220,16 @@ fn aot_scope_suppresses_nested_warm_jit_and_context_mode_covers_cold_code() {
         ctx,
         "function count(n){let i=0;while(i<n)i++;return i} count",
     );
-    let caller = function(
+    let outer = function(
         ctx,
         "(function(n){let i=0;while(i<n)i++;return i+count(n)})",
     );
     assert_eq!(call(ctx, &callee, 500), 500.);
     let warm = stats(&callee).iterations;
     assert!(warm[0] > 0);
-    install(&caller, &compile(&caller, 0).unwrap()).unwrap();
-    assert_eq!(call(ctx, &caller, 1000), 2000.);
-    assert_eq!(stats(&caller).iterations, [0, 0, 999]);
+    install(&outer, &compile(&outer, 0).unwrap()).unwrap();
+    assert_eq!(call(ctx, &outer, 1000), 2000.);
+    assert_eq!(stats(&outer).iterations, [0, 0, 999]);
     assert_eq!(stats(&callee).iterations, warm);
     assert_eq!(call(ctx, &callee, 500), 500.);
     let after = stats(&callee).iterations;
@@ -238,4 +243,130 @@ fn aot_scope_suppresses_nested_warm_jit_and_context_mode_covers_cold_code() {
     install(&cold, &compile(&cold, 0).unwrap()).unwrap();
     assert_eq!(call(ctx, &cold, 500), 500.);
     assert_eq!(stats(&cold).iterations, [0, 0, 499]);
+}
+
+#[test]
+fn cold_views_check_live_storage_and_offsets() {
+    let ctx = &mut Context::default();
+    let f = function(
+        ctx,
+        "(function(a){let s=0;for(let i=0;i<a.length;i++)s+=a[i];return s})",
+    );
+    install(&f, &compile(&f, 0).unwrap()).unwrap();
+    for kind in [
+        "Array",
+        "Int8Array",
+        "Uint8Array",
+        "Uint8ClampedArray",
+        "Int16Array",
+        "Uint16Array",
+        "Int32Array",
+        "Uint32Array",
+        "Float32Array",
+        "Float64Array",
+    ] {
+        let source = format!("{kind}.from([99, 7, -3, 0.25, 2147483650, 4, 5])");
+        let source = if kind == "Array" {
+            source
+        } else {
+            format!("{source}.subarray(1)")
+        };
+        let input = ctx.eval(crate::Source::from_bytes(&source)).unwrap();
+        ctx.runtime_limits_mut().set_loop_iteration_limit(100);
+        let expected = call(ctx, &f, input.clone());
+        ctx.runtime_limits_mut().set_loop_iteration_limit(u64::MAX);
+        let before = stats(&f).iterations[2];
+        assert_eq!(call(ctx, &f, input).to_bits(), expected.to_bits(), "{kind}");
+        assert_eq!(
+            stats(&f).iterations[2] - before,
+            if kind == "Array" { 6 } else { 5 },
+            "{kind}"
+        );
+    }
+    let holey = ctx.eval(crate::Source::from_bytes("[1,2,,4]")).unwrap();
+    assert!(call(ctx, &f, holey).is_nan());
+    assert_eq!(stats(&f).compile_ns, [0; 3]);
+}
+
+#[test]
+fn aot_checks_names_literals_and_replaced_intrinsics() {
+    let ctx = &mut Context::default();
+    for (src, from, to) in [
+        (
+            "(function(n){let s=0;for(let i=0;i<n;i++)s+=Math.abs(i);return s})",
+            "abs",
+            "sqrt",
+        ),
+        (
+            "(function(o){let s=0;for(let i=0;i<512;i++)s+=o.foo;return s})",
+            "foo",
+            "bar",
+        ),
+        (
+            "(function(s){let n=0;for(let i=0;i<s.length;i++)if(s.charAt(i)==='a')n++;return n})",
+            "'a'",
+            "'b'",
+        ),
+    ] {
+        let f = function(ctx, src);
+        let other = function(ctx, &src.cow_replace(from, to));
+        let image = compile(&f, 0).unwrap();
+        assert_eq!(install(&other, &image), Err(AotError::Mismatch));
+        assert!(!stats(&other).aot_loaded);
+    }
+    let f = function(
+        ctx,
+        "(function(n){let s=0;for(let i=0;i<n;i++)s+=Math.abs(i);return s})",
+    );
+    install(&f, &compile(&f, 0).unwrap()).unwrap();
+    assert_eq!(call(ctx, &f, 512), 130_816.);
+    ctx.eval(crate::Source::from_bytes(
+        "let hits=0;Object.defineProperty(Math,'abs',{get(){hits++;return ()=>3}})",
+    ))
+    .unwrap();
+    assert_eq!(call(ctx, &f, 512), 1536.);
+    assert_eq!(
+        ctx.eval(crate::Source::from_bytes("hits"))
+            .unwrap()
+            .as_i32(),
+        Some(512)
+    );
+    assert_eq!(stats(&f).iterations, [0, 0, 511]);
+    assert_eq!(stats(&f).compile_ns, [0; 3]);
+}
+
+#[test]
+fn aot_text_methods_preserve_code_units_and_guard_prototype() {
+    let ctx = &mut Context::default();
+    for body in [
+        "n+=s.charCodeAt(i)",
+        "n+=s.charCodeAt(i%3)",
+        "if(s.charAt(i)==='a')n++",
+        "if(s.substring(i,i+1)==='a')n++",
+    ] {
+        let src = format!("(function(s){{let n=0;for(let i=0;i<s.length;i++){{{body}}}return n}})");
+        let f = function(ctx, &src);
+        install(&f, &compile(&f, 0).unwrap()).unwrap();
+        for s in ["ababa", "한a😀a"] {
+            let arg = crate::js_string!(s);
+            ctx.runtime_limits_mut().set_loop_iteration_limit(100);
+            let expected = call(ctx, &f, arg.clone());
+            ctx.runtime_limits_mut().set_loop_iteration_limit(u64::MAX);
+            let before = stats(&f).iterations[2];
+            assert_eq!(call(ctx, &f, arg), expected);
+            assert_eq!(stats(&f).iterations[2] - before, 4, "{src} {s}");
+        }
+    }
+    let f = function(
+        ctx,
+        "(function(s){let n=0;for(let i=0;i<s.length;i++)n+=s.charCodeAt(i);return n})",
+    );
+    install(&f, &compile(&f, 0).unwrap()).unwrap();
+    ctx.eval(crate::Source::from_bytes(
+        "String.prototype.charCodeAt=()=>5",
+    ))
+    .unwrap();
+    assert_eq!(call(ctx, &f, crate::js_string!("abcd")), 20.);
+    assert_eq!(stats(&f).iterations, [0; 3]);
+    assert_eq!(stats(&f).compile_ns, [0; 3]);
 }

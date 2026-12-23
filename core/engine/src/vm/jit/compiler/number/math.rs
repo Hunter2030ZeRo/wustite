@@ -245,9 +245,17 @@ impl Calls {
         Some(calls.guard)
     }
 
-    pub(super) fn read(ctx: &Context, map: Input<'_>) -> Option<Self> {
-        let calls = Self::parse(&ctx.vm.frame().code_block, map, false)?;
-        calls.guard.check(ctx)?;
+    pub(super) fn read(
+        block: &crate::vm::CodeBlock,
+        map: Input<'_>,
+        ctx: Option<&Context>,
+    ) -> Option<Self> {
+        let calls = Self::parse(block, map, false)?;
+        // AOT has no live realm. run_batch validates the original objects
+        // and methods on every entry, including the first.
+        if let Some(ctx) = ctx {
+            calls.guard.check(ctx)?;
+        }
         Some(calls)
     }
 

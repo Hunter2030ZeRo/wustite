@@ -1,4 +1,4 @@
-//! Compile and run a trusted scalar loop in separate processes.
+//! Compile and run a trusted guarded loop in separate processes.
 //! See docs/inferno-aot.md for supported inputs and the native code trust boundary.
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 fn main() -> Result<(), Box<dyn std::error::Error>> {

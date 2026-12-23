@@ -1,4 +1,4 @@
-# Inferno AOT for scalar JavaScript loops
+# Inferno AOT for guarded JavaScript loops
 
 The optional `inferno-aot` feature compiles one loop at a time on Linux
 x86-64 (SysV). The producer emits the same optimized native instructions
@@ -55,9 +55,23 @@ time, excluding the separate AOT build and load.
 - Complete checked i32 loops, including forward control flow, and scalar
   Number loops with supported arithmetic, comparisons, Boolean values
   and bitwise operations. The existing register and region limits apply.
-- Code that requires runtime specialization of arrays, properties, global
-  bindings or calls stays on the ordinary VM path. A request to compile
-  an unsupported site returns `AotError::Unsupported`.
+- Read-only numeric indexing of packed arrays and ordinary numeric typed
+  arrays through 32-bit integers and Float32/64. Float64 storage is borrowed.
+  The cold plan stages other numeric formats as doubles. Fused reads such as
+  `rows[i].price` project numeric fields from dense arrays of records.
+- Stable numeric data properties, ordinary prototype chains, and lengths
+  of arrays, typed arrays and primitive strings. The runtime checks live
+  descriptors without calling getters. A changed method or accessor can
+  force interpreter replay.
+- Recognized straight-line Math calls including abs, sqrt, fround, min,
+  max, imul, square, and floor/ceil/trunc on SSE4.1. Primitive strings
+  support charAt, charCodeAt and the one-unit substring(i, i+1) pattern.
+  Cold string views use UTF-16, widening Latin-1 on entry.
+- Staged inputs are limited to 65,536 elements per view. Holes, unsupported
+  values or excessive staging fall back at execution. A successful compile
+  does not guarantee native entry for every input. Writes, arbitrary calls
+  and callback compilation still need the VM. Unsupported sites return
+  `AotError::Unsupported`.
 - The caller must install before profiling begins at the selected site.
   The VM checks types and overflow on every batch. Failed guards discard
   uncommitted changes and return to the interpreter. A finite iteration
@@ -79,8 +93,10 @@ JavaScript. The CRC32 checksum detects accidental corruption. It provides
 no authentication or machine-code verification.
 
 The file stores a versioned target tag, loop ID, text length, engine
-version, scalar frame kind, register count, loop bounds, batch limit,
+version, frame kind, register count, loop bounds, batch limit,
 complete bytecode, position-independent text and a trailing checksum.
+Number plans also check property and binding names and string constant
+slots as UTF-16 code units. Regenerate older images for format version 4.
 Installation reconstructs the plan from the target structure map, checks
 the compatibility record and copies only the text into a fresh writable
 mapping before changing it to executable. There are no embedded GC
@@ -96,7 +112,7 @@ taskset -c 2 python3 benches/compare_aot.py "$bin" > aot.csv
 
 The cross-process test launches a new compiler for each image. After it
 exits, the test runs the interpreter, automatic JIT and trusted loader in
-separate processes, rotating their order. All 36 comparisons returned the
+separate processes, rotating their order. The original four scalar cases ran nine times each. Those 36 comparisons returned the
 same printed numbers. Every AOT run committed 149,997 iterations in
 Inferno with no JIT compiles or bailouts. Loading each image against
 a different function failed with `Mismatch`. Unit tests also check
@@ -159,8 +175,7 @@ echo '(function(n){let x=0;while(x<n)x++;return x;})' > "$dir/count.js"
 "$tool" run-trusted "$dir/count.js" "$dir/count.aot" 1000000
 ```
 
-`compile-hot` skips unsupported candidates and emits one eligible scalar
+`compile-hot` skips unsupported candidates and emits one eligible
 loop. The normal native-image trust requirements apply to `run-trusted`.
 An embedder may install multiple selected images after importing hints.
-Remaining sites in the block interpret even when marked hot. Regenerate older images after the change
-to the Number frame and guard return convention.
+Remaining sites in the block interpret even when marked hot.

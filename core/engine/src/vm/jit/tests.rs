@@ -1614,6 +1614,8 @@ fn phase_measurements_count_installed_images_once() {
 fn string_methods_guard_intrinsics_and_restore_out_of_range() {
     for body in [
         "n+=s.charCodeAt(i)",
+        "n+=s.charCodeAt(i%5)",
+        "if(s.charAt(i&3)==='x')n++",
         "if(s.charAt(i)==='x')n++",
         "if(s.substring(i,i+1)==='x')n++",
     ] {
@@ -1889,10 +1891,10 @@ fn inline_math_wrappers_guard_the_actual_closure_and_intrinsics() {
     let a = ctx
         .eval(Source::from_bytes("let make=k=>x=>Math.abs(x-k);make(0)"))
         .unwrap();
-    assert_eq!(call(ctx, &f, a), 523776.);
+    assert_eq!(call(ctx, &f, a), 523_776.);
     assert_eq!(stats(&f).inlined_calls, 2);
     let b = ctx.eval(Source::from_bytes("make(1)")).unwrap();
-    assert_eq!(call(ctx, &f, b.clone()), 522754.);
+    assert_eq!(call(ctx, &f, b.clone()), 522_754.);
     ctx.eval(Source::from_bytes(
         "let hits=0;Object.defineProperty(Math,'abs',{get(){hits++;return ()=>7}})",
     ))

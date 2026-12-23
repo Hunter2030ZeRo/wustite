@@ -245,9 +245,10 @@ pub(in crate::vm::jit) struct NumberCode {
 }
 
 impl Plan {
-    // Without a live frame only scalar operations can be specialized.
+    // Cold plans use the same structure map as JIT. Methods and fields
+    // are resolved from the target block and guarded on every live entry.
     pub(in crate::vm::jit) fn read(
-        register_count: u32,
+        block: &crate::vm::CodeBlock,
         map: Input<'_>,
         ctx: Option<&Context>,
     ) -> Option<Self> {
@@ -263,7 +264,7 @@ impl Plan {
         }
         let mut regs = Vec::new();
         let mut slot = |r: u32| -> Option<u8> {
-            if r >= register_count {
+            if r >= block.register_count {
                 return None;
             }
             let r = r as usize;
@@ -286,19 +287,18 @@ impl Plan {
         let mut roots = 0u16;
         let mut arrays = Vec::new();
         if site.summary.calls > 0 {
-            let ctx = ctx?;
-            if let Some(calls) = math::Calls::read(ctx, map) {
+            if let Some(calls) = math::Calls::read(block, map, ctx) {
                 replacements = calls.lower(body.len(), &mut slot)?;
                 math_temps = calls.temps;
                 math = Some(calls.guard);
             } else if site.summary.calls == 2 {
                 replacements.resize(body.len(), None);
-                let base = stack::lower(ctx, map, &mut replacements, &mut slot)?;
+                let base = stack::lower(ctx?, map, &mut replacements, &mut slot)?;
                 roots |= 1 << slot(base)?;
                 stack = Some(base);
             } else {
                 let leaf = map.leaf_call()?;
-                if let Some((method, receiver, kind)) = text::Method::read(ctx, map, leaf) {
+                if let Some((method, receiver, kind)) = text::Method::read(block, ctx, map, leaf) {
                     let root = slot(receiver)?;
                     roots |= 1 << root;
                     arrays.push((root, kind));
@@ -308,12 +308,11 @@ impl Plan {
                 } else if leaf.callee_at >= 5
                     && let Action::Compute(site) = facts[leaf.callee_at - 2].action
                     && let O::Named(ic) = map.operation_site(site)?.kind
-                    && ctx.vm.frame().code_block.ic.get(ic as usize)?.name
-                        == crate::js_string!("concat")
+                    && block.ic.get(ic as usize)?.name == crate::js_string!("concat")
                 {
                     replacements.resize(body.len(), None);
                     let (join, receiver, kind) =
-                        text::Concat::lower(ctx, map, leaf, &mut replacements, &mut slot)?;
+                        text::Concat::lower(ctx?, map, leaf, &mut replacements, &mut slot)?;
                     let root = slot(receiver)?;
                     roots |= 1 << root;
                     arrays.push((root, kind));
@@ -439,7 +438,6 @@ impl Plan {
                     if let V::Binding(index) = v.origin {
                         // GetName can be elided only when the register already
                         // contains the exact lexical value at every entry.
-                        ctx?; // AOT has no binding guard.
                         bindings.push((d, index));
                         roots |= 1 << d;
                         ops.push(Inst::Nop);
@@ -449,9 +447,8 @@ impl Plan {
                     match v.origin {
                         V::Move(src) => Inst::Move(d, slot(src.register)?),
                         V::Literal(index) => {
-                            // Constants outside the bytecode are not covered by the scalar AOT identity.
                             let crate::vm::Constant::String(text) =
-                                ctx?.vm.frame().code_block.constants.get(index as usize)?
+                                block.constants.get(index as usize)?
                             else {
                                 return None;
                             };
@@ -501,7 +498,9 @@ impl Plan {
                                     && let V::Move(source) = key.origin
                                     && pos > 0
                                     && key.pc == facts[pos - 1].pc
-                                    && ctx?.vm.get_register(source.register as usize).is_string()
+                                    && ctx.is_some_and(|c| {
+                                        c.vm.get_register(source.register as usize).is_string()
+                                    })
                                 {
                                     let key_slot = slot(source.register)?;
                                     roots |= 1 << key_slot;
@@ -566,9 +565,11 @@ impl Plan {
                                 };
                                 let reg = slot(root)?;
                                 roots |= 1 << reg;
-                                let base = ctx?.vm.get_register(root as usize);
                                 if op.kind == O::Element {
-                                    let element_kind = kind(base)?;
+                                    let element_kind = match ctx {
+                                        Some(ctx) => kind(ctx.vm.get_register(root as usize))?,
+                                        None => Kind::F64,
+                                    };
                                     // A later field projection changes the view kind.
                                     // Only share raw numeric reads that cannot be fused.
                                     let projection = matches!(facts[pos+1].action, Action::Compute(s)
@@ -898,6 +899,32 @@ pub(super) fn typed_kind(format: TypedArrayKind) -> Option<Kind> {
     }
 }
 
+// Cold plans use f64 for unobserved numeric views. Stage narrow elements
+// directly from the checked byte slice, including unaligned external buffers.
+#[cfg(feature = "inferno-aot")]
+fn widen_view(bytes: &[u8], live: Kind) -> Option<Vec<f64>> {
+    macro_rules! convert {
+        ($t:ty) => {
+            bytes
+                .as_chunks::<{ size_of::<$t>() }>()
+                .0
+                .iter()
+                .map(|&word| f64::from(<$t>::from_ne_bytes(word)))
+                .collect()
+        };
+    }
+    Some(match live {
+        Kind::I8 => convert!(i8),
+        Kind::U8 => convert!(u8),
+        Kind::I16 => convert!(i16),
+        Kind::U16 => convert!(u16),
+        Kind::I32 => convert!(i32),
+        Kind::U32 => convert!(u32),
+        Kind::F32 => convert!(f32),
+        _ => return None,
+    })
+}
+
 #[cfg(feature = "jit-graviton")]
 pub(super) mod optimize;
 
@@ -1031,7 +1058,7 @@ impl NumberCode {
     }
 
     pub(in crate::vm::jit) fn compile(ctx: &Context, input: Input<'_>) -> Option<Self> {
-        let plan = Plan::read(ctx.vm.frame().code_block.register_count, input, Some(ctx))?;
+        let plan = Plan::read(&ctx.vm.frame().code_block, input, Some(ctx))?;
         #[cfg(feature = "jit-timing")]
         crate::vm::jit::runtime::timing::lowered();
         #[cfg(feature = "jit-number-bench")]
@@ -1167,19 +1194,38 @@ impl NumberCode {
                 (Kind::Utf16 | Kind::U16, boa_string::JsStrVariant::Utf16(units)) => {
                     run(units.as_ptr().cast(), units.len())
                 }
+                #[cfg(feature = "inferno-aot")]
+                (Kind::Utf16 | Kind::U16, boa_string::JsStrVariant::Latin1(bytes))
+                    if self.stats.aot_loaded && bytes.len() <= LIMIT as usize =>
+                {
+                    let units: Vec<u16> = bytes.iter().copied().map(u16::from).collect();
+                    run(units.as_ptr().cast(), units.len())
+                }
                 _ => None,
             };
         }
         let obj = base.as_object()?;
-        if kind(base)? != view_kind {
-            return None;
-        }
         if obj.is_array() {
             let a = obj.try_borrow().ok()?;
             return match &a.properties().indexed_properties {
-                IndexedProperties::DenseI32(v) => run(v.as_ptr().cast(), v.len()),
-                IndexedProperties::DenseF64(v) => run(v.as_ptr().cast(), v.len()),
-                IndexedProperties::DenseElement(v) if v.len() <= LIMIT as usize => {
+                IndexedProperties::DenseI32(v) if view_kind == Kind::I32 => {
+                    run(v.as_ptr().cast(), v.len())
+                }
+                #[cfg(feature = "inferno-aot")]
+                IndexedProperties::DenseI32(v)
+                    if self.stats.aot_loaded
+                        && view_kind == Kind::F64
+                        && v.len() <= LIMIT as usize =>
+                {
+                    let numbers: Vec<f64> = v.iter().copied().map(f64::from).collect();
+                    run(numbers.as_ptr().cast(), numbers.len())
+                }
+                IndexedProperties::DenseF64(v) if view_kind == Kind::F64 => {
+                    run(v.as_ptr().cast(), v.len())
+                }
+                IndexedProperties::DenseElement(v)
+                    if view_kind == Kind::F64 && v.len() <= LIMIT as usize =>
+                {
                     let numbers: Vec<f64> =
                         v.iter().map(JsValue::as_number).collect::<Option<_>>()?;
                     run(numbers.as_ptr().cast(), numbers.len())
@@ -1200,7 +1246,16 @@ impl NumberCode {
         let length = ta.byte_length(bytes.len()) as usize;
         let view = bytes.get(start..start.checked_add(length)?)?;
         let size = ta.kind().element_size() as usize;
-        run(view.as_ptr(), view.len() / size)
+        let live = typed_kind(ta.kind())?;
+        if live == view_kind {
+            return run(view.as_ptr(), view.len() / size);
+        }
+        #[cfg(feature = "inferno-aot")]
+        if self.stats.aot_loaded && view_kind == Kind::F64 && view.len() / size <= LIMIT as usize {
+            let numbers = widen_view(view, live)?;
+            return run(numbers.as_ptr().cast(), numbers.len());
+        }
+        None
     }
 
     pub(in crate::vm::jit) fn run(&mut self, ctx: &Context) -> Option<BatchResult> {
