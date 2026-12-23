@@ -51,25 +51,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         writeln!(out, "{ns},{a},{b},{c},{}", st.bailouts)?;
         return Ok(());
     }
+    #[cfg(feature = "jit-timing")]
+    let extra = ",compile_ns,emit_ns,image_bytes";
+    #[cfg(not(feature = "jit-timing"))]
+    let extra = "";
     if !dump {
         writeln!(
             out,
-            "case,first_ns,warm_ns,sd_iters,graviton_iters,inferno_iters,bailouts,bits"
+            "case,first_ns,warm_ns,sd_iters,graviton_iters,inferno_iters,bailouts,bits{extra}"
         )?;
     }
-    for (name, args) in [
-        ("codes", "text"),
-        ("chars", "text"),
-        ("parts", "text"),
-        ("join", "text"),
-        ("keys", "rows,'x'"),
-        ("closed", "nums,scale"),
-        ("mapped", "nums"),
-        ("selected", "nums"),
-        ("reduced", "nums"),
-        ("stack", "nums"),
-        ("tiny", "nums.slice(0,256)"),
-    ] {
+    for (name, args) in CASES {
         let f = ctx.eval(Source::from_bytes(name))?.as_object().unwrap();
         let fun = f.downcast_ref::<OrdinaryFunction>().unwrap();
         let block = fun.codeblock();
@@ -107,9 +99,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         times.sort_unstable();
         let stats = block.jit_loop_stats().next().unwrap_or_default();
         let [sd, g, i] = stats.iterations;
+        #[cfg(feature = "jit-timing")]
+        let extra = timing(&stats);
         writeln!(
             out,
-            "{name},{first},{},{sd},{g},{i},{},{reference:016x}",
+            "{name},{first},{},{sd},{g},{i},{},{reference:016x}{extra}",
             times[7], stats.bailouts
         )?;
         ctx.runtime_limits_mut().set_loop_iteration_limit(1_000_000);
@@ -118,3 +112,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
 fn main() {}
+
+#[cfg(all(feature = "jit-timing", target_arch = "x86_64", target_os = "linux"))]
+fn timing(stats: &boa_engine::vm::LoopStats) -> String {
+    format!(
+        ",{},{},{}",
+        stats.compile_ns.iter().sum::<u128>(),
+        stats.emit_ns.iter().sum::<u128>(),
+        stats.image_bytes.iter().sum::<usize>()
+    )
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+const CASES: [(&str, &str); 11] = [
+    ("codes", "text"),
+    ("chars", "text"),
+    ("parts", "text"),
+    ("join", "text"),
+    ("keys", "rows,'x'"),
+    ("closed", "nums,scale"),
+    ("mapped", "nums"),
+    ("selected", "nums"),
+    ("reduced", "nums"),
+    ("stack", "nums"),
+    ("tiny", "nums.slice(0,256)"),
+];

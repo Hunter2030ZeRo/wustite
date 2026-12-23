@@ -9,6 +9,7 @@ struct Stamps {
     installing: Option<Instant>,
     installed: Option<Instant>,
     recycled: bool,
+    bytes: usize,
 }
 
 #[cfg(feature = "jit-timing")]
@@ -25,9 +26,10 @@ pub(in crate::vm::jit) fn lowered() {
 }
 
 #[cfg(feature = "jit-timing")]
-pub(in crate::vm::jit) fn installing() {
+pub(in crate::vm::jit) fn installing(bytes: usize) {
     STAMPS.set(Stamps {
         installing: Some(Instant::now()),
+        bytes,
         ..STAMPS.get()
     });
 }
@@ -63,6 +65,7 @@ pub(super) fn finish(start: Instant, stats: &mut LoopStats, tier: usize) -> u128
             .unwrap_or(end)
             .duration_since(install)
             .as_nanos();
+        stats.image_bytes[tier] += phases.bytes;
         stats.installs[tier] += u32::from(phases.installed.is_some());
         stats.recycled[tier] += u32::from(phases.recycled);
     }

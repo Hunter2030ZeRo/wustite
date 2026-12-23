@@ -62,7 +62,7 @@ pub(in crate::vm::jit) fn install_text(text: &[u8]) -> Option<Page> {
         return None;
     }
     #[cfg(feature = "jit-timing")]
-    crate::vm::jit::runtime::timing::installing();
+    crate::vm::jit::runtime::timing::installing(text.len());
     let recycled = if enabled() && text.len() <= SMALL {
         RETIRED
             .try_with(|pool| pool.try_borrow_mut().ok()?.pop())

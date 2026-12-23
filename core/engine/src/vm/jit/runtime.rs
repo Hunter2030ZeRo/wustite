@@ -161,6 +161,9 @@ pub struct LoopStats {
     /// One-shot backend and register allocation time by tier, excluding recoloring.
     #[cfg(feature = "jit-timing")]
     pub emit_ns: [u128; 3],
+    /// Native image bytes including literal pools, excluding page padding.
+    #[cfg(feature = "jit-timing")]
+    pub image_bytes: [usize; 3],
     /// Time spent mapping, copying and protecting text, excluding recoloring.
     #[cfg(feature = "jit-timing")]
     pub install_ns: [u128; 3],
