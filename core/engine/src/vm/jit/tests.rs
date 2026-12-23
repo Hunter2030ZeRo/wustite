@@ -1784,3 +1784,20 @@ fn balanced_push_pop_forwards_only_guarded_values() {
         Some(2048)
     );
 }
+
+#[test]
+fn inlined_numeric_leaves_reuse_dead_temporaries_and_keep_live_arguments() {
+    for (leaf, args) in [
+        ("x=>(((x*2+3)*4-5)*6+7)*8-9", "i"),
+        ("(x,y)=>((x*2+y)*3-x)*4+y", "i,i+1"),
+        ("(x,k)=>x%k", "i-1024,17"),
+        ("(x,k)=>x%k", "-i,-17"),
+    ] {
+        let src = format!("(function(f){{let s=0;for(let i=0;i<2048;i++)s+=f({args});return s}})");
+        let st = differential_number(&src, leaf);
+        assert!(
+            st.inlined_calls == 1 && st.number_iterations > 3900,
+            "{leaf} {st:?}"
+        );
+    }
+}

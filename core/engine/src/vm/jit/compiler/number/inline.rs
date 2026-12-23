@@ -335,7 +335,47 @@ impl Expansion<'_> {
         let mut names = Vec::new();
         let mut captures = Vec::new();
         let source = call.result_at.checked_sub(3)?;
-        for fact in expr {
+        // Keep caller slots and saved arguments reserved. A callee register
+        // may alias another via Move, so expire a physical lane only after
+        // the last live alias dies. The leaf has no jumps or backedges.
+        let base = *self.width;
+        let mut live = [0u32; 32];
+        let mut mask = 1u32.checked_shl(result)?;
+        for (at, fact) in expr.iter().enumerate().rev() {
+            match fact.action {
+                Action::Define(id) => {
+                    let def = map.value(id)?;
+                    mask &= !1u32.checked_shl(def.register)?;
+                    if let V::Move(src) = def.origin {
+                        mask |= 1u32.checked_shl(src.register)?;
+                    }
+                }
+                Action::Compute(id) => {
+                    let op = map.operation_site(id)?;
+                    mask &= !1u32.checked_shl(map.value(op.output?)?.register)?;
+                    mask |= 1u32.checked_shl(op.lhs.register)?;
+                    if let Some(rhs) = op.rhs {
+                        mask |= 1u32.checked_shl(rhs.register)?;
+                    }
+                }
+                _ => return None,
+            }
+            live[at] = mask;
+        }
+        for (at, fact) in expr.iter().enumerate() {
+            let mut scratch = || {
+                let mut used = 0u16;
+                let mut inputs = live[at];
+                while inputs != 0 {
+                    let i = inputs.trailing_zeros() as usize;
+                    used |= 1u16 << slots.get(i).copied().flatten()?;
+                    inputs &= inputs - 1;
+                }
+                let free = (base..N).find(|r| used & (1 << r) == 0)?;
+                *self.width = (*self.width).max(free + 1);
+                Some(free as u8)
+            };
+
             let (register, slot) = match fact.action {
                 Action::Define(id) => {
                     let def = map.value(id)?;
@@ -346,7 +386,7 @@ impl Expansion<'_> {
                             capture(&fun, index)?;
                             let field = FIELDS.checked_sub(captures.len() + 1)?;
                             captures.push(index);
-                            let output = self.scratch()?;
+                            let output = scratch()?;
                             out.push(Inst::Field(output, field as u8));
                             output
                         }
@@ -356,7 +396,7 @@ impl Expansion<'_> {
                                 V::NumberBits(b) => b,
                                 _ => unreachable!(),
                             };
-                            let output_slot = self.scratch()?;
+                            let output_slot = scratch()?;
                             out.push(Inst::Set(output_slot, bits));
                             output_slot
                         }
@@ -376,7 +416,7 @@ impl Expansion<'_> {
                     {
                         dst
                     } else {
-                        self.scratch()?
+                        scratch()?
                     };
                     match op.kind {
                         O::Named(ic) if a == arg && arity == 1 => {
@@ -429,7 +469,7 @@ impl Expansion<'_> {
                             out.push(Inst::Compare(kind, output_slot, a, b));
                         }
                         kind if kind.is_numeric_transform()
-                            || matches!(kind, O::Add | O::Sub | O::Mul | O::Div) =>
+                            || matches!(kind, O::Add | O::Sub | O::Mul | O::Div | O::Rem) =>
                         {
                             let b = if let Some(rhs) = op.rhs {
                                 slots[rhs.register as usize]?

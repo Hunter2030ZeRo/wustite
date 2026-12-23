@@ -519,6 +519,7 @@ impl<'a> Input<'a> {
                                 | Operation::Add
                                 | Operation::Sub
                                 | Operation::Mul
+                                | Operation::Rem
                                 | Operation::Div
                         ) => {}
                 _ => return None,
