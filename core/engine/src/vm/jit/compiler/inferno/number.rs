@@ -13,7 +13,13 @@ use std::mem::offset_of;
 const VIEW_BASE: [u8; VIEWS] = [9, 10, 11, 6];
 
 pub(in crate::vm::jit::compiler) fn compile(kernel: Kernel<'_>) -> Option<Image> {
-    let prefix = reduction::prefix(kernel).unwrap_or_default();
+    let prefix = if let Some(word) = kernel.word {
+        let mut w = Writer::default();
+        word.emit(&mut w);
+        w
+    } else {
+        reduction::prefix(kernel).unwrap_or_default()
+    };
     let joins = kernel.facts.joins;
     let mut ops = kernel.ops.to_vec();
     let checks = reduce_checks(kernel, &mut ops, joins);
@@ -449,6 +455,7 @@ fn four_views_use_distinct_bases_and_reconvert_after_byte_load() {
     ];
     let checks = ops.map(|op| Checks::new(op, 0, 0, &arrays));
     let kernel = Kernel {
+        word: None,
         facts: &crate::vm::jit::compiler::number::optimize::LoopFacts::from_ops(
             &ops,
             6,

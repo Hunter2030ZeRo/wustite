@@ -17,6 +17,9 @@ pub(in crate::vm::jit::compiler) fn compile(kernel: Kernel<'_>) -> Option<Image>
     let mut done = None;
     writer.0.extend([0xf3, 0x0f, 0x1e, 0xfa, 0x31, 0xc9]); // endbr64, xor ecx,ecx
 
+    if let Some(word) = kernel.word {
+        word.emit(&mut writer);
+    }
     for r in 0..kernel.slots {
         writer.scalar(0x10, r as u8, offset_of!(Frame, values) + 8 * r);
     }
@@ -159,7 +162,9 @@ pub(in crate::vm::jit::compiler) fn compile(kernel: Kernel<'_>) -> Option<Image>
                 dst
             }
             Inst::Index(dst, view, key) | Inst::StoreIndex(dst, view, key) => {
-                writer.exact_index(key, &mut fail);
+                if !checks.masked_index {
+                    writer.exact_index(key, &mut fail);
+                }
                 writer.check_length(view, &mut fail);
                 let base = if view == 0 {
                     6

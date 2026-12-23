@@ -232,6 +232,7 @@ fn copy_proofs_stop_at_branch_targets() {
     ];
     let checks = ops.map(|op| Checks::new(op, 0, 7, &[]));
     let kernel = Kernel {
+        word: None,
         facts: &LoopFacts::from_ops(&ops, 3, 0, 0),
         slots: 3,
         width: 3,
@@ -282,6 +283,7 @@ fn unit_checks_are_elided_only_before_a_join() {
     ];
     let checks = ops.map(|op| Checks::new(op, 0, 7, &[]));
     let kernel = Kernel {
+        word: None,
         facts: &LoopFacts::from_ops(&ops, 3, 0, 0),
         slots: 3,
         width: 3,

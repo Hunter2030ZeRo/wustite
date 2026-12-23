@@ -83,6 +83,9 @@ views. See the [simple-statistics workload](jit-library.md) for examples.
   operands, out-of-range conversions and the sentinel value −2⁶³ cause
   replay. Shift counts use the low five bits. Unsigned shifts can return
   values up to 4,294,967,295.
+  Proven constant bitwise operands use immediates. Closed signed-word
+  recurrences can use a guarded [integer prefix](jit-codegen.md) before
+  the ordinary checked iteration.
 - For a stable receiver, resolve numeric data properties anew before each
   batch. Follow at most 16 prototype links through ordinary objects or
   arrays. Stop on accessors, exotic receivers or a missing property.

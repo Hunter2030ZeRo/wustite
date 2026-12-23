@@ -1080,6 +1080,7 @@ fn reduction_prefix_matches_checked_frame_at_exits_and_polls() {
     ];
     let checks = ops.map(|op| Checks::new(op, 0xe8, 255, &arrays));
     let kernel = Kernel {
+        word: None,
         facts: &crate::vm::jit::compiler::number::optimize::LoopFacts::from_ops(
             &ops,
             8,
@@ -1183,6 +1184,7 @@ fn compact_loop_header_accepts_code_units_and_initialized_inline_slots() {
             .map(|&op| Checks::new(op, 8, 31, &arrays))
             .collect();
         prefix(Kernel {
+            word: None,
             facts: &crate::vm::jit::compiler::number::optimize::LoopFacts::from_ops(
                 &ops,
                 5,
@@ -1230,6 +1232,7 @@ mod tests {
             .map(|&op| Checks::new(op, roots, 127, arrays))
             .collect();
         test(Kernel {
+            word: None,
             facts: &crate::vm::jit::compiler::number::optimize::LoopFacts::from_ops(
                 ops,
                 7,

@@ -9,6 +9,8 @@ mod numeric;
 mod stack;
 mod stores;
 mod text;
+mod word;
+use word::WordLoop;
 #[cfg(all(feature = "jit-inferno", not(feature = "jit-number-bench")))]
 mod trial;
 #[cfg(feature = "jit-graviton")]
@@ -161,6 +163,8 @@ impl Inst {
 // register assignment. An object projection must keep its original VM tag.
 #[derive(Clone, Copy)]
 pub(super) struct Checks {
+    // A directly preceding mask left a nonnegative index in EAX.
+    pub(super) masked_index: bool,
     pub(super) inputs: [Option<u8>; 2],
     pub(super) tag: Option<u8>,
 }
@@ -212,11 +216,16 @@ impl Checks {
             }
             _ => None,
         };
-        Self { inputs, tag }
+        Self {
+            inputs,
+            tag,
+            masked_index: false,
+        }
     }
 }
 
 pub(in crate::vm::jit) struct Plan {
+    word: Option<WordLoop>,
     #[cfg(feature = "jit-graviton")]
     facts: optimize::LoopFacts,
     checks: Box<[Checks]>,
@@ -751,14 +760,12 @@ impl Plan {
         let mut tagged = roots;
         // A temporary in the untaken arm may still contain undefined at
         // the next function entry. Its first numeric write clears the tag.
-        if ops.iter().any(|i| {
-            matches!(
-                i,
-                Inst::Jump(_)
-                    | Inst::Unless(_, _, _, 0..=MAX_OPS)
-                    | Inst::UnlessUnits(.., 0..=MAX_OPS)
-            )
-        }) {
+        let joins = ops.iter().any(|i| match i {
+            Inst::Jump(_) => true,
+            Inst::Unless(.., t) | Inst::UnlessUnits(.., t) | Inst::Truth(.., t) => *t != usize::MAX,
+            _ => false,
+        });
+        if joins {
             tagged |= writes;
         }
         #[cfg(feature = "jit-graviton")]
@@ -815,9 +822,40 @@ impl Plan {
         }
         let checks = ops
             .iter()
-            .map(|&op| Checks::new(op, roots, tagged, &arrays))
+            .enumerate()
+            .map(|(i, &op)| {
+                let mut check = Checks::new(op, roots, tagged, &arrays);
+                if !joins
+                    && i != 0
+                    && let Inst::Index(_, _, key) | Inst::StoreIndex(_, _, key) = op
+                    && let Inst::Word(O::BitAnd, d, _, 0..) = ops[i - 1]
+                {
+                    check.masked_index = key == d;
+                }
+                check
+            })
             .collect();
+        let word = if roots == 0
+            && guard.is_none()
+            && arrays.is_empty()
+            && sink.is_none()
+            && ops.iter().any(|op| {
+                matches!(
+                    op,
+                    Inst::Word(..)
+                        | Inst::Binary(Binary::Imul, ..)
+                        | Inst::Math(
+                            O::BitAnd | O::BitOr | O::BitXor | O::ToInt32 | O::BitNot,
+                            ..
+                        )
+                )
+            }) {
+            WordLoop::read(&ops, regs.len())
+        } else {
+            None
+        };
         Some(Self {
+            word,
             #[cfg(feature = "jit-graviton")]
             facts: facts.finish(regs.len()),
             checks,
@@ -1438,6 +1476,7 @@ impl Writer {
 /// data. Preserve instruction indices so joins and the exit table never move.
 #[derive(Clone, Copy)]
 pub(super) struct Kernel<'a> {
+    pub(super) word: Option<&'a WordLoop>,
     #[cfg(feature = "jit-graviton")]
     pub(super) facts: &'a optimize::LoopFacts,
     pub(super) slots: usize,
@@ -1453,6 +1492,7 @@ impl<'a> Kernel<'a> {
         Self {
             #[cfg(feature = "jit-graviton")]
             facts: &plan.facts,
+            word: plan.word.as_ref(),
             slots: plan.regs.len(),
             width: plan.width,
             roots: plan.roots,

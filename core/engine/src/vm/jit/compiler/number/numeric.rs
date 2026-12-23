@@ -61,6 +61,8 @@ impl Writer {
             }
             _ => return None,
         }
+        // Break the legacy conversion's dependency on the old high lane.
+        self.xmm(0x66, 0x57, dst, dst);
         if kind == O::UnsignedShiftRight {
             self.unsigned_to_number(dst);
         } else {

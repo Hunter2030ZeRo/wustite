@@ -132,6 +132,7 @@ fn a_slow_candidate_restores_the_original_mapping_once() {
         Inst::Math(O::Inc, 1, 1, 1),
     ];
     let plan = Plan {
+        word: None,
         facts: super::optimize::LoopFacts::from_ops(&ops, 2, 0, 0),
         checks: ops.iter().map(|&op| Checks::new(op, 0, 0, &[])).collect(),
         regs: vec![0, 1],

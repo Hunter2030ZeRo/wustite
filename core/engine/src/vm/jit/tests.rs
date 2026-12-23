@@ -1966,3 +1966,16 @@ fn inline_math_wrappers_guard_the_actual_closure_and_intrinsics() {
     );
     differential_number(src, "(Math=>x=>Math.abs(x))({abs:x=>x+42})");
 }
+
+#[test]
+fn word_masks_recheck_the_live_length_and_preserve_index_semantics() {
+    for key in ["i&3", "3&i", "i&5", "(i-1)&3", "(i+0.25)&3", "i>>>32"] {
+        let src = format!("(function(a){{let s=0;for(let i=0;i<512;i++)s+=a[{key}];return s}})");
+        for array in ["new Float64Array([1,2,3,4])", "new Float64Array([1,2,3])"] {
+            let stats = differential_number(&src, array);
+            if key == "i&3" && array.ends_with("4])") {
+                assert!(stats.number_iterations > 800);
+            }
+        }
+    }
+}

@@ -62,12 +62,26 @@ the initial jump of a for loop can skip the update on its first iteration.
 ## Evidence and execution
 
 A definition is a write at one PC. A register may have many definitions.
-Integer constants establish exact i32 values. Copies forward local evidence.
-Arguments have unknown types. Arithmetic sites carry an i32 specialization
-candidate that needs operand checks and signed overflow handling. JavaScript
-addition can concatenate strings, and increment may convert its source.
-Number constants retain their bit patterns. Multiplication and division
-carry guarded Number candidates. Named properties, length, indexed reads
+Both full and locally decoded maps attach an optional inclusive signed
+range to each `ValueFact`. A range means `Fact::Proven(SlotType::Int32)`
+on normal completion. Exact integer literals, including exactly representable
+double constants, have equal endpoints. A copy inherits the reaching
+definition's evidence. Overflow, possible negative zero, fractional results
+and unsigned values above i32::MAX cannot establish this proof.
+
+The resolver propagates bounded addition, subtraction, multiplication,
+increment, decrement, unary signs and nonnegative remainder. It can prove
+`x & 7` lies in [0, 7] even with an unknown argument because a mixed
+BigInt/Number operation would throw. Two unknown bitwise operands might
+both be BigInts. Their result stays unproven. The compiler still checks
+the inputs before eliding JavaScript coercion. A proven result alone
+does not authorize removing side effects or exceptions.
+
+Arguments and loop-carried inputs start unknown. At a backedge the
+[Number compiler](jit-codegen.md) can prove an invariant using checked
+entry values and a closed recurrence. This proof belongs to the reusable
+loop plan. It never upgrades an observation to a static fact.
+Named properties, length, indexed reads
 and binding loads retain operands but have unknown results. A possible
 getter or dynamic lookup invalidates earlier local evidence. Opaque
 instructions, calls and new blocks also stop local propagation.

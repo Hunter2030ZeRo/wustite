@@ -116,6 +116,7 @@ fn lower(input: Input<'_>, op: ArrayOp, captures: &mut Vec<u32>) -> Option<Plan>
     }
     let checks = ops.iter().map(|&i| Checks::new(i, 0, 0, &arrays)).collect();
     Some(Plan {
+        word: None,
         #[cfg(feature = "jit-graviton")]
         facts: super::optimize::LoopFacts::from_ops(&ops, 4, 0, arrays.len()),
         regs: (0..4).collect(),

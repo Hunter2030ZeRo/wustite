@@ -96,7 +96,7 @@ The file stores a versioned target tag, loop ID, text length, required CPU featu
 version, frame kind, register count, loop bounds, batch limit,
 complete bytecode, position-independent text and a trailing checksum.
 Number plans also check property and binding names and string constant
-slots as UTF-16 code units. Regenerate older images for format version 5.
+slots as UTF-16 code units. Regenerate older images for format version 6, which includes the new integer lowering.
 The producer records instructions actually selected, including any optimized
 loop prefix. If the host lacks a required feature, installation returns
 `UnsupportedCpu` before mapping code or changing the site's JIT state.

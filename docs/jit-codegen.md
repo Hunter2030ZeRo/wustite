@@ -69,6 +69,65 @@ CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
 taskset -c 2 python3 benches/compare_x64.py target/release/examples/inferno_aot
 ```
 
+## Integer specializations
+
+The [structure map](structure_map.md) resolves bounds per definition.
+A singleton can supply an immediate operand for AND, OR, XOR and shifts.
+The other operand still goes through checked conversion. For an adjacent
+indexed access on a straight-line path, a nonnegative AND mask leaves a
+usable address index in EAX. All tiers still check the live view length.
+Inferno can guard the extent once for low-bit masks on a nonnegative
+counted loop and use its cyclic index reduction.
+
+The [word loop](../core/engine/src/vm/jit/compiler/number/word.rs) is
+selected once while lowering the reusable Number plan. It accepts a
+straight-line recurrence with one accumulator, an increasing counter and
+a stable bound. All three inputs must pass Number tag and bit-exact i32
+round-trip checks at each batch entry. The index and bound must also be
+nonnegative. Fractional values, negative zero and out-of-range inputs
+take the ordinary checked path.
+
+The proof follows copies and accumulator versions. Addition and subtraction
+of these bounded inputs stay exact in binary64 within the short body.
+Keeping just the low word is valid because a truncating operation must
+close the recurrence. Examples include a signed bitwise result and guarded
+Math.imul with a constant factor. An untruncated final addition, a possible
+unsigned result above i32::MAX, ordinary multiplication, an unmodeled read
+or an internal branch disqualifies this optimization. The emitter leaves
+one full iteration for the normal tier to reconstruct scratch values and
+tags before a poll or exit. The same proof applies to Inferno-only AOT.
+
+### Measurements
+
+Median user cycles per additional iteration using the
+[previous protocol](jit-codegen-profile.md) on the same Intel Core Ultra
+9 185H, CPU 2. Each cell gives the old and new results from five pairs.
+The two sets of runs were collected separately, with uncontrolled CPU
+frequency. See the [baseline counters](measurements/jit-codegen-counters-cpu2.csv)
+and [new counters](measurements/jit-word-counters-cpu2.csv).
+
+| Expression | SnakeDance | Graviton | Inferno |
+|---|---:|---:|---:|
+| `s=(s+i)&65535` | 16.61 → 2.04 | 16.71 → 2.04 | 16.72 → 2.04 |
+| `s=Math.imul(s+i,31)` | 18.52 → 4.07 | 18.25 → 4.09 | 18.20 → 4.09 |
+| `s+=a[i&3]` | 7.37 → 3.85 | 7.27 → 3.72 | 7.22 → 2.12 |
+
+A first pass using immediate masks but rechecking the index took 9.46
+and 9.37 cycles on the first two tiers. Reusing the proven index and
+clearing the scalar conversion destination brought both below baseline.
+The variable-shift case remained near 11 cycles. These figures describe
+the selected loops only. The alternate path adds code size. For example,
+the masked accumulator's Inferno text grew from 173 to 369 bytes including
+entry checks and the fallback. The hotter part now has five instructions.
+
+```asm
+inc eax
+add esi,eax
+and esi,0xffff
+cmp eax,edx
+jb  loop_head
+```
+
 ## Scalar SSE dependencies on x86-64
 
 Legacy SQRTSD and CVTSD2SS preserve the upper destination bits. When the

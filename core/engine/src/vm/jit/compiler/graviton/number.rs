@@ -121,8 +121,19 @@ pub(in crate::vm::jit::compiler) fn compile(kernel: Kernel<'_>) -> Option<Image>
     let mut edges = Vec::with_capacity(4);
     let mut labels = Vec::with_capacity(ops.len() + 1);
     let limit = (offset_of!(Frame, limit) as u32).to_le_bytes();
-    w.0.extend([0xf3, 0x0f, 0x1e, 0xfa, 0x8b, 0x8f]);
-    w.0.extend(limit);
+    w.0.extend([0xf3, 0x0f, 0x1e, 0xfa]);
+    if let Some(word) = kernel.word {
+        w.rr(0x31, 1, 1);
+        word.emit(&mut w);
+        // Graviton counts down from the remaining batch budget.
+        w.0.extend([0x8b, 0x87]);
+        w.0.extend(limit);
+        w.rr(0x29, 0, 1);
+        w.mov(1, 0);
+    } else {
+        w.0.extend([0x8b, 0x8f]);
+        w.0.extend(limit);
+    }
     for r in 0..kernel.slots {
         w.scalar(0x10, r as u8, offset_of!(Frame, values) + 8 * r);
     }
@@ -212,7 +223,9 @@ pub(in crate::vm::jit::compiler) fn compile(kernel: Kernel<'_>) -> Option<Image>
                 None => w.scalar(0x11, s, offset_of!(Frame, property)),
             },
             Inst::Index(r, v, key) | Inst::StoreIndex(r, v, key) => {
-                indices.address(&mut w, i, key, &mut fail, &mut cold);
+                if !check.masked_index {
+                    indices.address(&mut w, i, key, &mut fail, &mut cold);
+                }
                 // A validated key says nothing about another view's extent.
                 w.check_length(v, &mut fail);
                 let base = bases.get(v as usize).copied().unwrap_or_else(|| {
@@ -325,6 +338,7 @@ mod tests {
             .map(|&op| Checks::new(op, 0, 255, arrays))
             .collect();
         let kernel = Kernel {
+            word: None,
             facts: &crate::vm::jit::compiler::number::optimize::LoopFacts::from_ops(
                 ops,
                 8,
