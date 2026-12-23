@@ -272,3 +272,7 @@ workspace = true
 
 [package.metadata.docs.rs]
 all-features = true
+
+[[example]]
+name = "jit_inline"
+required-features = ["snakedance"]
