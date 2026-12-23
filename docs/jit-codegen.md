@@ -23,6 +23,50 @@ run `cargo test -p boa_engine --features inferno-aot --lib` both with and
 without this variable. The [AOT format](inferno-aot.md) records the required
 features of each loop independently.
 
+### BigInt multiplication
+
+The shared Linux x86-64 runtime selects BMI2 MULX with independent ADCX
+and ADOX carry chains for multiplication when each magnitude has 20 to 32
+64-bit words. Four words are processed per block, with a scalar remainder.
+Conversion overhead made smaller products less attractive in local testing.
+Larger operands retain the existing size-dependent multiplication algorithms.
+The ADX path is a runtime helper and adds no requirement to AOT images.
+BigInt loops still execute in the interpreter.
+
+### Host versus baseline
+
+[Raw samples](measurements/jit-x64-cpu2.csv) compare the same binary with
+optional instructions disabled and enabled on a Core Ultra 9 185H, Linux
+x86-64, logical CPU 2. Each value is the median first-call time in ms from
+11 fresh processes per configuration. Order alternated and clock frequency
+was uncontrolled. The figures include compilation and runtime overhead.
+
+| Workload | Backend | SSE2 baseline (ms) | Host (ms) |
+|---|---|---:|---:|
+| Variable shifts | SnakeDance | 9.725 | 7.529 |
+| Variable shifts | Graviton | 9.403 | 7.352 |
+| Variable shifts | Inferno | 9.387 | 7.318 |
+| Complement and AND | Inferno | 4.305 | 3.380 |
+| Square root | SnakeDance | 5.386 | 5.439 |
+| Square root | Graviton | 4.268 | 4.402 |
+| Square root | Inferno | 4.269 | 4.258 |
+| Dense map | Inferno callback | 31.570 | 31.404 |
+| BigInt multiplication | Interpreter | 27.818 | 21.444 |
+
+The three loop cases use 1.5 million iterations each. The driver checks
+the pinned tier and interpreter result. The map case includes allocation and
+publication for 30 arrays of 65,535 elements. The BigInt case multiplies
+two 32-word values 20,000 times. Neither map nor square root showed a clear
+latency improvement. This comparison toggles the optional instructions
+together and cannot isolate a single instruction's contribution.
+
+```bash
+CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
+  cargo build --release --locked -p boa_engine --example inferno_aot \
+  --features inferno-aot,jit-number-bench
+taskset -c 2 python3 benches/compare_x64.py target/release/examples/inferno_aot
+```
+
 ## Scalar SSE dependencies on x86-64
 
 Legacy SQRTSD and CVTSD2SS preserve the upper destination bits. When the

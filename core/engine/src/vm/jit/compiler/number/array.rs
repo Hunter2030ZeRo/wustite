@@ -426,3 +426,38 @@ fn dense_callbacks_match_scalar_order_at_vector_boundaries() {
         Some(true)
     );
 }
+
+#[cfg(all(test, feature = "jit-inferno", not(feature = "fuzz")))]
+#[test]
+fn dense_callback_images_select_full_vectors_only_for_independent_elements() {
+    use crate::{
+        Source,
+        vm::jit::{compiler::x64::isa, structure_map::local::Decoded},
+    };
+    let ctx = &mut Context::default();
+    for (source, op) in [
+        ("x => x * 1.5 + 3", ArrayOp::Map),
+        ("x => x >= 0", ArrayOp::Filter),
+        ("(sum,x) => sum + x", ArrayOp::Reduce),
+    ] {
+        let callback = ctx
+            .eval(Source::from_bytes(source))
+            .unwrap()
+            .as_object()
+            .unwrap();
+        let fun = callback.downcast_ref::<OrdinaryFunction>().unwrap();
+        let decoded = Decoded::leaf(fun.codeblock()).unwrap();
+        let plan = lower(decoded.view(), op, &mut Vec::new()).unwrap();
+        let image = super::inferno::number::batch::compile(super::Kernel::new(&plan)).unwrap();
+        let wide = op != ArrayOp::Reduce && isa::host() & isa::AVX2 != 0;
+        assert_eq!(image.1 & isa::AVX2 != 0, wide);
+        assert_eq!(
+            image
+                .0
+                .windows(5)
+                .any(|v| v == [0xc5, 0xfd, 0x10, 0x14, 0xc6]),
+            wide
+        );
+        assert_eq!(image.0.windows(3).any(|v| v == [0xc5, 0xf8, 0x77]), wide);
+    }
+}
