@@ -213,8 +213,8 @@ fn os_builtin_shares_live_host_queries() {
 }
 
 #[test]
-fn path_flavors_and_event_dispatch() {
-    for (name, count) in [("path.mjs", 46), ("events.mjs", 24)] {
+fn node_path_events_and_buffer() {
+    for (name, count) in [("path.mjs", 46), ("events.mjs", 24), ("buffer.mjs", 61)] {
         let out = fixture(name);
         assert!(
             out.status.success(),
@@ -252,6 +252,14 @@ fn path_flavors_and_event_dispatch() {
                     0,
                     "rejected"
                 ])
+            );
+        } else if name == "buffer.mjs" {
+            assert_eq!(values[0], "41ed959ceab880f09f8eb500efbbbf");
+            assert_eq!(values[39], 14);
+            assert_eq!(values[45], "18446744073709551615");
+            assert_eq!(
+                &values[55..],
+                &serde_json::json!([2, 7, 7, true, 0, 9]).as_array().unwrap()[..]
             );
         } else {
             assert_eq!(values[2][1], "//");

@@ -31,11 +31,9 @@
       const encoding = options?.encoding ?? "utf8";
       if (encoding !== "utf8" && encoding !== "utf-8") {
         for (const key of ["username", "homedir", "shell"]) {
-          const bytes = new TextEncoder().encode(result[key]);
-          if (encoding === "buffer") result[key] = bytes;
-          else if (encoding === "hex")
-            result[key] = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
-          else throw TypeError("unsupported userInfo encoding");
+          if (result[key] === null) continue;
+          const bytes = Buffer.from(result[key]);
+          result[key] = encoding === "buffer" ? bytes : bytes.toString(encoding);
         }
       }
       return result;

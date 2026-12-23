@@ -22,6 +22,7 @@ pub(super) fn install(
         NativeFunction::from_fn_ptr(call),
     )?;
     ctx.eval(Source::from_bytes("globalThis.__builtins = new Map()"))?;
+    ctx.eval(Source::from_bytes(include_str!("buffer.js")))?;
     ctx.eval(Source::from_bytes(include_str!("os.js")))?;
     ctx.eval(Source::from_bytes(include_str!("path.js")))?;
     ctx.eval(Source::from_bytes(include_str!("events.js")))?;

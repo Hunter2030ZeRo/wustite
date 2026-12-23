@@ -19,7 +19,7 @@ def main():
     parser.add_argument("binary", type=Path)
     parser.add_argument("--node", default="node")
     args = parser.parse_args()
-    cases = [("os", ["interfaces"]), ("path", []), ("events", [])]
+    cases = [("os", ["interfaces"]), ("path", []), ("events", []), ("buffer", [])]
     if subprocess.run([args.node, "-e", "process.exit(require('module').isBuiltin('node:ffi') ? 0 : 1)"]).returncode == 0:
         cases.append(("ffi-node", []))
     else:

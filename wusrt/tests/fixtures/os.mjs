@@ -31,6 +31,11 @@ if (process.argv[2] === "interfaces") {
     "loopback",
   );
 }
+const binary = userInfo({ encoding: "buffer" });
+check(
+  Buffer.isBuffer(binary.username) && binary.username.toString() === userInfo().username,
+  "userInfo buffer",
+);
 console.log(
   JSON.stringify([
     os.arch(),
@@ -51,5 +56,7 @@ console.log(
     userInfo().username,
     userInfo().shell,
     cpus().length,
+    binary.homedir.toString("base64"),
+    userInfo({ encoding: "hex" }).username,
   ]),
 );
