@@ -19,6 +19,7 @@ jit = ["boa_engine/jit"]
 boa_engine = { workspace = true, features = ["intl_bundled", "annex-b"] }
 boa_runtime = { workspace = true, features = ["process"] }
 serde_json.workspace = true
+url.workspace = true
 cow-utils.workspace = true
 rustls.workspace = true
 boa_gc.workspace = true
@@ -30,6 +31,7 @@ unicode-segmentation = "1"
 clap = { workspace = true, features = ["derive"] }
 
 oxc_allocator = "=0.158.0"
+oxc_ast = "=0.158.0"
 oxc_parser = "=0.158.0"
 oxc_span = "=0.158.0"
 oxc_semantic = "=0.158.0"
@@ -43,3 +45,6 @@ command-fds = "0.3"
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+tempfile = "3"

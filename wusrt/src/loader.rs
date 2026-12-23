@@ -1,5 +1,6 @@
+use crate::commonjs;
 use boa_engine::{
-    Context, JsNativeError, JsResult, Module, Source,
+    Context, JsNativeError, JsObject, JsResult, Module, Source, js_string,
     module::{ModuleLoader, ModuleRequest, Referrer},
 };
 use oxc_resolver::{ResolveOptions, Resolver};
@@ -12,6 +13,8 @@ use std::{
 
 pub(super) struct Loader {
     resolver: Resolver,
+    pub(super) require: Resolver,
+    entry: PathBuf,
     cache: RefCell<HashMap<PathBuf, Module>>,
 }
 
@@ -42,13 +45,28 @@ fn transform(path: &Path, source: &str) -> Result<String, String> {
 }
 
 impl Loader {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(entry: PathBuf) -> Self {
         let resolver = Resolver::new(ResolveOptions {
             condition_names: vec!["node".into(), "import".into()],
-            extensions: vec![".js".into(), ".ts".into(), ".mjs".into(), ".mts".into()],
+            extensions: vec![
+                ".js".into(),
+                ".ts".into(),
+                ".mjs".into(),
+                ".mts".into(),
+                ".cjs".into(),
+                ".json".into(),
+            ],
+            ..Default::default()
+        });
+        let require = resolver.clone_with_options(ResolveOptions {
+            condition_names: vec!["node".into(), "require".into()],
+            extensions: vec![".js".into(), ".json".into(), ".cjs".into()],
+            module_type: true,
             ..Default::default()
         });
         Self {
+            entry,
+            require,
             resolver,
             cache: RefCell::default(),
         }
@@ -61,22 +79,33 @@ impl Loader {
         let fail = |message: String| {
             JsNativeError::typ().with_message(format!("{}: {message}", path.display()))
         };
+        let builtin = |id: &str, names: &str| {
+            format!(
+                "const api=__wusrtModules.load('{id}');export default api;export const {{{names}}}=api;"
+            )
+        };
         let code = match path.to_str() {
-            Some("node:child_process") => include_str!("child_process.js").to_string(),
-            Some("node:process") => {
-                "export default globalThis.process; export const {argv,env,cwd}=globalThis.process;"
-                    .to_string()
+            Some("node:child_process") => builtin("child_process", "spawn"),
+            Some("node:module") => {
+                builtin("module", "Module,createRequire,isBuiltin,builtinModules")
             }
+            Some("node:url") => builtin("url", "fileURLToPath,pathToFileURL,URL,URLSearchParams"),
+            Some("node:process") => builtin("process", "argv,env,cwd"),
             Some("wusrt:opentui") => include_str!("opentui.js").to_string(),
             _ => {
-                let text = std::fs::read_to_string(path).map_err(|err| fail(err.to_string()))?;
-                match path.extension().and_then(|e| e.to_str()) {
-                    Some("ts" | "mts") => transform(path, &text).map_err(fail)?,
-                    Some("js" | "mjs") => text,
-                    _ => {
-                        return Err(
-                            fail("expected an ES module (.js, .mjs, .ts or .mts)".into()).into(),
-                        );
+                let text = commonjs::read(path)?;
+                if commonjs::is_commonjs(self, path, &text)? {
+                    commonjs::bridge(path, &text, path == self.entry)
+                } else {
+                    match path.extension().and_then(|e| e.to_str()) {
+                        Some("ts" | "mts") => transform(path, &text).map_err(fail)?,
+                        Some("js" | "mjs") => text,
+                        _ => {
+                            return Err(fail(
+                                "expected an ES module (.js, .mjs, .ts or .mts)".into(),
+                            )
+                            .into());
+                        }
                     }
                 }
             }
@@ -93,6 +122,26 @@ impl Loader {
 }
 
 impl ModuleLoader for Loader {
+    fn init_import_meta(self: Rc<Self>, meta: &JsObject, module: &Module, ctx: &mut Context) {
+        if let Some(path) = module.path()
+            && let Ok(url) = url::Url::from_file_path(path)
+        {
+            for (key, value) in [
+                ("url", url.to_string()),
+                ("filename", path.display().to_string()),
+                (
+                    "dirname",
+                    path.parent().unwrap_or(path).display().to_string(),
+                ),
+            ] {
+                meta.create_data_property_or_throw(js_string!(key), js_string!(value), ctx)
+                    .expect("fresh import.meta");
+            }
+            meta.create_data_property_or_throw(js_string!("main"), path == self.entry, ctx)
+                .expect("fresh import.meta");
+        }
+    }
+
     fn load_imported_module(
         self: Rc<Self>,
         referrer: Referrer,
@@ -107,12 +156,28 @@ impl ModuleLoader for Loader {
 }
 impl Loader {
     fn resolve(&self, referrer: &Referrer, request: &ModuleRequest) -> JsResult<PathBuf> {
-        if !request.attributes().is_empty() {
+        if !request.attributes().is_empty()
+            && (request.attributes().len() != 1
+                || request.get_attribute("type") != Some(&js_string!("json")))
+        {
             return Err(boa_engine::js_error!(TypeError: "import attributes are not supported"));
         }
         let spec = request.specifier().to_std_string_escaped();
         let path = match spec.as_str() {
-            "node:child_process" | "node:process" | "wusrt:opentui" => PathBuf::from(&spec),
+            "wusrt:opentui" => PathBuf::from(&spec),
+            _ if matches!(
+                spec.strip_prefix("node:").unwrap_or(&spec),
+                "process" | "module" | "child_process" | "url"
+            ) =>
+            {
+                PathBuf::from(format!(
+                    "node:{}",
+                    spec.strip_prefix("node:").unwrap_or(&spec)
+                ))
+            }
+            _ if spec.starts_with("file:") => commonjs::file_path(&spec)?
+                .canonicalize()
+                .map_err(boa_engine::JsError::from_rust)?,
             _ => {
                 let parent = referrer
                     .path()
@@ -145,6 +210,9 @@ impl Loader {
                 }
             }
         };
+        if !request.attributes().is_empty() && path.extension().is_none_or(|ext| ext != "json") {
+            return Err(boa_engine::js_error!(TypeError: "expected a JSON module"));
+        }
         Ok(path)
     }
 }

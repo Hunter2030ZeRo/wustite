@@ -42,3 +42,74 @@ fn child_stdout_and_duplex_descriptor() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[test]
+fn commonjs_package_conditions_cycles_and_esm_identity() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("공 백");
+    std::fs::create_dir_all(root.join("node_modules/dual")).unwrap();
+    for (file, text) in [
+        (
+            "node_modules/dual/package.json",
+            r#"{"name":"dual","type":"commonjs","exports":{"require":"./index.js","import":"./module.mjs"}}"#,
+        ),
+        ("node_modules/dual/index.js", "exports.mode='require';"),
+        ("node_modules/dual/module.mjs", "export default 'import';"),
+        (
+            "a.cjs",
+            "exports.before=1; exports.b=require('./b.cjs');exports.done=true;",
+        ),
+        ("b.cjs", "module.exports=require('./a.cjs').before;"),
+        ("data.json", "\u{feff}{\"value\":42}"),
+        (
+            "retry.js",
+            "if(!globalThis.seen){globalThis.seen=true;throw Error('retry')} module.exports=7;",
+        ),
+        (
+            "entry.cjs",
+            r"#!/usr/bin/env node
+          if(require.main!==module || module.id!=='.' || module.loaded || this!==exports) throw Error('main');
+          if(__filename!==process.argv[1] || __dirname!==module.path) throw Error('paths');
+          if(require('dual').mode!=='require' || module.require('./data').value!==42) throw Error('resolution');
+          const a=require('./a.cjs');
+          if(a.b!==1 || require.cache[require.resolve('./a.cjs')].exports!==a) throw Error('cycle');
+          try {require('./retry')} catch(e){ if(e.message!=='retry')throw e; }
+          if(require('./retry')!==7 || !module.children.every(m=>m.loaded)) throw Error('failed cache');
+          console.log('passed');
+        ",
+        ),
+        (
+            "entry.mjs",
+            r"
+          import Module,{createRequire,isBuiltin,builtinModules} from 'node:module';
+          import {fileURLToPath,pathToFileURL} from 'node:url';
+          import mode from 'dual';
+          import a,{done} from './a.cjs';
+          import data from './data.json';
+          const r=createRequire(import.meta.url);
+          if(!import.meta.main || fileURLToPath(import.meta.url)!==import.meta.filename || pathToFileURL(import.meta.filename).href!==import.meta.url)throw Error('metadata');
+          if(createRequire(new URL(import.meta.url))('module')!==Module || !isBuiltin('node:module') || !builtinModules.includes('module'))throw Error('module');
+          if(mode!=='import'|| r('dual').mode!=='require' || r('./a.cjs')!==a || !done || r('./data')!==data) throw Error('identity');
+          if(r.resolve('node:module')!=='node:module' || r.resolve.paths('process')!==null)throw Error('resolve');
+          for (const [name,code] of [['./missing','MODULE_NOT_FOUND'],['./entry.mjs','ERR_REQUIRE_ESM']]){
+            try {r(name);throw Error(name)}catch(e){if(e.code!==code)throw e}
+          }
+          console.log('passed');
+        ",
+        ),
+    ] {
+        std::fs::write(root.join(file), text).unwrap();
+    }
+    for entry in ["entry.cjs", "entry.mjs"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_wrt"))
+            .arg("run")
+            .arg(root.join(entry))
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success() && String::from_utf8_lossy(&out.stdout).contains("passed"),
+            "{entry}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}

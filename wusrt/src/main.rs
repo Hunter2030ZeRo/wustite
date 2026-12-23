@@ -1,4 +1,5 @@
-//! `WusRT` runs ES modules in Wustite. The host owns all terminal and process handles.
+//! `WusRT` runs JavaScript modules in Wustite. The host owns all terminal and process handles.
+mod commonjs;
 mod fetch;
 mod host;
 mod loader;
@@ -28,7 +29,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
-    #[command(about = "Run a JavaScript or TypeScript ES module with local user privileges")]
+    #[command(about = "Run a JavaScript or TypeScript module with local user privileges")]
     Run {
         /// Entry module.
         file: PathBuf,
@@ -58,7 +59,7 @@ fn run(file: &std::path::Path, arguments: Vec<String>) -> Result<(), Box<dyn std
     let file = file
         .canonicalize()
         .map_err(|err| format!("{}: {err}", file.display()))?;
-    let loader = Rc::new(Loader::new());
+    let loader = Rc::new(Loader::new(file.clone()));
     let executor = Rc::new(boa_engine::job::SimpleJobExecutor::new());
     let mut context = Context::builder()
         .job_executor(executor)
@@ -98,6 +99,7 @@ fn execute(
     let values = JsValue::from_json(&serde_json::json!(argv), ctx)?;
     ctx.register_global_property(js_string!("__argv"), values, Attribute::CONFIGURABLE)?;
     ctx.eval(Source::from_bytes(include_str!("bootstrap.js")))?;
+    commonjs::install(ctx)?;
     let module = loader.load(file, ctx)?;
     let promise = module.load_link_evaluate(ctx);
     // A rejected entry must not keep polling a renderer or orphan a child.

@@ -5838,6 +5838,7 @@ dependencies = [
  "crossterm",
  "http",
  "oxc_allocator",
+ "oxc_ast",
  "oxc_codegen",
  "oxc_parser",
  "oxc_resolver",
@@ -5847,9 +5848,11 @@ dependencies = [
  "reqwest",
  "rustls",
  "serde_json",
+ "tempfile",
  "tokio",
  "unicode-segmentation",
  "unicode-width",
+ "url",
 ]
 
 [[package]]
