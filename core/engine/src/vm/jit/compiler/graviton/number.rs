@@ -110,7 +110,8 @@ pub(in crate::vm::jit::compiler) fn compile(kernel: Kernel<'_>) -> Option<Image>
     let entries = kernel.facts.joins;
     let checks = reduce_checks(kernel, &mut ops, entries);
     let constants = hoist(kernel.width, &mut ops);
-    let folded = fold_moves(&mut ops, entries, kernel.roots);
+    let folded =
+        fold_moves(&mut ops, entries, kernel.roots) | words::dead_copies(&ops, &checks, entries);
     // Sink preparation already resolves aliases to ReadBack. When a spare
     // XMM register exists, retain the private field until a successful exit.
     let property = (kernel.width + constants.len() < N
@@ -252,7 +253,7 @@ pub(in crate::vm::jit::compiler) fn compile(kernel: Kernel<'_>) -> Option<Image>
                     w.store_element(format, r, base, &mut fail)?;
                 }
             }
-            Inst::Word(..) => words.emit(&mut w, op, &mut fail)?,
+            Inst::Word(..) => words.emit(&mut w, op, folded & (1 << i) == 0, &mut fail)?,
             Inst::Rem(d, key, n) if indices.modulo & (1 << i) != 0 => {
                 Indices::remainder(&mut w, d, key, n, &mut fail);
             }
@@ -262,7 +263,7 @@ pub(in crate::vm::jit::compiler) fn compile(kernel: Kernel<'_>) -> Option<Image>
                 w.transform(kind, d, a, b, &mut fail)?;
             }
             Inst::Math(kind, ..) if kind.is_numeric_transform() => {
-                words.emit(&mut w, op, &mut fail)?;
+                words.emit(&mut w, op, folded & (1 << i) == 0, &mut fail)?;
             }
             Inst::Math(kind, d, a, b) => {
                 let (opcode, rhs) = match kind {
@@ -431,6 +432,28 @@ mod tests {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn transient_words_preserve_frame_bits_guards_and_shift_counts() {
+        for kind in [O::ShiftLeft, O::UnsignedShiftRight, O::BitAnd, O::BitXor] {
+            for (a, b) in [(2, 0), (0, 2), (2, 2)] {
+                let ops = [
+                    STEP,
+                    END,
+                    Inst::Word(O::UnsignedShiftRight, 2, 0, 0),
+                    Inst::Set(4, 17f64.to_bits()),
+                    Inst::Math(kind, 3, a, b),
+                    Inst::Move(2, 4),
+                    Inst::Word(O::BitXor, 3, 3, -123),
+                    Inst::Math(O::ShiftLeft, 3, 3, 3),
+                    Inst::Word(O::BitAnd, 3, 3, 7),
+                    Inst::Index(5, 0, 3),
+                    Inst::Math(O::Add, 6, 6, 5),
+                ];
+                compare(&ops, &[(7, Kind::F64)], |_| {});
             }
         }
     }

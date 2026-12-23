@@ -34,13 +34,13 @@ impl Writer {
         fail: &mut Vec<usize>,
     ) -> Option<()> {
         self.truncate_word(0, src, fail);
-        self.word_immediate_eax(kind, dst, imm)
+        self.word_immediate_eax(kind, Some(dst), imm)
     }
 
     pub(in crate::vm::jit::compiler) fn word_immediate_eax(
         &mut self,
         kind: O,
-        dst: u8,
+        dst: Option<u8>,
         imm: i32,
     ) -> Option<()> {
         match kind {
@@ -64,12 +64,13 @@ impl Writer {
                         },
                         count,
                     ]);
-                } else if kind == O::UnsignedShiftRight {
+                } else if dst.is_some() && kind == O::UnsignedShiftRight {
                     self.rr(0x89, 0, 0); // clear bits 32..63 for >>> 0
                 }
             }
             _ => return None,
         }
+        let Some(dst) = dst else { return Some(()) };
         // Break the legacy conversion's dependency on the old high lane.
         self.xmm(0x66, 0x57, dst, dst);
         if kind == O::UnsignedShiftRight {
@@ -110,7 +111,7 @@ impl Writer {
             }
             _ => 0,
         };
-        self.word_registers(kind, dst, rhs)
+        self.word_registers(kind, Some(dst), rhs)
     }
 
     // EAX holds the checked left operand and receives the result. A shift
@@ -118,7 +119,7 @@ impl Writer {
     pub(in crate::vm::jit::compiler) fn word_registers(
         &mut self,
         kind: O,
-        dst: u8,
+        dst: Option<u8>,
         rhs: u8,
     ) -> Option<()> {
         match kind {
@@ -153,6 +154,7 @@ impl Writer {
             }
             _ => return None,
         }
+        let Some(dst) = dst else { return Some(()) };
         if kind == O::UnsignedShiftRight {
             // Even a zero shift must zero-extend before signed i64 conversion.
             self.rr(0x89, 0, 0);
