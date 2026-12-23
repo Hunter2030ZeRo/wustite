@@ -129,7 +129,9 @@ fn execute(
     })
     .to_js_function(ctx.realm());
     promise.catch(stop, ctx)?;
-    ctx.run_jobs()?;
+    ctx.downcast_job_executor::<boa_engine::job::SimpleJobExecutor>()
+        .expect("WusRT installs a simple job executor")
+        .run_jobs_with_idle_sleep(ctx, std::time::Duration::from_millis(8))?;
     match promise.state() {
         PromiseState::Fulfilled(_) => Ok(()),
         PromiseState::Pending => Err(

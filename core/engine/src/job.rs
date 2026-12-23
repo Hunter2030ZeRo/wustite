@@ -917,16 +917,20 @@ impl SimpleJobExecutor {
         Arc::clone(&self.stop)
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
+    fn ready_queues_empty(&self) -> bool {
         self.promise_jobs.borrow().is_empty()
             && self.async_jobs.borrow().is_empty()
             && self.generic_jobs.borrow().is_empty()
-            && self
-                .clock_jobs
-                .borrow()
-                .values()
-                .flatten()
-                .all(|job| matches!(job, ClockJob::Timeout(timer) if !timer.referenced))
+    }
+
+    fn has_live_timer(&self) -> bool {
+        self.clock_jobs.borrow().values().flatten().any(|job| {
+            !job.cancelled() && !matches!(job, ClockJob::Timeout(timer) if !timer.referenced)
+        })
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.ready_queues_empty() && !self.has_live_timer()
     }
 }
 
@@ -966,6 +970,30 @@ impl JobExecutor for SimpleJobExecutor {
     where
         Self: Sized,
     {
+        self.drain(context, time::Duration::ZERO).await
+    }
+}
+
+impl SimpleJobExecutor {
+    /// Run synchronously with a real-time clock, sleeping between timers when
+    /// no other jobs are pending. The upper bound limits cancellation latency.
+    /// Use the ordinary executor for virtual clocks and asynchronous hosts.
+    ///
+    /// # Errors
+    /// Returns the first exception raised by a job.
+    pub fn run_jobs_with_idle_sleep(
+        self: Rc<Self>,
+        context: &mut Context,
+        max_sleep: time::Duration,
+    ) -> JsResult<()> {
+        future::block_on(self.drain(&RefCell::new(context), max_sleep))
+    }
+
+    async fn drain(
+        self: Rc<Self>,
+        context: &RefCell<&mut Context>,
+        max_sleep: time::Duration,
+    ) -> JsResult<()> {
         let mut group = FutureGroup::new();
         let mut fr_group = FutureGroup::new();
         loop {
@@ -1057,6 +1085,20 @@ impl JobExecutor for SimpleJobExecutor {
                 }
             }
             context.borrow_mut().clear_kept_objects();
+            if !max_sleep.is_zero()
+                && group.is_empty()
+                && fr_group.is_empty()
+                && self.ready_queues_empty()
+                && self.finalization_registry_jobs.borrow().is_empty()
+                && !self.stop.load(Ordering::Relaxed)
+                && self.has_live_timer()
+                && let Some((&deadline, _)) = self.clock_jobs.borrow().first_key_value()
+            {
+                let delay = time::Duration::from(deadline - context.borrow().clock().now());
+                if !delay.is_zero() {
+                    std::thread::sleep(delay.min(max_sleep));
+                }
+            }
             future::yield_now().await;
         }
 
