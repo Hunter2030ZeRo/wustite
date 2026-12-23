@@ -1,4 +1,12 @@
-import { dlopen, dlsym, dlclose, DynamicLibrary, types } from "node:ffi";
+import {
+  dlopen,
+  dlsym,
+  dlclose,
+  DynamicLibrary,
+  types,
+  getRawPointer,
+  toArrayBuffer,
+} from "node:ffi";
 const def = { arguments: [types.INT_32], return: types.INT_32 };
 const { lib, functions } = dlopen("libc.so.6", { abs: def });
 const p = dlsym(lib, "abs");
@@ -15,6 +23,19 @@ const results = [
   String(strlen("✓abc")),
   typeof strlen(""),
 ];
+const data = new Uint8Array([7, 4, 8, 1]);
+const qsort = lib.getFunction("qsort", {
+  arguments: ["pointer", "uint64", "uint64", "pointer"],
+  return: "void",
+});
+const read = (p) => new Uint8Array(toArrayBuffer(p, 1))[0];
+const compare = lib.registerCallback(
+  { arguments: ["pointer", "pointer"], return: "int32" },
+  (a, b) => read(a) - read(b),
+);
+qsort(getRawPointer(data.buffer), 4n, 1n, compare);
+results.push(typeof compare, data.join());
+lib.unregisterCallback(compare);
 dlclose(lib);
 let closed = false;
 try {

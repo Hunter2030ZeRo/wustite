@@ -32,12 +32,12 @@ try {
     refreshed !== 1 ||
     image.width !== 2 ||
     image.height !== 1 ||
-    image.data.join() !== "255,0,0,255,0,255,0,255"
+    image.raw().data.join() !== "255,0,0,255,0,255,0,255"
   )
     throw Error(
       "wrong native artwork " + JSON.stringify([calls, refreshed, image.width, image.height]),
     );
-  console.log("ok OpenTerMu Artwork with OpenTUI context ABI 2 and native PNG decode");
+  console.log("ok OpenTerMu Artwork with OpenTUI native PNG decode");
 } finally {
   art.close();
 }

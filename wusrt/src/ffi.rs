@@ -1,5 +1,6 @@
 //! Synchronous C ABI for trusted scripts. A signature is an unsafe assertion
-//! made by the caller. Never run JS while a native call borrows its buffers.
+//! made by the caller. Only registered synchronous closures may reenter JS.
+mod callback;
 use boa_engine::{
     Context, JsBigInt, JsError, JsNativeError, JsResult, JsValue, NativeFunction, Source,
     js_string,
@@ -173,7 +174,8 @@ struct Symbol {
 }
 struct Handle {
     library: Library,
-    symbols: RefCell<Vec<Symbol>>,
+    symbols: RefCell<Vec<Rc<Symbol>>>,
+    callbacks: RefCell<HashMap<usize, Box<callback::Callback>>>,
 }
 #[derive(Default)]
 struct Registry {
@@ -191,6 +193,7 @@ impl Handle {
         Ok(Self {
             library,
             symbols: RefCell::default(),
+            callbacks: RefCell::default(),
         })
     }
 
@@ -238,13 +241,13 @@ impl Handle {
         };
         let mut symbols = self.symbols.borrow_mut();
         let index = symbols.len();
-        symbols.push(Symbol {
+        symbols.push(Rc::new(Symbol {
             code,
             cif,
             inputs,
             output,
             fixed,
-        });
+        }));
         Ok(index)
     }
 }
@@ -348,11 +351,15 @@ impl Symbol {
             }
             values[slot] = Slot::Ptr(bases[index].0.wrapping_add(offset).cast());
         }
+        // Keep the JS owners rooted but release RefCell guards before any
+        // callback. The trusted caller must keep borrowed stores attached and
+        // fixed in size until all native users have returned.
+        drop(pinned);
         let args = values.iter().map(Slot::arg).collect::<Vec<_>>();
         // SAFETY: slots and result types correspond to this CIF. The trusted
         // script must declare the real ABI, pass valid pointers/lengths, and
-        // ensure native code neither retains borrowed data nor reenters JS.
-        unsafe {
+        // ensure native code uses the registered same-thread callback ABI.
+        callback::scope(ctx, || unsafe {
             Ok(match self.output {
                 Kind::I8 => self.cif.call::<i8>(self.code, &args).into(),
                 Kind::U8 => self.cif.call::<u8>(self.code, &args).into(),
@@ -388,7 +395,7 @@ impl Symbol {
                 }
                 Kind::Buffer => unreachable!(),
             })
-        }
+        })
     }
 }
 
@@ -402,6 +409,38 @@ fn dispatch(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValu
     };
     let param = || rest.first().ok_or_else(|| error("missing FFI argument"));
     match string(op)?.as_str() {
+        "pointer" => {
+            let mut buffers = Vec::new();
+            let (index, offset) = buffer_index(key, &mut buffers, ctx)?;
+            let mut bytes = buffers[index]
+                .data_mut()
+                .ok_or_else(|| error("detached buffer"))?;
+            if offset > bytes.len() {
+                return Err(error("invalid offset"));
+            }
+            let p = bytes.as_mut_ptr().wrapping_add(offset);
+            Ok(JsBigInt::from(p as u64).into())
+        }
+        "copy" => {
+            let addr = narrow::<usize>(key)?;
+            let size = narrow::<usize>(param()?)?;
+            if size > isize::MAX as usize
+                || addr.checked_add(size).is_none()
+                || (addr == 0 && size != 0)
+            {
+                return Err(error("invalid native memory range"));
+            }
+            let buffer = JsArrayBuffer::new(size, ctx)?;
+            if size != 0 {
+                let mut bytes = buffer.data_mut().ok_or_else(|| error("detached buffer"))?;
+                // SAFETY: --allow-ffi requires the supplied range to be readable
+                // and initialized. The destination is a fresh JS allocation.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(addr as *const u8, bytes.as_mut_ptr(), size);
+                };
+            }
+            Ok(buffer.into())
+        }
         "open" => {
             let handle = Rc::new(Handle::open(&string(key)?)?);
             let mut registry = registry.borrow_mut();
@@ -414,10 +453,11 @@ fn dispatch(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValu
             Ok(id.into())
         }
         "close" => {
+            callback::check_release()?;
             registry.borrow_mut().handles.remove(&narrow::<u32>(key)?);
             Ok(JsValue::undefined())
         }
-        op @ ("call" | "bind" | "address") => {
+        op @ ("call" | "bind" | "address" | "register" | "unregister") => {
             let handle = registry
                 .borrow()
                 .handles
@@ -425,6 +465,22 @@ fn dispatch(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValu
                 .cloned()
                 .ok_or_else(|| error("FFI library is closed"))?;
             let value = param()?;
+            if op == "register" {
+                let def = serde_json::from_str(&string(value)?).map_err(JsError::from_rust)?;
+                let function = rest.get(1).ok_or_else(|| error("missing callback"))?;
+                let (ptr, callback) = callback::Callback::new(&def, function)?;
+                handle.callbacks.borrow_mut().insert(ptr, callback);
+                return Ok(JsBigInt::from(ptr as u64).into());
+            }
+            if op == "unregister" {
+                callback::check_release()?;
+                handle
+                    .callbacks
+                    .borrow_mut()
+                    .remove(&narrow::<usize>(value)?)
+                    .ok_or_else(|| error("unknown callback"))?;
+                return Ok(JsValue::undefined());
+            }
             if op == "address" {
                 return Ok(JsBigInt::from(handle.lookup(&string(value)?)?.0 as u64).into());
             }
@@ -433,9 +489,11 @@ fn dispatch(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValu
                     serde_json::from_str(&string(value)?).map_err(JsError::from_rust)?;
                 return Ok(handle.bind(signature)?.into());
             }
-            let symbols = handle.symbols.borrow();
-            let symbol = symbols
+            let symbol = handle
+                .symbols
+                .borrow()
                 .get(narrow::<usize>(value)?)
+                .cloned()
                 .ok_or_else(|| error("unknown FFI symbol"))?;
             symbol.invoke(&rest[1..], ctx)
         }

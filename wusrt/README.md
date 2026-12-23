@@ -123,7 +123,21 @@ try {
   and out-of-bounds accesses can corrupt memory or crash the process.
   The caller owns buffer lengths and native resource lifetimes. Never retain
   JS memory across calls or use native pointers after unloading their library.
-  Callbacks, by-value structs and reentry into JS are unsupported.
+
+`lib.registerCallback(signature, fn)` returns a BigInt function pointer.
+Only synchronous callbacks on the calling thread during an active FFI call
+are supported. Use scalar or pointer arguments, and a scalar, pointer or
+void result. A thrown exception is propagated when the native call returns.
+Unregister with `lib.unregisterCallback(pointer)` after the native library
+stops using it. Releasing callbacks or libraries inside a callback is
+rejected. Background-thread callbacks and by-value structs are unsupported.
+
+`getRawPointer(buffer)` returns the address of a live ArrayBuffer or view.
+Keep the owner alive. Do not transfer, resize or detach the backing store
+while a pointer is in use, including inside callbacks.
+`toArrayBuffer(pointer, byteLength)` copies initialized readable bytes into
+JS memory. The result is a snapshot even when passed a third argument.
+Use a Buffer argument for in-place native writes.
 
 To resolve functions later, construct a `DynamicLibrary` or use the `lib`
 returned by `dlopen`. Use `lib.getSymbol(name)` or `dlsym(lib, name)` for

@@ -64,6 +64,31 @@ for (const fixedArgs of [0, 2, 1.5])
   rejects(() => lib.lib.getFunction("invert", { args: ["bool"], fixedArgs }), "signature");
 rejects(() => lib.lib.toFunction(0n, {}), "unknown");
 rejects(() => lib.lib.getSymbol("invert\0"), "invalid");
+const d = lib.lib;
+const call = d.getFunction("call_int", { args: ["pointer", "int"], returns: "int" });
+const sig = { arguments: ["int"], return: "int" };
+const cb = d.registerCallback(sig, (x) => x + 10);
+const outer = d.registerCallback(sig, (x) => call(cb, x) * 2);
+check(call(outer, 11) === 42);
+const throwing = d.registerCallback(sig, () => {
+  throw Error("from callback");
+});
+rejects(() => call(throwing, 1), "from callback");
+const release = d.registerCallback(sig, () => d.unregisterCallback(release));
+rejects(() => call(release, 0), "during a callback");
+check(call(cb, -16) === -6);
+d.unregisterCallback(cb);
+rejects(() => d.unregisterCallback(cb), "unknown callback");
+let message;
+const log = d.registerCallback({ args: ["u8", "pointer", "u32"] }, (level, p, size) => {
+  message = level + ":" + Buffer.from(node.toArrayBuffer(p, size)).toString();
+});
+d.getFunction("call_log", { args: ["pointer"] })(log);
+check(message === "3:hi");
+const address = node.getRawPointer(packet.buffer) + BigInt(packet.byteOffset);
+check(node.getRawPointer(packet.slice(1)) === address + 1n);
+check(Buffer.from(node.toArrayBuffer(address, 3)).toString("hex") === "00f000");
+rejects(() => node.toArrayBuffer(0n, 1), "invalid native");
 lib.lib.close();
 rejects(() => wide(0, 0, 0, 0), "closed");
 rejects(() => lib.lib.getSymbol("invert"), "closed");

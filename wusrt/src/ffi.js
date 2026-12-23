@@ -31,6 +31,21 @@
     #checkOpen() {
       if (!this.#id) throw new Error("FFI library is closed");
     }
+    registerCallback(def, fn) {
+      this.#checkOpen();
+      if (typeof fn !== "function" || !def || def.threadsafe || def.fixedArgs !== undefined)
+        throw TypeError("expected a synchronous fixed-signature callback");
+      return host(
+        "register",
+        this.#id,
+        JSON.stringify([def.arguments ?? def.args ?? [], def.return ?? def.returns ?? "void"]),
+        fn,
+      );
+    }
+    unregisterCallback(ptr) {
+      this.#checkOpen();
+      return host("unregister", this.#id, ptr);
+    }
     getSymbol(name) {
       this.#checkOpen();
       if (typeof name !== "string") throw new TypeError("expected a symbol name");
@@ -104,6 +119,8 @@
   const dlclose = (lib) => lib.close();
   const dlsym = (lib, name) => lib.getSymbol(name);
   WusRT.ffi = Object.freeze({
+    getRawPointer: (value) => host("pointer", value),
+    toArrayBuffer: (ptr, length) => host("copy", ptr, length),
     dlopen,
     dlclose,
     dlsym,
