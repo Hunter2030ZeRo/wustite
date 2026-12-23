@@ -335,3 +335,30 @@ fn utility_adapters_formatting_and_console_streams() {
     assert_eq!(values[20], "v=5\ngroup\n  n: 1\n  n: 2\n");
     assert_eq!(values[21], "warning\nAssertion failed: bad\n");
 }
+
+#[test]
+fn streams_decode_split_characters_and_drain() {
+    let out = fixture("stream.mjs");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let result: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        result,
+        serde_json::json!([
+            true,
+            true,
+            "한a🎵",
+            "한a🎵",
+            "7ZWcYfCfjrU=",
+            false,
+            0,
+            [["ab", "buffer"], ["c", "buffer"], ["d", "buffer"], "end"],
+            true,
+            [1, 2, 3],
+            "fail"
+        ])
+    );
+}

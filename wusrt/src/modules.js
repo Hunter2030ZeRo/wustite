@@ -129,7 +129,7 @@
   for (const [id, api] of builtins) {
     manifest[id] =
       id === "process"
-        ? ["argv", "env", "cwd", "platform", "arch", "pid"]
+        ? ["argv", "env", "cwd", "platform", "arch", "pid", "versions"]
         : (id === "console" ? Object.getOwnPropertyNames(api) : Object.keys(api)).filter(
             (name) => !name.startsWith("_") && name !== "default",
           );

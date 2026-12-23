@@ -28,6 +28,7 @@ pub(super) fn install(
     ctx.eval(Source::from_bytes(include_str!("os.js")))?;
     ctx.eval(Source::from_bytes(include_str!("path.js")))?;
     ctx.eval(Source::from_bytes(include_str!("events.js")))?;
+    ctx.eval(Source::from_bytes(include_str!("stream.js")))?;
     ctx.eval(Source::from_bytes(include_str!("child_process.js")))?;
     crate::crypto::install(ctx)?;
     crate::fs::install(ctx)?;

@@ -9,6 +9,7 @@ pub(super) fn query(op: &str, data: &Value) -> io::Result<Value> {
             "platform":match env::consts::OS {"macos"=>"darwin","windows"=>"win32",o=>o},
             "endianness":if cfg!(target_endian="little") {"LE"}else{"BE"},
             "pid":std::process::id(),
+            "version": env!("CARGO_PKG_VERSION"),
         }),
         "parallelism" => json!(std::thread::available_parallelism()?.get()),
         "home" => json!(env::home_dir().ok_or_else(|| io::Error::other("no home directory"))?),

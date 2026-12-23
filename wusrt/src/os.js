@@ -1,6 +1,7 @@
 ((host) => {
   const query = (name, args) => host("os." + name, args);
   const info = query("host");
+  process.versions ??= Object.freeze({ wusrt: info.version });
   for (const key of ["pid", "platform", "arch"]) {
     if (process[key] === undefined)
       Object.defineProperty(process, key, { value: info[key], enumerable: true });
