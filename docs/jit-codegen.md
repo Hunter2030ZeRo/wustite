@@ -1,0 +1,102 @@
+# Native code generation and Inferno-only AOT
+
+The [three emitters](snakedance.md) consume the same structure map. SnakeDance
+keeps a one-pass emitter and tracks changed slots while writing code.
+Graviton reuses index and type proofs within the current path. Inferno
+moves invariant arithmetic ahead of counted loops and specializes dense
+callback kernels. Only an installed Inferno image can run natively during
+[AOT execution](inferno-aot.md). Code without an image interprets.
+
+## Eight explicit loops
+
+[Raw results](measurements/jit-codegen.csv) compare `0c80bda4` with
+`d42ad872`. Both include identical timing instrumentation and AOT policy.
+The following sums use the eight explicit Number loops in
+[jit_surface](../core/engine/examples/jit_surface.rs), including the short
+numeric control. Units are microseconds except for the image size.
+Each cell shows the earlier measurement followed by the new measurement.
+
+| Backend | Image bytes | Emission µs | Compilation µs | First call µs | Warm call µs |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| SnakeDance | 3517 → 2751 | 29.38 → 27.87 | 225.84 → 208.54 | 585.33 → 558.14 | 145.55 → 143.50 |
+| Graviton | 3314 → 2653 | 39.63 → 40.00 | 234.50 → 227.00 | 550.11 → 529.08 | 98.52 → 93.92 |
+| Inferno | 4962 → 4182 | 121.25 → 129.15 | 317.70 → 319.75 | 590.97 → 587.62 | 60.75 → 56.36 |
+
+SnakeDance reduced total compilation time by 7.7% and first call time by
+4.6%. Graviton improved warm execution by 4.7% with 0.9% more emission
+time. Inferno improved warm execution by 7.2% with 6.5% more emission time
+and 0.6% more total compilation time. The image size includes literal
+pools and excludes mapping padding. Compilation includes plan lowering,
+emission and executable installation. The first timed call also includes
+interpreter warmup, dispatch and execution.
+
+## Three private array kernels
+
+These medians measure the complete warm builtin call in microseconds,
+including input conversion and result publication. These kernels do not
+enter through a bytecode backedge and have no outer loop timing counters.
+They are excluded from the eight-loop sums.
+
+| Operation | SnakeDance | Graviton | Inferno |
+| --- | ---: | ---: | ---: |
+| map | 18.08 → 17.60 | 10.82 → 11.08 | 17.61 → 8.04 |
+| filter | 22.42 → 21.89 | 16.06 → 15.92 | 21.84 → 10.79 |
+| reduce | 7.72 → 7.70 | 4.88 → 5.02 | 7.62 → 4.29 |
+
+For eligible dense arrays the JIT now tries the Inferno selector first.
+It uses unaligned SSE2 loads for independent pairs, a scalar tail for odd
+lengths and an ordered accumulator for reductions. Index-dependent callbacks
+retain the checked selector. Tests cover both signed zeros, NaN, infinities,
+odd lengths, 65,536 elements, captures and conversion side effects. The
+specialized callback paths are disabled under AOT.
+
+## Inferno-only AOT
+
+The [cross-process driver](../benches/compare_aot.py) compiled, loaded and
+ran four scalar loops seven times each. All 28 runs agreed with the
+interpreter and the JIT. Each AOT run reported `[0, 0, 149997]` native
+iterations, zero runtime compilation time and zero bailouts. The remaining
+three iterations entered through bytecode at the function and batch
+boundaries. Loading each image against a different function was rejected.
+
+[Median times](measurements/jit-codegen-aot.csv) are in microseconds. File
+bytes include identity metadata and the checksum. The AOT call excludes
+offline compilation and loading. The JIT call includes warmup and compilation.
+For the moving average, adding the load time can outweigh the call-time
+saving on a single invocation.
+
+| Case | File bytes | Offline compile | Load | AOT call | JIT call |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Counter | 166 | 25.43 | 35.98 | 12.11 | 145.97 |
+| Branch | 338 | 36.37 | 41.87 | 204.12 | 287.31 |
+| Moving average | 632 | 67.17 | 52.27 | 448.60 | 482.24 |
+| Bitwise | 349 | 50.83 | 47.64 | 1127.40 | 1215.80 |
+
+## Reproduction
+
+Measurements used Linux x86-64, an Intel Core Ultra 9 185H, logical CPU 2
+and rustc 1.100.1. The [driver](../benches/compare_codegen.py) rotates
+the six version and backend combinations over 18 rounds in fresh processes.
+It checks results against the VM reference and across builds, and verifies
+the expected tier, iteration counts, emission statistics and zero bailouts
+on the eight explicit loops. Each warm sample is the median of 15 calls.
+The table sums per-case medians across processes. Small changes can reflect
+clock noise and code layout. These microbenchmarks do not estimate overall
+application throughput or automatic promotion behavior.
+
+Run the build in each checkout, saving the example under the indicated name.
+Use the checkout containing the driver for the comparison.
+
+```sh
+export CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+# 0c80bda4
+cargo build --release --locked -p boa_engine --features jit-number-bench,jit-timing --example jit_surface
+cp target/release/examples/jit_surface /tmp/tier-before
+# d42ad872
+cargo build --release --locked -p boa_engine --features jit-number-bench,jit-timing --example jit_surface
+cp target/release/examples/jit_surface /tmp/tier-after
+taskset -c 2 python3 -B benches/compare_codegen.py /tmp/tier-before /tmp/tier-after /tmp/tiers.csv
+
+cargo build --release --locked -p boa_engine --features inferno-aot --example inferno_aot
+taskset -c 2 python3 -B benches/compare_aot.py target/release/examples/inferno_aot --rounds 7
+```

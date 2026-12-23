@@ -18,6 +18,8 @@ See the [tier measurements](jit-measurements.md) for compile costs,
 automatic promotion, coverage checks and reproduction commands.
 The [JavaScript workload comparison](jit-surface.md) covers strings, dynamic
 keys, closures, dense array builtins and the cost of short batches.
+See the [code generation comparison](jit-codegen.md) for emitter time,
+image sizes and the latest array callback measurements.
 
 ## From the bytecode compiler to native code
 
@@ -224,8 +226,14 @@ precedes the fast path. The result is private until execution succeeds.
 
 A per-thread cache holds at most eight images keyed by operation and weak
 structure map identity. These kernels have no VM backedge for promotion.
-By default Graviton gets the first attempt when available. Benchmark builds
-can force each emitter. The normal VM loop counters exclude these kernels.
+Inferno first tries a [dense callback selector](../core/engine/src/vm/jit/compiler/inferno/number/batch.rs)
+when the expression is independent of the index. Map and filter use two
+SSE2 f64 lanes and one scalar tail for odd lengths. The filter converts
+comparison masks to 0.0 or 1.0 before compaction. Reduce uses a single
+accumulator in source order. The caller proves that storage is dense,
+the limit equals the input length and the output is private. When the
+selector declines, Graviton gets the first attempt if available.
+Benchmark builds can force each emitter. The normal VM loop counters exclude these kernels.
 
 Dense arrays with writable length can use direct push and pop operations.
 A loop that pushes one number onto an empty array and immediately pops it
@@ -344,8 +352,11 @@ belongs to each individual view.
 | Inferno    | [Counted loops](../core/engine/src/vm/jit/compiler/inferno.rs) and [general regions](../core/engine/src/vm/jit/compiler/inferno/integer.rs) | [Machine instructions](../core/engine/src/vm/jit/compiler/inferno/number.rs) and [reductions](../core/engine/src/vm/jit/compiler/inferno/number/reduction.rs) |
 
 **SnakeDance** emits one operation at a time and counts completed iterations
-in ECX. Number slots have fixed XMM registers. A view load fetches its base
-after checking the index.
+in ECX. Number slots have fixed XMM registers. RSI retains the first view's
+base. Other views load their base after checking the index. A write mask
+accumulated during emission limits
+the final spill to modified lanes. The shared encoder uses compact frame
+displacements and short backward jumps where possible.
 
 **Graviton** counts down in ECX and reconstructs the completed count on
 every exit, including replay. Up to six integer slots get direct register
@@ -365,7 +376,8 @@ enter the consumer. The VM still receives the result and its tag.
 For a loop starting with a single in-place `i++`, Graviton tracks direct
 copies of the index through the unconditional prefix. The first actual
 access checks the numeric index and seeds R11D. Later iterations increment
-it and recheck on signed overflow. For `i % k` with a positive constant
+it and recheck on signed overflow. For direct indexing, the full conversion
+sits outside the loop body and jumps back after a successful check. For `i % k` with a positive constant
 and up to two views, R10D can hold the wrapped index across iterations.
 The original counter still detects overflow. Each access checks its own
 view length, including writes and reads through a destination alias.
@@ -401,7 +413,8 @@ that signed zero and NaN are absent.
 
 Graviton and Inferno propagate known tags within a basic block. Numeric
 copies can use a register move, and two proven `"number"` tags let the
-compiler fold the comparison. A branch target clears that evidence.
+compiler fold the comparison. Two known code units need no further tag
+checks at comparison. A branch target clears that evidence.
 
 Inferno can also build [a local SSA graph](../core/engine/src/vm/jit/compiler/inferno/number/reduction.rs)
 for a forward loop with `i++`, a strict upper bound and up to four
@@ -411,7 +424,10 @@ graph shares loads within a view and tracks each view separately.
 The graph accepts F64, F32, signed and unsigned 8-, 16- and 32-bit
 elements and guarded numeric row projections. Latin-1 and UTF-16 loads
 produce code units for comparisons. The prelude can hoist the first code
-unit, numeric fields and constants. The loop can use the index in
+unit, numeric fields and constants. It also evaluates arithmetic trees of
+stable operands once per batch when registers are available. This applies
+to JIT and AOT images, with the original operand order preserved.
+The loop can use the index in
 arithmetic, divide in source order and branch on numeric negation (`!x`).
 Conversions from F32 and integers clear the destination register first
 to avoid inheriting an upper-lane dependency from the previous iteration.
@@ -484,6 +500,9 @@ compile a scalar loop before the first call and install it in a separate
 process. Only trusted local images from the same build are supported.
 The loader rebuilds the register mapping from the target's structure map
 and reuses the normal VM guards, poll boundaries and rollback path.
+An installed block and its dynamic callees can only execute native code
+from installed Inferno images. Uncovered code interprets. For the whole
+context, call `enable_inferno_aot_only()` before evaluating any source.
 
 ## Integer execution and fallback
 

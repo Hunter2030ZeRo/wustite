@@ -40,8 +40,9 @@ medians of the first timed calls, including any synchronous compilation.
 
 Inferno had the lowest warm time on the seven explicit loops. Graviton had
 the lowest warm time of the pinned backends on the three dense callback
-kernels and the lowest first call sum. The default callback cache tries
-Graviton first when available. Auto stayed in SnakeDance for the explicit
+kernels and the lowest first call sum. At the measured revision the callback cache tried
+Graviton first. The [later code generation comparison](jit-codegen.md)
+covers the specialized Inferno selector. Auto stayed in SnakeDance for the explicit
 loops during this short run. Builtins have their own native kernels and
 produce no VM loop iterations in the outer function. Unit tests check the
 compiled callback cache, including reuse with changed captures.
