@@ -208,8 +208,13 @@ fn workloads(mut bench: impl FnMut(&str, &str, &[&str], usize, usize)) {
 
 fn warmups(name: &str) -> usize {
     // Allow adaptive promotion while keeping the interpreter-only control short.
-    if name != "strings/concat" && std::env::args().any(|arg| arg == "--hot") {
+    if name == "strings/concat" {
+        3
+    } else if std::env::args().any(|arg| arg == "--hot") {
         768
+    } else if std::env::args().any(|arg| arg == "--mid") {
+        // Sample while medium-length loops normally reside in Graviton.
+        32
     } else {
         3
     }

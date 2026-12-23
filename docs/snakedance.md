@@ -303,12 +303,28 @@ in ECX. Number slots have fixed XMM registers. A view load fetches its base
 after checking the index.
 
 **Graviton** counts down in ECX and reconstructs the completed count on
-every exit, including replay. It ranks integer slots by static use count,
-pins up to six in registers and can update other slots directly in the
-private frame. Number loops keep the first view base in RSI and load
-invariant fields and constants into spare XMM registers. A copy immediately
-consumed by arithmetic can fold into the arithmetic instruction if no branch
-enters the consumer. Guards and output tags stay at their original positions.
+every exit, including replay. Up to six integer slots get direct register
+assignments. Larger plans rank slots by static use count and update cold
+slots in the private frame. After a signed comparison proves `a < b`,
+incrementing `a` or decrementing `b` by one cannot overflow. A write
+invalidates that slot's proof and a branch target clears all such facts.
+
+Number loops cache up to three view bases in RSI, R9 and R10. They hoist
+constants and immutable fields into spare XMM registers. When XMM13 is
+free it can carry one writable private field until a successful exit.
+A copy immediately consumed by arithmetic can fold into that operation.
+A conditional jump immediately following a comparison or logical negation
+can use the Boolean in EAX. Both optimizations require that no branch
+enter the consumer. The VM still receives the result and its tag.
+
+For a loop starting with a single in-place `i++`, Graviton tracks direct
+copies of the index through the unconditional prefix. The first actual
+access checks the numeric index and seeds R11D. Later iterations increment
+it and recheck on signed overflow. For `i % k` with a positive constant
+and up to two views, R10D can hold the wrapped index across iterations.
+The original counter still detects overflow. Each access checks its own
+view length, including writes and reads through a destination alias.
+Other accesses use the regular checked conversion.
 
 **Inferno** adds local value numbering, copy propagation and backward
 liveness analysis. Every side exit and batch boundary observes all slots.
@@ -630,8 +646,9 @@ binary callback. The store cases overwrite existing slots with deterministic
 values so every timed call has the same expected result.
 
 Use `--branches` separately for three-way and four-way decisions and
-two consecutive conditionals. Add `--hot` to any suite with the `jit`
-feature to warm up eligible workloads for 768 calls before sampling.
+two consecutive conditionals. With the `jit` feature, `--mid` warms up
+eligible workloads for 32 calls to sample medium-length runs and `--hot`
+uses 768 calls. Both options leave the adaptive policy in control.
 Check the per-tier iteration columns to see which code actually ran.
 The interpreter-only string concatenation control keeps three warmups.
 
