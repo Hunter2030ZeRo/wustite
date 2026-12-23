@@ -11,14 +11,14 @@ including the fallback control. Times below are in milliseconds.
 
 ### Individual Number backends
 
-| Tier | Compiler | Compile | Warm | Warm range across rounds |
-| --- | --- | ---: | ---: | ---: |
-| 1 | Previous SnakeDance | 0.375 | 2.962 | 2.942–2.990 |
-| 1 | Current SnakeDance | 0.414 | 2.074 | 2.045–2.157 |
-| 2 | Cranelift | 10.116 | 2.000 | 1.957–2.025 |
-| 2 | Graviton | 0.428 | 1.974 | 1.963–2.129 |
-| 3 | LLVM | 110.665 | 2.057 | 2.019–2.744 |
-| 3 | Inferno | 0.477 | 1.761 | 1.750–1.927 |
+| Tier | Compiler            | Compile |  Warm | Warm range across rounds |
+| ---- | ------------------- | ------: | ----: | -----------------------: |
+| 1    | Previous SnakeDance |   0.375 | 2.962 |              2.942–2.990 |
+| 1    | Current SnakeDance  |   0.414 | 2.074 |              2.045–2.157 |
+| 2    | Cranelift           |  10.116 | 2.000 |              1.957–2.025 |
+| 2    | Graviton            |   0.428 | 1.974 |              1.963–2.129 |
+| 3    | LLVM                | 110.665 | 2.057 |              2.019–2.744 |
+| 3    | Inferno             |   0.477 | 1.761 |              1.750–1.927 |
 
 SnakeDance spent 10.3% more time compiling and 30.0% less time in warm
 calls. Graviton cut direct compilation time by 95.8% versus Cranelift.
@@ -35,13 +35,13 @@ numeric guard. This incurs extra work and remains a fallback case.
 
 ### Automatic promotion on common loops
 
-| Highest tier | Total | Total range across rounds | Warm | Total excluding empty counter |
-| --- | ---: | ---: | ---: | ---: |
-| Current SnakeDance | 151.58 | 150.85–152.66 | 7.266 | 137.59 |
-| Cranelift | 160.02 | 159.12–161.65 | 7.280 | 140.73 |
-| Graviton | 150.69 | 149.47–151.39 | 7.164 | 136.55 |
-| LLVM | 181.80 | 180.83–184.04 | 6.271 | 161.42 |
-| Inferno | 142.86 | 141.79–143.68 | 6.425 | 136.99 |
+| Highest tier       |  Total | Total range across rounds |  Warm | Total excluding empty counter |
+| ------------------ | -----: | ------------------------: | ----: | ----------------------------: |
+| Current SnakeDance | 151.58 |             150.85–152.66 | 7.266 |                        137.59 |
+| Cranelift          | 160.02 |             159.12–161.65 | 7.280 |                        140.73 |
+| Graviton           | 150.69 |             149.47–151.39 | 7.164 |                        136.55 |
+| LLVM               | 181.80 |             180.83–184.04 | 6.271 |                        161.42 |
+| Inferno            | 142.86 |             141.79–143.68 | 6.425 |                        136.99 |
 
 The Graviton configuration reduced total time by 5.8% versus the Cranelift
 configuration. With all tiers active, total time fell 21.4% versus the old
@@ -57,13 +57,13 @@ establish a universal steady-state speedup.
 
 ### Newly supported loops
 
-| Input | Highest tier reached | Total | Total range across rounds | Warm |
-| --- | --- | ---: | ---: | ---: |
-| Short, previous engine | Interpreter | 199.44 | 199.13–449.85 | 9.461 |
-| Short, current engine | Graviton | 8.38 | 8.29–8.45 | 0.381 |
-| Long, current engine | SnakeDance | 476.65 | 473.28–651.98 | 22.556 |
-| Long, current engine | Graviton | 452.33 | 449.32–483.90 | 21.306 |
-| Long, current engine | Inferno | 418.29 | 417.08–418.94 | 18.669 |
+| Input                  | Highest tier reached |  Total | Total range across rounds |   Warm |
+| ---------------------- | -------------------- | -----: | ------------------------: | -----: |
+| Short, previous engine | Interpreter          | 199.44 |             199.13–449.85 |  9.461 |
+| Short, current engine  | Graviton             |   8.38 |                 8.29–8.45 |  0.381 |
+| Long, current engine   | SnakeDance           | 476.65 |             473.28–651.98 | 22.556 |
+| Long, current engine   | Graviton             | 452.33 |             449.32–483.90 | 21.306 |
+| Long, current engine   | Inferno              | 418.29 |             417.08–418.94 | 18.669 |
 
 The 23.8× short-loop speedup measures expanded native coverage. Inferno
 ran zero iterations in that comparison. On the long inputs Graviton
@@ -124,7 +124,7 @@ the moving average, field reads and callback all regressed.
 Graviton and Inferno still had substantially lower direct compile costs
 (0.38 and 0.43 ms versus 9.36 and 105.09 ms).
 
-The shared emitter now uses MOVAPD for copies between XMM registers.
+The shared encoder uses MOVAPD for copies between XMM registers.
 Only the low lane is live, so there is no need to preserve the upper
 lane from the previous destination. Memory loads stay scalar.
 The initial series predates the extra hot cases and the pinned

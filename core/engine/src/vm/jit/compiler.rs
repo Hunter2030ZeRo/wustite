@@ -1,16 +1,24 @@
 use super::lowering::{Frame, Plan};
-mod snakedance;
-
+#[cfg(feature = "jit-graviton")]
+mod graviton;
 #[cfg(feature = "jit-inferno")]
-pub(super) use snakedance::inferno::specializes;
+mod inferno;
+mod number;
+#[cfg(feature = "jit-graviton")]
+mod simplify;
+mod snakedance;
+mod x64;
+
 #[cfg(feature = "inferno-aot")]
-pub(super) use snakedance::{install_text, number::Plan as NumberPlan};
+pub(super) use self::{number::Plan as NumberPlan, x64::install_text};
+#[cfg(feature = "jit-inferno")]
+pub(super) use inferno::specializes;
 
 #[cfg(feature = "inferno-aot")]
 pub(super) fn integer_text(plan: &Plan) -> Option<Vec<u8>> {
-    Some(snakedance::inferno::compile(plan)?.0)
+    Some(inferno::compile(plan)?.0)
 }
-pub(super) use snakedance::number::NumberCode;
+pub(super) use number::NumberCode;
 
 /// `SysV`: a private array of i32 values, never an address into the GC heap.
 /// Returns a count with an optional side-exit tag, or -1 to discard this batch.
@@ -56,13 +64,9 @@ impl Code {
     #[cfg(feature = "jit-graviton")]
     pub(super) fn upper(plan: &Plan, tier: usize) -> Option<Self> {
         match tier {
-            1 => Some(Self::Graviton(
-                snakedance::graviton::compile(plan)?.install()?,
-            )),
+            1 => Some(Self::Graviton(graviton::compile(plan)?.install()?)),
             #[cfg(feature = "jit-inferno")]
-            2 => Some(Self::Inferno(
-                snakedance::inferno::compile(plan)?.install()?,
-            )),
+            2 => Some(Self::Inferno(inferno::compile(plan)?.install()?)),
             _ => None,
         }
     }
@@ -80,3 +84,6 @@ impl Code {
         unsafe { std::mem::transmute::<*const u8, Entry>(ptr)(frame.as_mut_ptr()) }
     }
 }
+
+#[cfg(all(test, feature = "jit-inferno"))]
+mod differential;

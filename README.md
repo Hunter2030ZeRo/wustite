@@ -58,12 +58,12 @@ If the expected savings cover compilation, SnakeDance can start while the first 
 **As the loop heats up**, the next compiler takes the validated plan, including the branch targets
 and the set of registers to write back. Each backend generates its own code without decoding the loop again.
 
-| Tier | Engine                                                             | What happens here                                                | Cargo feature on `boa_engine` |
-| ---- | ------------------------------------------------------------------ | ---------------------------------------------------------------- | ----------------------------- |
-| 0    | [Boa VM](docs/vm.md)                                               | Executes bytecode and collects loop profiles when JIT is enabled | Default                       |
-| 1    | [SnakeDance](docs/snakedance.md)                                   | Emits native code for a trace or a whole loop region             | `snakedance`                  |
-| 2    | [Graviton](core/engine/src/vm/jit/compiler/snakedance/graviton.rs) | Optimizes a stable plan using low-cost local passes              | `jit-graviton`                |
-| 3    | [Inferno](core/engine/src/vm/jit/compiler/snakedance/inferno.rs)   | Specializes hot loops from either lower tier                     | `jit` or `jit-inferno`        |
+| Tier | Engine                                                  | What happens here                                                | Cargo feature on `boa_engine` |
+| ---- | ------------------------------------------------------- | ---------------------------------------------------------------- | ----------------------------- |
+| 0    | [Boa VM](docs/vm.md)                                    | Executes bytecode and collects loop profiles when JIT is enabled | Default                       |
+| 1    | [SnakeDance](docs/snakedance.md)                        | Emits native code for a trace or a whole loop region             | `snakedance`                  |
+| 2    | [Graviton](core/engine/src/vm/jit/compiler/graviton.rs) | Folds local operations into a countdown loop                     | `jit-graviton`                |
+| 3    | [Inferno](core/engine/src/vm/jit/compiler/inferno.rs)   | Selects register operations and specializes hot loops            | `jit` or `jit-inferno`        |
 
 Selecting a native tier also enables all lower tiers. Promotion happens at the next eligible entry.
 Graviton balances compilation cost and generated code quality with local optimizations.

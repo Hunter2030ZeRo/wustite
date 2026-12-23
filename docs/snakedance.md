@@ -285,19 +285,30 @@ a successful return.
 
 ## Optimizing tiers
 
-SnakeDance emits directly from a validated plan. Each promotion starts
-from that same plan. The three backends share the x86-64 encoder,
-the batch limit and the VM commit protocol.
+Each tier takes the same validated plan. The shared [x86-64 encoder](../core/engine/src/vm/jit/compiler/x64.rs)
+handles instruction bytes, relocations and executable mappings. Common helpers
+implement the frame contract, tag tests, numeric conversions and checked view
+access. The two optimizing tiers also share local constant folding and tag
+proofs. Each backend owns instruction selection, loop layout and exit code.
+A failed compilation returns control to the promotion policy.
 
-**Graviton** keeps compilation synchronous and bounded. It folds checked
-integer constants and selects immediate arithmetic. A constant overflow
-retains the trapping operation. Small plans get one register per slot.
-Under pressure the allocator colors the interference graph. In Number
-loops Graviton loads literals and field snapshots into spare XMM registers
-before the loop. It copies the value at the original definition so a
-zero-trip exit or an untaken arm cannot overwrite a VM register. It skips
-a tag check only while an earlier check or definition proves that slot
-numeric. A join discards this proof.
+| Tier       | Integer selector                                                                                                                            | Number selector                                                                                                                                               |
+| ---------- | ------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| SnakeDance | [Linear scan or recoloring](../core/engine/src/vm/jit/compiler/snakedance.rs)                                                               | [Direct SSE2 emission](../core/engine/src/vm/jit/compiler/snakedance/number.rs)                                                                               |
+| Graviton   | [Slot cache](../core/engine/src/vm/jit/compiler/graviton.rs)                                                                                | [Two-address selection](../core/engine/src/vm/jit/compiler/graviton/number.rs)                                                                                |
+| Inferno    | [Counted loops](../core/engine/src/vm/jit/compiler/inferno.rs) and [general regions](../core/engine/src/vm/jit/compiler/inferno/integer.rs) | [Machine instructions](../core/engine/src/vm/jit/compiler/inferno/number.rs) and [reductions](../core/engine/src/vm/jit/compiler/inferno/number/reduction.rs) |
+
+**SnakeDance** emits one operation at a time and counts completed iterations
+in ECX. Number slots have fixed XMM registers. A view load fetches its base
+after checking the index.
+
+**Graviton** counts down in ECX and reconstructs the completed count on
+every exit, including replay. It ranks integer slots by static use count,
+pins up to six in registers and can update other slots directly in the
+private frame. Number loops keep the first view base in RSI and load
+invariant fields and constants into spare XMM registers. A copy immediately
+consumed by arithmetic can fold into the arithmetic instruction if no branch
+enters the consumer. Guards and output tags stay at their original positions.
 
 **Inferno** adds local value numbering, copy propagation and backward
 liveness analysis. Every side exit and batch boundary observes all slots.
@@ -308,9 +319,17 @@ It uses an unsigned distance after a signed comparison, handles up to
 four iterations per group and emits a scalar tail. An empty body advances
 the counter directly. When the update precedes the test, the update
 after iteration 65,536 belongs to the next batch. Other integer plans
-use the general control-flow emitter.
+use a second register bank for up to sixteen cold integers under pressure.
+Short general regions (up to sixteen operations) execute two copies per
+poll check. Each copy retains its own branch targets, overflow checks,
+iteration count and side exits.
 
-For Number loops Inferno reuses identical arithmetic without changing the
+For Number loops Inferno selects a sequence of machine operations before
+encoding them. It tracks XMM aliases separately from VM tags and delays
+copies until a register is overwritten or control flow merges. It restores
+canonical registers at branches and backedges. RIP-relative constants
+preserve exact bits and leave the index register available. Only written
+slots need to be saved. The selector reuses identical arithmetic without changing the
 order of operands. It keeps view addresses in volatile registers for one
 batch and can reuse an exact index across loads. In the general kernel each load
 still checks the length of its own view. Narrow integer and Uint32 loads clobber the converted index.
@@ -323,7 +342,7 @@ Graviton and Inferno propagate known tags within a basic block. Numeric
 copies can use a register move, and two proven `"number"` tags let the
 compiler fold the comparison. A branch target clears that evidence.
 
-Inferno can also build [a local SSA graph](../core/engine/src/vm/jit/compiler/snakedance/number/optimize/reduction.rs)
+Inferno can also build [a local SSA graph](../core/engine/src/vm/jit/compiler/inferno/number/reduction.rs)
 for a pure forward loop with `i++`, a strict upper bound, up to four
 read-only views and at most one data-dependent branch. An in-place
 increment and a copy/increment/copy sequence are both supported. The
@@ -349,8 +368,7 @@ comparisons for measurements.
 
 ### Code generation and AOT use
 
-The integer compiler and the [Number compiler](../core/engine/src/vm/jit/compiler/snakedance/number/optimize.rs)
-produce an internal `Image` containing position-independent SysV x86-64
+Each [integer](../core/engine/src/vm/jit/compiler.rs) and [Number](../core/engine/src/vm/jit/compiler/number.rs) backend produces an internal `Image` containing position-independent SysV x86-64
 text with entry offset zero. All local branches are resolved before
 `Image::install` copies the bytes into a writable mapping and changes it
 to executable. The Number compiler receives a kernel description with
@@ -433,7 +451,7 @@ by destination. A single direct promotion gives `[0, 1]` and increments
 retain their selected backends.
 
 Adaptive Number promotion from Graviton to Inferno can measure a
-[short trial](../core/engine/src/vm/jit/compiler/snakedance/number/trial.rs).
+[short trial](../core/engine/src/vm/jit/compiler/number/trial.rs).
 When promotion becomes due with an average batch length of at least
 1,024, it collects five Graviton batches, retains that image and times
 five Inferno batches. Samples cover the native batch including its frame

@@ -1,64 +1,17 @@
-//! Direct x86-64 `SysV` emitter. Spills live in private scratch, never on the VM stack.
+//! Direct x86-64 `SysV` emitter. Spills live in private scratch.
 mod allocate;
-#[cfg(feature = "jit-graviton")]
-pub(super) mod graviton;
-#[cfg(feature = "jit-inferno")]
-pub(super) mod inferno;
 pub(super) mod number;
-use super::super::lowering::{LIMIT, MAX_OPS, Op, Plan, SIDE_UNIT, SLOTS, Target};
+use super::{
+    super::lowering::{LIMIT, MAX_OPS, Op, Plan, SIDE_UNIT, SLOTS, Target},
+    x64::{Image, Writer},
+};
 use allocate::Allocation;
-use memmap2::{Mmap, MmapMut};
-
+use memmap2::Mmap;
 // RDI = scratch base, ECX = iteration count, EAX = temporary/result.
 // No stack use, callee-saved registers, runtime calls or absolute addresses.
-const _: () = assert!((SLOTS - 1) * 4 <= i8::MAX as usize);
 const R: [u8; 6] = [2, 6, 8, 9, 10, 11];
 
-/// Complete position-independent `SysV` function. Entry is at byte zero.
-/// Producing an image requires neither executable memory nor a live VM.
-pub(super) struct Image(pub(super) Vec<u8>);
-
-impl Image {
-    pub(super) fn install(&self) -> Option<Mmap> {
-        install_text(&self.0)
-    }
-}
-
-pub(in crate::vm::jit) fn install_text(text: &[u8]) -> Option<Mmap> {
-    let mut page = MmapMut::map_anon(text.len()).ok()?;
-    page.copy_from_slice(text);
-    page.make_exec().ok()
-}
-
-#[derive(Default)]
-struct Writer(Vec<u8>);
-
 impl Writer {
-    fn rex(&mut self, reg: u8, rm: u8) {
-        let prefix = 0x40 | ((reg >> 3) << 2) | (rm >> 3);
-        if prefix != 0x40 {
-            self.0.push(prefix);
-        }
-    }
-
-    fn rr(&mut self, opcode: u8, dst: u8, src: u8) {
-        self.rex(src, dst);
-        self.0.extend([opcode, 0xc0 | ((src & 7) << 3) | (dst & 7)]);
-    }
-
-    fn mov(&mut self, dst: u8, src: u8) {
-        if dst != src {
-            self.rr(0x89, dst, src);
-        }
-    }
-
-    // [rdi + disp8] addresses a slot in the transaction-local scratch frame.
-    fn mem(&mut self, opcode: u8, r: u8, slot: usize) {
-        self.rex(r, 7);
-        self.0
-            .extend([opcode, 0x47 | ((r & 7) << 3), (slot * 4) as u8]);
-    }
-
     fn load(&mut self, a: &Allocation, dst: u8, s: usize) {
         match a.regs[s] {
             Some(r) => self.mov(dst, r),
@@ -135,24 +88,7 @@ impl Writer {
             Op::Jump(_) | Op::Branch { .. } => unreachable!(),
         }
     }
-
-    fn jcc(&mut self, condition: u8) -> usize {
-        self.0.extend([0x0f, condition, 0, 0, 0, 0]);
-        self.0.len() - 4
-    }
-
-    fn jump(&mut self) -> usize {
-        self.0.extend([0xe9, 0, 0, 0, 0]);
-        self.0.len() - 4
-    }
-
-    fn bind(&mut self, at: usize, target: usize) {
-        // At most 64 ops, each under 32 bytes, so rel32 always fits.
-        let disp = target as i32 - (at as i32 + 4);
-        self.0[at..at + 4].copy_from_slice(&disp.to_le_bytes());
-    }
 }
-
 pub(super) fn compile(plan: &Plan) -> Option<(Mmap, u16)> {
     emit(plan, &allocate::linear(plan))
 }
@@ -233,7 +169,7 @@ fn generate(plan: &Plan, a: &Allocation) -> Option<Image> {
         let resume = w.jump();
         w.bind(resume, commit);
     }
-    Some(w.finish(traps))
+    Some(w.trapping_image(traps))
 }
 
 impl Writer {
@@ -258,14 +194,6 @@ impl Writer {
             }
         }
         self.0.extend([0x89, 0xc8, 0xc3]); // mov eax,ecx; ret
-    }
-
-    fn finish(mut self, traps: Vec<usize>) -> Image {
-        for trap in traps {
-            self.bind(trap, self.0.len());
-        }
-        self.0.extend([0xb8, 0xff, 0xff, 0xff, 0xff, 0xc3]); // return -1
-        Image(self.0)
     }
 }
 
