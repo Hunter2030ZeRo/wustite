@@ -16,6 +16,8 @@ and Inferno respectively. All three tiers use the built-in encoder.
 No system compiler library is needed.
 See the [tier measurements](jit-measurements.md) for compile costs,
 automatic promotion, coverage checks and reproduction commands.
+The [JavaScript workload comparison](jit-surface.md) covers strings, dynamic
+keys, closures, dense array builtins and the cost of short batches.
 
 ## From the bytecode compiler to native code
 
@@ -88,7 +90,13 @@ views. See the [simple-statistics workload](jit-library.md) for examples.
   single code units, including fused conditional branches. Examples include
   `s[i] === '가'` and `'a' <= s[i]`. Longer literals stay interpreted. A tag
   keeps such strings distinct from numbers, including lone surrogates.
-  Primitive string concatenation uses the VM fast path. A global declarative lookup can
+  The same checks apply to `charAt(i)` and `substring(i, i + 1)`.
+  `charCodeAt(i)` loads an unsigned code unit as a Number. These methods
+  require the original intrinsic and an in-bounds integer index.
+  `s[i].concat('a', 'b').length` can elide the intermediate string for
+  one to three single-unit literal arguments. The VM register is restored
+  at a poll. General primitive string concatenation uses the VM fast path.
+  A global declarative lookup can
   be elided only if the register already holds the same value and the
   current environment rules out dynamic lookup.
 - Dense i32 and f64 arrays and private, attached Float32Array, Float64Array,
@@ -181,8 +189,11 @@ global binding. A plain function must pass the structure map checks and
 fit 32 callee instructions, 24 callee registers and the existing expanded
 region limits. The planner substitutes argument values and allocates private
 temporaries within the 14 available slots. Only VM registers are committed.
-Class constructors, generators, async functions, handlers, captured variable
-reads in the callee, nested calls and unsupported side effects stay interpreted.
+A leaf can read numeric captures from a declarative environment. The guard
+reloads them from the actual function each batch, so closures with the same
+code can have different values. Captures share eight fields with projections.
+Class constructors, generators, async functions, handlers, nested calls,
+dynamic environments and unsupported side effects stay interpreted.
 Each batch checks call limits, target code identity and any required data
 properties again. `LoopStats.inlined_calls` counts static expanded sites.
 
@@ -191,13 +202,36 @@ site and rotates victims when full. Hits verify the live shape and any
 prototype shape. A megamorphic phase can therefore cool down again.
 
 For row projections, a 16-entry cache maps shared shapes to own numeric
-data slots within one scan. Adjacent projections from the same root are
+data slots or inherited numeric values within one scan. For `o[k]` or
+`rows[i][k]`, a loop-invariant primitive string key is resolved anew at
+each entry. Adjacent projections from the same root are
 processed in pairs. The scan borrows each row once and looks up both slot
 indices together. A miss performs shape lookup. Unique shapes
-bypass insertion. Missing own properties use the guarded prototype walk.
+bypass insertion. A miss on the receiver uses the guarded prototype walk.
 Accessors and proxies cause fallback without invoking JavaScript in the scan.
 Separate temporary vectors still hold the projected columns. The cache
 expires before native execution and no shape address survives the batch.
+
+### Dense array builtins
+
+For 128 to 65,536 dense numbers, `map`, `filter` and `reduce` can lower a
+straight-line callback using the same structure map analysis and Number
+emitters. The callback may use numeric arguments, the index, numeric
+captures and arithmetic. A filter may end in a comparison. Reduction
+requires a numeric initial value and preserves the original order. Holes,
+effects and nonnumeric inputs take the standard path. Species creation
+precedes the fast path. The result is private until execution succeeds.
+
+A per-thread cache holds at most eight images keyed by operation and weak
+structure map identity. These kernels have no VM backedge for promotion.
+By default Graviton gets the first attempt when available. Benchmark builds
+can force each emitter. The normal VM loop counters exclude these kernels.
+
+Dense arrays with writable length can use direct push and pop operations.
+A loop that pushes one number onto an empty array and immediately pops it
+can forward the number. The guard checks the actual methods, array layout,
+extensibility and prototype chain. Both operations must be unconditional
+and the intermediate array state must be unobservable.
 
 ## Trace and region selection
 
@@ -505,6 +539,14 @@ the next eligible entry, subject to the highest tier built into the engine.
    262,144 and `floor(1,048,576 / weight)`, or 131,072 after two full batches.
    At tier 2, use 262,144 for shortcut candidates that reached Graviton
    through shorter calls, otherwise `floor(16,777,216 / weight)`.
+
+Adaptive Number promotion from Graviton also checks setup cost. Count four
+units per record view, two for a guarded call or math or string intrinsic,
+and one per binding. With nonzero cost the moving average must reach
+`clamp(128 × cost / max(1, arithmetic operations), 64, 1024)`. This estimate
+is checked again on later entries. A longer batch can unlock Inferno and
+the direct SnakeDance shortcut remains available. The [short batch
+experiment](jit-surface.md) shows where the heuristic can lose time.
 
 A type or array guard failure or a trace side exit before 128 iterations
 clears adaptive history. Long partial batches count toward ordinary promotion
