@@ -26,12 +26,13 @@ struct Cached {
     owner: Weak<Maps>,
     op: ArrayOp,
     executable: Executable,
+    captures: Vec<u32>,
 }
 thread_local! {
     static CACHE:RefCell<Vec<Cached>>=const {RefCell::new(Vec::new())};
 }
 
-fn lower(input: Input<'_>, op: ArrayOp) -> Option<Plan> {
+fn lower(input: Input<'_>, op: ArrayOp, captures: &mut Vec<u32>) -> Option<Plan> {
     let (body, result) = input.leaf_expression()?;
     // r0 = index, r1 = bound, r2 = element, r3 = accumulator.
     let mut ops = vec![
@@ -53,6 +54,18 @@ fn lower(input: Input<'_>, op: ArrayOp) -> Option<Plan> {
                     V::Argument(1) if op == ArrayOp::Reduce => 2,
                     V::Argument(1) => 0,
                     V::Argument(2) if op == ArrayOp::Reduce => 0,
+                    V::Binding(index) => {
+                        // Slot zero is the loop bound. Store binding indices
+                        // only and refresh their values even on cache hits.
+                        let field = 1 + captures.len();
+                        if field >= super::FIELDS {
+                            return None;
+                        }
+                        captures.push(index);
+                        ops.push(Inst::Field(dst, field as u8));
+                        width += 1;
+                        dst
+                    }
                     V::Move(s) => values[s.register as usize]?,
                     V::Integer(_) | V::NumberBits(_) => {
                         let bits = match def.origin {
@@ -123,7 +136,7 @@ fn lower(input: Input<'_>, op: ArrayOp) -> Option<Plan> {
     })
 }
 
-fn compile(fun: &OrdinaryFunction, op: ArrayOp) -> Option<Executable> {
+fn compile(fun: &OrdinaryFunction, op: ArrayOp, captures: &mut Vec<u32>) -> Option<Executable> {
     let code = fun.codeblock();
     let local;
     let input = if code.structure_map.full().is_some() {
@@ -135,7 +148,7 @@ fn compile(fun: &OrdinaryFunction, op: ArrayOp) -> Option<Executable> {
     if input.instructions.len() > 32 {
         return None;
     }
-    let plan = lower(input, op)?;
+    let plan = lower(input, op, captures)?;
     #[cfg(feature = "jit-number-bench")]
     {
         Executable::pinned(&plan)
@@ -239,7 +252,8 @@ pub(crate) fn batch(
         let index = if let Some(i) = found {
             i
         } else {
-            let executable = compile(&fun, op)?;
+            let mut captures = Vec::new();
+            let executable = compile(&fun, op, &mut captures)?;
             if cache.len() == 8 {
                 cache.remove(0);
             }
@@ -247,12 +261,17 @@ pub(crate) fn batch(
                 owner,
                 op,
                 executable,
+                captures,
             });
             cache.len() - 1
         };
+        let entry = &cache[index];
+        for (&binding, field) in entry.captures.iter().zip(&mut frame.fields[1..]) {
+            *field = super::inline::capture(&fun, binding)?;
+        }
         // SAFETY: The only reads use a bounded live f64 slice. The only
         // writable view is disjoint private output, kept alive until return.
-        let n = unsafe { cache[index].executable.invoke(&mut frame) };
+        let n = unsafe { entry.executable.invoke(&mut frame) };
         (n == len as i32).then_some(())
     })?;
     match op {
@@ -304,4 +323,40 @@ fn array_batches_use_compiled_callbacks_and_preserve_fallbacks() {
             .unwrap()
             .is_nan()
     );
+}
+
+#[cfg(all(test, not(feature = "fuzz")))]
+#[test]
+fn cached_array_callbacks_reload_captures_and_replay_conversions() {
+    use crate::Source;
+    let ctx = &mut Context::default();
+    let mut eval = |s: &str| {
+        ctx.eval(Source::from_bytes(s))
+            .unwrap()
+            .as_number()
+            .unwrap()
+    };
+    CACHE.with(|cache| cache.borrow_mut().clear());
+    assert_eq!(
+        eval(
+            "let a=Array(256).fill(4); function make(k){return [x=>x*k,x=>x>k,(n,x)=>n+x*k,v=>k=v]} let [mul,keep,sum,set]=make(3);a.map(mul)[200]"
+        ),
+        12.
+    );
+    assert_eq!(eval("a.filter(keep).length"), 256.);
+    assert_eq!(eval("a.reduce(sum,1)"), 3073.);
+    CACHE.with(|cache| {
+        let cache = cache.borrow();
+        assert_eq!(cache.len(), 3);
+        assert!(cache.iter().all(|e| e.captures.len() == 1));
+    });
+    assert_eq!(eval("a.map(make(2)[0])[200]"), 8.);
+    assert_eq!(eval("set(5);a.map(mul)[200]"), 20.);
+    assert_eq!(eval("a.filter(keep).length"), 0.);
+    assert_eq!(eval("a.reduce(sum,1)"), 5121.);
+    assert_eq!(
+        eval("let hits=0; set({valueOf(){hits++;return 2}});a.map(mul)[200]"),
+        8.
+    );
+    assert_eq!(eval("hits"), 256.);
 }
