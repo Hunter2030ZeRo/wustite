@@ -5,7 +5,7 @@ use boa_engine::{
 };
 use oxc_resolver::{ResolveOptions, Resolver};
 use std::{
-    cell::RefCell,
+    cell::{OnceCell, RefCell},
     collections::HashMap,
     path::{Path, PathBuf},
     rc::Rc,
@@ -15,6 +15,7 @@ pub(super) struct Loader {
     resolver: Resolver,
     pub(super) require: Resolver,
     entry: PathBuf,
+    builtins: OnceCell<HashMap<String, String>>,
     cache: RefCell<HashMap<PathBuf, Module>>,
 }
 
@@ -66,10 +67,45 @@ impl Loader {
         });
         Self {
             entry,
+            builtins: OnceCell::new(),
             require,
             resolver,
             cache: RefCell::default(),
         }
+    }
+
+    // Derive ES named exports from the CommonJS registry before user code
+    // runs. Bare and node: spellings resolve to the same cache key.
+    pub(super) fn install_builtins(&self, ctx: &mut Context) -> JsResult<()> {
+        let manifest = commonjs::install(ctx)?;
+        let mut sources = HashMap::new();
+        for (id, names) in manifest {
+            let key = if id.contains(':') {
+                id.clone()
+            } else {
+                format!("node:{id}")
+            };
+            let names = names.join(",");
+            let source = format!(
+                "const api=__wusrtModules.load('{id}');\nexport default api;\nexport const {{{names}}}=api;"
+            );
+            sources.insert(key, source);
+        }
+        self.builtins
+            .set(sources)
+            .expect("builtins initialized once");
+        Ok(())
+    }
+
+    fn builtin(&self, spec: &str) -> Option<&str> {
+        let map = self.builtins.get()?;
+        if spec.contains(':') {
+            map.get_key_value(spec)
+        } else {
+            map.get_key_value(&format!("node:{spec}"))
+                .filter(|(key, _)| key.as_str() != "node:ffi")
+        }
+        .map(|(key, _)| key.as_str())
     }
 
     pub(super) fn load(&self, path: &Path, ctx: &mut Context) -> JsResult<Module> {
@@ -79,35 +115,20 @@ impl Loader {
         let fail = |message: String| {
             JsNativeError::typ().with_message(format!("{}: {message}", path.display()))
         };
-        let builtin = |id: &str, names: &str| {
-            format!(
-                "const api=__wusrtModules.load('{id}');export default api;export const {{{names}}}=api;"
-            )
-        };
-        let code = match path.to_str() {
-            Some("node:ffi" | "bun:ffi" | "wusrt:ffi") => {
-                builtin("node:ffi", "dlopen,FFIType,suffix,enabled")
-            }
-            Some("node:child_process") => builtin("child_process", "spawn"),
-            Some("node:module") => {
-                builtin("module", "Module,createRequire,isBuiltin,builtinModules")
-            }
-            Some("node:url") => builtin("url", "fileURLToPath,pathToFileURL,URL,URLSearchParams"),
-            Some("node:process") => builtin("process", "argv,env,cwd"),
-            _ => {
-                let text = commonjs::read(path)?;
-                if commonjs::is_commonjs(self, path, &text)? {
-                    commonjs::bridge(path, &text, path == self.entry)
-                } else {
-                    match path.extension().and_then(|e| e.to_str()) {
-                        Some("ts" | "mts") => transform(path, &text).map_err(fail)?,
-                        Some("js" | "mjs") => text,
-                        _ => {
-                            return Err(fail(
-                                "expected an ES module (.js, .mjs, .ts or .mts)".into(),
-                            )
-                            .into());
-                        }
+        let code = if let Some(source) = path.to_str().and_then(|id| self.builtins.get()?.get(id)) {
+            source.clone()
+        } else {
+            let text = commonjs::read(path)?;
+            if commonjs::is_commonjs(self, path, &text)? {
+                commonjs::bridge(path, &text, path == self.entry)
+            } else {
+                match path.extension().and_then(|e| e.to_str()) {
+                    Some("ts" | "mts") => transform(path, &text).map_err(fail)?,
+                    Some("js" | "mjs") => text,
+                    _ => {
+                        return Err(
+                            fail("expected an ES module (.js, .mjs, .ts or .mts)".into()).into(),
+                        );
                     }
                 }
             }
@@ -166,17 +187,7 @@ impl Loader {
         }
         let spec = request.specifier().to_std_string_escaped();
         let path = match spec.as_str() {
-            "node:ffi" | "bun:ffi" | "wusrt:ffi" => PathBuf::from(&spec),
-            _ if matches!(
-                spec.strip_prefix("node:").unwrap_or(&spec),
-                "process" | "module" | "child_process" | "url"
-            ) =>
-            {
-                PathBuf::from(format!(
-                    "node:{}",
-                    spec.strip_prefix("node:").unwrap_or(&spec)
-                ))
-            }
+            _ if let Some(key) = self.builtin(&spec) => PathBuf::from(key),
             _ if spec.starts_with("file:") => commonjs::file_path(&spec)?
                 .canonicalize()
                 .map_err(boa_engine::JsError::from_rust)?,

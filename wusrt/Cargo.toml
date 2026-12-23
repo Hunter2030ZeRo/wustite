@@ -40,6 +40,9 @@ oxc_transformer = "=0.158.0"
 oxc_codegen = "=0.158.0"
 oxc_resolver = "11"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+nix = { version = "0.32", features = ["net", "user"] }
+
 [target.'cfg(unix)'.dependencies]
 command-fds = "0.3"
 

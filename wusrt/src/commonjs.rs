@@ -13,15 +13,20 @@ use std::{
 };
 use url::Url;
 
-pub(super) fn install(ctx: &mut Context) -> JsResult<()> {
+pub(super) fn install(
+    ctx: &mut Context,
+) -> JsResult<std::collections::HashMap<String, Vec<String>>> {
     ctx.register_global_builtin_callable(
         js_string!("__wusrtModule"),
         3,
         NativeFunction::from_fn_ptr(call),
     )?;
     ctx.eval(Source::from_bytes(include_str!("child_process.js")))?;
-    ctx.eval(Source::from_bytes(include_str!("modules.js")))?;
-    Ok(())
+    ctx.eval(Source::from_bytes("globalThis.__builtins = new Map()"))?;
+    ctx.eval(Source::from_bytes(include_str!("os.js")))?;
+    let manifest = ctx.eval(Source::from_bytes(include_str!("modules.js")))?;
+    serde_json::from_str(&manifest.to_string(ctx)?.to_std_string_escaped())
+        .map_err(JsError::from_rust)
 }
 
 fn fail(msg: impl Into<String>) -> JsError {

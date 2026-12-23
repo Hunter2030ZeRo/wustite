@@ -40,6 +40,7 @@ pub(super) fn call(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult
 impl Host {
     fn dispatch(&self, op: &str, data: &Value) -> io::Result<Value> {
         match op {
+            op if op.starts_with("os.") => crate::os::query(&op[3..], data),
             "poll" => {
                 std::thread::sleep(Duration::from_millis(16));
                 self.processes.borrow_mut().events().map(Value::Array)

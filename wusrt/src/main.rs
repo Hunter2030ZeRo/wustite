@@ -4,6 +4,7 @@ mod fetch;
 mod ffi;
 mod host;
 mod loader;
+mod os;
 mod process;
 
 use boa_engine::{
@@ -112,7 +113,7 @@ fn execute(
     ctx.register_global_property(js_string!("__argv"), values, Attribute::CONFIGURABLE)?;
     ctx.eval(Source::from_bytes(include_str!("bootstrap.js")))?;
     ffi::install(ctx, allow_ffi)?;
-    commonjs::install(ctx)?;
+    loader.install_builtins(ctx)?;
     let module = loader.load(file, ctx)?;
     let promise = module.load_link_evaluate(ctx);
     // A rejected entry must not keep polling child processes.

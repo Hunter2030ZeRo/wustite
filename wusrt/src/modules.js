@@ -2,13 +2,14 @@
 // so cycles observe partial exports, and discard a failed initialization.
 ((host, spawn) => {
   const cache = Object.create(null);
-  const builtins = new Map();
+  const builtins = globalThis.__builtins;
+  delete globalThis.__builtins;
   let main;
   const fileURLToPath = (value) => host("path", String(value));
   const pathToFileURL = (path) => new URL(host("url", path));
   const dirname = (file) => host("dirname", file);
   const builtin = (name) =>
-    builtins.get(name) ?? builtins.get(name.startsWith("node:") ? name.slice(5) : name);
+    builtins.get(name) ?? (/^node:[^:]+$/.test(name) ? builtins.get(name.slice(5)) : undefined);
   const isBuiltin = (name) => typeof name === "string" && builtin(name) !== undefined;
 
   function resolve(name, parent, options) {
@@ -123,5 +124,13 @@
     _resolveFilename: resolve,
   });
   Object.defineProperty(globalThis, "__wusrtModules", { value: Object.freeze({ load }) });
+  delete globalThis.__wusrtSpawn;
+  const manifest = Object.create(null);
+  for (const [id, api] of builtins) {
+    manifest[id] =
+      id === "process"
+        ? ["argv", "env", "cwd", "platform", "arch", "pid"]
+        : Object.keys(api).filter((name) => !name.startsWith("_") && name !== "default");
+  }
+  return JSON.stringify(manifest);
 })(__wusrtModule, __wusrtSpawn);
-delete globalThis.__wusrtSpawn;

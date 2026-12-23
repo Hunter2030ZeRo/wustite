@@ -200,3 +200,14 @@ fn unsupported_builtin_identifies_the_importer() {
     );
     assert!(error.contains("unknown.mjs"), "{error}");
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn os_builtin_shares_live_host_queries() {
+    let out = fixture("os.mjs");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
