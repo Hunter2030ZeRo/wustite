@@ -71,7 +71,7 @@ fn run(
     let file = file
         .canonicalize()
         .map_err(|err| format!("{}: {err}", file.display()))?;
-    let loader = Rc::new(Loader::new(file.clone()));
+    let loader = Rc::new(Loader::new(file.clone(), allow_ffi));
     let executor = Rc::new(boa_engine::job::SimpleJobExecutor::new());
     let mut context = Context::builder()
         .job_executor(executor)

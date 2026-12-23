@@ -1,12 +1,14 @@
-// Opt-in, text-only implementation of the OpenTUI calls used by OpenTerMu.
-// No shared libraries or foreign pointers are exposed to scripts.
+// Text renderer for OpenTerMu. The optional native decoder copies RGBA
+// pixels into a fresh JS buffer before releasing the image and context.
+let decodeImage;
 export const RGBA = { fromHex: (hex) => parseInt(hex.slice(1), 16) };
 export const resolveImageRenderProtocol = () => "text";
 export class NativeImage {
   static fromRgba(data, width, height) {
     return Object.assign(new NativeImage(), { data, width, height });
   }
-  static decode() {
+  static decode(bytes) {
+    if (decodeImage) return decodeImage(bytes);
     throw new Error("compressed image decoding unavailable");
   }
   dispose() {

@@ -16,13 +16,13 @@ from pathlib import Path
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 
 
-def check(binary, project, search=False):
+def check(binary, project, search=False, ffi=False):
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 28, 100, 0, 0))
     initial = termios.tcgetattr(slave)
     entry = [FIXTURES / "search.js", project / "src/index.ts"] if search else ["src/index.ts"]
     proc = subprocess.Popen(
-        [binary, "run", *entry],
+        [binary, "run", *(["--allow-ffi"] if ffi else []), *entry],
         cwd=project, stdin=slave, stdout=slave, stderr=slave,
     )
 
@@ -73,7 +73,12 @@ if __name__ == "__main__":
     args = parser.parse_args()
     binary, project = args.binary.resolve(), args.project.resolve()
     check(binary, project)
-    check(binary, project, search=True)
+    check(binary, project, ffi=True)
+    check(binary, project, search=True, ffi=True)
+    subprocess.run(
+        [binary, "run", "--allow-ffi", FIXTURES / "artwork.mjs", project / "src/tui/art.ts"],
+        check=True, timeout=40,
+    )
     with tempfile.TemporaryDirectory() as tmp:
         sample = Path(tmp) / "silence.wav"
         with wave.open(str(sample), "wb") as audio:

@@ -6,7 +6,8 @@ use boa_engine::{
 use oxc_resolver::{ResolveOptions, Resolver};
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
+    fmt::Write as _,
     path::{Path, PathBuf},
     rc::Rc,
 };
@@ -15,6 +16,8 @@ pub(super) struct Loader {
     resolver: Resolver,
     pub(super) require: Resolver,
     entry: PathBuf,
+    adapters: RefCell<HashSet<PathBuf>>,
+    native_images: bool,
     cache: RefCell<HashMap<PathBuf, Module>>,
 }
 
@@ -45,7 +48,7 @@ fn transform(path: &Path, source: &str) -> Result<String, String> {
 }
 
 impl Loader {
-    pub(super) fn new(entry: PathBuf) -> Self {
+    pub(super) fn new(entry: PathBuf, allow_ffi: bool) -> Self {
         let resolver = Resolver::new(ResolveOptions {
             condition_names: vec!["node".into(), "import".into()],
             extensions: vec![
@@ -66,6 +69,8 @@ impl Loader {
         });
         Self {
             entry,
+            native_images: allow_ffi && cfg!(all(target_os = "linux", target_arch = "x86_64")),
+            adapters: RefCell::default(),
             require,
             resolver,
             cache: RefCell::default(),
@@ -95,6 +100,19 @@ impl Loader {
             Some("node:url") => builtin("url", "fileURLToPath,pathToFileURL,URL,URLSearchParams"),
             Some("node:process") => builtin("process", "argv,env,cwd"),
             Some("wusrt:opentui") => include_str!("opentui.js").to_string(),
+            _ if self.adapters.borrow().contains(path) => {
+                let mut adapter = include_str!("opentui.js").to_string();
+                if self.native_images {
+                    let package = if cfg!(target_env = "musl") {
+                        "@opentui/core-linux-x64-musl"
+                    } else {
+                        "@opentui/core-linux-x64"
+                    };
+                    writeln!(adapter, "\nimport nativePath from '{package}';").unwrap();
+                    adapter.push_str(include_str!("opentui_image.js"));
+                }
+                adapter
+            }
             _ => {
                 let text = commonjs::read(path)?;
                 if commonjs::is_commonjs(self, path, &text)? {
@@ -199,18 +217,21 @@ impl Loader {
                         pkg.name() == Some("@opentui/core") && pkg.version() == Some("0.9.17")
                     })
                 {
-                    let adapter = PathBuf::from("wusrt:opentui");
-                    if !self.cache.borrow().contains_key(&adapter) {
+                    // Keep the package's real path as the referrer so the native
+                    // companion resolves beside it even with nested node_modules.
+                    if self
+                        .adapters
+                        .borrow_mut()
+                        .insert(resolved.path().to_path_buf())
+                    {
                         use std::io::Write as _;
                         drop(writeln!(
                             std::io::stderr(),
                             "wrt: using the built-in text adapter for @opentui/core 0.9.17"
                         ));
                     }
-                    adapter
-                } else {
-                    resolved.into_path_buf()
                 }
+                resolved.into_path_buf()
             }
         };
         if !request.attributes().is_empty() && path.extension().is_none_or(|ext| ext != "json") {
