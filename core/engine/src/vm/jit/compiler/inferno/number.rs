@@ -3,7 +3,7 @@ pub(in crate::vm::jit::compiler) mod batch;
 mod reduction;
 use super::super::{
     number::{
-        Frame, Inst, Kernel, Kind, N, O, Unary, VIEWS, View,
+        Binary, Frame, Inst, Kernel, Kind, N, O, Unary, VIEWS, View,
         optimize::{hoist, reduce_checks},
     },
     x64::{Image, Writer},
@@ -61,6 +61,7 @@ pub(in crate::vm::jit::compiler) fn compile(kernel: Kernel<'_>) -> Option<Image>
             }
             Inst::Rem(_, _, k) => (k as u32).is_power_of_two().then_some(d),
             Inst::Compare(..)
+            | Inst::Binary(..)
             | Inst::Unary(..)
             | Inst::CompareNames(..)
             | Inst::CompareUnits(..)
@@ -95,6 +96,7 @@ enum Machine {
     Store(u8),
     Binary(u8, u8, u8),
     Transform(O, u8, u8, u8),
+    Intrinsic(Binary, u8, u8, u8),
     Unary(Unary, u8, u8),
     Not(u8, u8, u8),
     Compare(O, u8, u8, u8),
@@ -161,6 +163,7 @@ fn select(k: Kernel<'_>, entries: u128, reuse_index: u128) -> Option<Vec<Machine
             Inst::Field(d, f) => out.push(M::Load(d, offset_of!(Frame, fields) + 8 * f as usize)),
             Inst::ReadBack(d) => out.push(M::Load(d, offset_of!(Frame, property))),
             Inst::StoreField(s) => out.push(M::Store(reg(s))),
+            Inst::Binary(op, d, a, b) => out.push(M::Intrinsic(op, d, reg(a), reg(b))),
             Inst::Unary(op, d, s) => out.push(M::Unary(op, d, reg(s))),
             Inst::Not(d, s) => out.push(M::Not(d, s, reg(s))),
             Inst::Math(O::Rem, d, a, b) => out.push(M::Remainder(d, reg(a), reg(b))),
@@ -308,6 +311,7 @@ fn emit(kernel: Kernel<'_>, prefix: &[u8], prelude: &[Inst], program: &[Machine]
             M::Store(s) => w.scalar(0x11, s, offset_of!(Frame, property)),
             M::Binary(op, d, b) => w.xmm(0xf2, op, d, b),
             M::Transform(op, d, a, b) => w.transform(op, d, a, b, &mut fail)?,
+            M::Intrinsic(op, d, a, b) => w.binary_math(op, d, a, b, &mut fail),
             M::Unary(op, d, s) => w.unary_number(op, d, s),
             M::Not(d, slot, s) => w.logical_not(d, slot, s, &mut fail),
             M::Compare(op, d, a, b) => w.compare_numbers(op, d, a, b)?,

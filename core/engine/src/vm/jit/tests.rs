@@ -1801,3 +1801,71 @@ fn inlined_numeric_leaves_reuse_dead_temporaries_and_keep_live_arguments() {
         );
     }
 }
+
+#[test]
+fn binary_math_and_nested_arguments_preserve_ieee_and_word_semantics() {
+    for expr in [
+        "Math.min(x,0)",
+        "Math.max(-0,x)",
+        "Math.min(0,x)",
+        "Math.max(x,-0)",
+        "Math.max(-7,Math.min(5,x))",
+        "Math.min(Math.abs(x),Math.sqrt(i))",
+    ] {
+        let src = format!("(function(x){{let v=0;for(let i=0;i<1024;i++)v={expr};return v}})");
+        for x in ["-0", "0", "NaN", "Infinity", "-Infinity", "-2.5"] {
+            let st = differential_number(&src, x);
+            assert!(
+                st.number_iterations > 1900 && st.inlined_calls > 0,
+                "{expr} {x} {st:?}"
+            );
+        }
+    }
+    for x in [
+        "1.25",
+        "-7.5",
+        "4294967295",
+        "2147483648",
+        "NaN",
+        "Infinity",
+        "1e99",
+    ] {
+        let st = differential_number(
+            "(function(x){let s=0;for(let i=0;i<1024;i++)s+=Math.imul(x,i+1);return s})",
+            x,
+        );
+        if x.parse::<f64>().unwrap().abs() < 1e12 {
+            assert!(st.number_iterations > 1900, "{x} {st:?}");
+        }
+    }
+}
+
+#[test]
+fn nested_math_checks_both_methods_and_replays_effects_once() {
+    let ctx = &mut Context::default();
+    let f = function(
+        ctx,
+        "(function(x){let s=0;for(let i=0;i<512;i++)s+=Math.max(1,Math.min(x,10));return s})",
+    );
+    assert_eq!(call(ctx, &f, 20), 5120.);
+    assert_eq!(stats(&f).inlined_calls, 2);
+    let obj = ctx
+        .eval(Source::from_bytes(
+            "let hits=0;({valueOf(){hits++;return 3}})",
+        ))
+        .unwrap();
+    assert_eq!(call(ctx, &f, obj), 1536.);
+    assert_eq!(
+        ctx.eval(Source::from_bytes("hits")).unwrap().as_i32(),
+        Some(512)
+    );
+    ctx.eval(Source::from_bytes(
+        "hits=0;Object.defineProperty(Math,'min',{get(){hits++;return ()=>4}})",
+    ))
+    .unwrap();
+    assert_eq!(call(ctx, &f, 2), 2048.);
+    assert_eq!(
+        ctx.eval(Source::from_bytes("hits")).unwrap().as_i32(),
+        Some(512)
+    );
+}

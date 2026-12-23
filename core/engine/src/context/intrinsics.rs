@@ -1101,6 +1101,9 @@ pub struct IntrinsicObjects {
     math_trunc: JsFunction,
     math_fround: JsFunction,
     math_pow: JsFunction,
+    math_imul: JsFunction,
+    math_max: JsFunction,
+    math_min: JsFunction,
 
     /// [`%JSON%`](https://tc39.es/ecma262/#sec-json)
     json: JsObject,
@@ -1198,6 +1201,9 @@ impl IntrinsicObjects {
             math_trunc: JsFunction::empty_intrinsic_function(false),
             math_fround: JsFunction::empty_intrinsic_function(false),
             math_pow: JsFunction::empty_intrinsic_function(false),
+            math_imul: JsFunction::empty_intrinsic_function(false),
+            math_max: JsFunction::empty_intrinsic_function(false),
+            math_min: JsFunction::empty_intrinsic_function(false),
             json: JsObject::with_null_proto(),
             throw_type_error: JsFunction::empty_intrinsic_function(false),
             array_prototype_values: JsFunction::empty_intrinsic_function(false),
@@ -1287,6 +1293,15 @@ impl IntrinsicObjects {
 
     pub(crate) fn math_pow(&self) -> JsFunction {
         self.math_pow.clone()
+    }
+    pub(crate) fn math_imul(&self) -> JsFunction {
+        self.math_imul.clone()
+    }
+    pub(crate) fn math_max(&self) -> JsFunction {
+        self.math_max.clone()
+    }
+    pub(crate) fn math_min(&self) -> JsFunction {
+        self.math_min.clone()
     }
 
     pub(crate) fn typed_array_length(&self) -> JsFunction {

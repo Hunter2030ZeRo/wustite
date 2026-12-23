@@ -274,3 +274,43 @@ impl Writer {
         Some(())
     }
 }
+
+impl Writer {
+    pub(in crate::vm::jit::compiler) fn binary_math(
+        &mut self,
+        op: super::Binary,
+        dst: u8,
+        a: u8,
+        b: u8,
+        fail: &mut Vec<usize>,
+    ) {
+        use super::Binary;
+        if op == Binary::Imul {
+            self.truncate_word(0, a, fail);
+            self.truncate_word(2, b, fail);
+            self.0.extend([0x0f, 0xaf, 0xc2]); // imul eax,edx, wrapping low 32 bits
+            self.xmm(0xf2, 0x2a, dst, 0);
+            return;
+        }
+        self.extremum(op == Binary::Min, dst, a, b);
+    }
+
+    // MINSD and MAXSD select the second operand on ties and unordered
+    // inputs. Resolve signed zero with OR/AND and propagate NaN with ADD.
+    pub(in crate::vm::jit::compiler) fn extremum(&mut self, min: bool, d: u8, a: u8, b: u8) {
+        let (a, b) = if d == b { (b, a) } else { (a, b) };
+        self.copy_number(d, a);
+        self.xmm(0x66, 0x2e, d, b);
+        let special = self.jcc(0x84);
+        self.xmm(0xf2, if min { 0x5d } else { 0x5f }, d, b);
+        let done = self.jump();
+        self.bind(special, self.0.len());
+        let unordered = self.jcc(0x8a);
+        self.xmm(0x66, if min { 0x56 } else { 0x54 }, d, b);
+        let equal = self.jump();
+        self.bind(unordered, self.0.len());
+        self.xmm(0xf2, 0x58, d, b);
+        self.bind(done, self.0.len());
+        self.bind(equal, self.0.len());
+    }
+}

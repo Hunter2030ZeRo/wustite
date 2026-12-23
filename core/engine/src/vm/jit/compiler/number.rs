@@ -4,7 +4,7 @@ pub(super) use crate::vm::jit::structure_map::Operation as O;
 pub(crate) mod array;
 mod inline;
 mod math;
-pub(super) use math::Unary;
+pub(super) use math::{Binary, Unary};
 mod numeric;
 mod stack;
 mod stores;
@@ -92,6 +92,7 @@ pub(super) enum Inst {
     Unit(u8, u16),
     Intrinsic(u8, u8),
     Unary(Unary, u8, u8),
+    Binary(Binary, u8, u8, u8),
     NumberLiteral(u8),
     TypeOfNumber(u8),
     CompareNames(bool, u8, u8, u8),
@@ -130,6 +131,7 @@ impl Inst {
         match self {
             Self::Boolean(d, _)
             | Self::Intrinsic(d, _)
+            | Self::Binary(_, d, ..)
             | Self::Unary(_, d, _)
             | Self::NumberLiteral(d)
             | Self::TypeOfNumber(d)
@@ -163,9 +165,10 @@ pub(super) struct Checks {
 impl Checks {
     pub(super) fn new(op: Inst, roots: u16, tagged: u16, arrays: &[(u8, Kind)]) -> Self {
         let inputs = match op {
-            Inst::Compare(_, _, a, b) | Inst::Math(_, _, a, b) | Inst::Unless(a, b, _, _) => {
-                [Some(a), (a != b).then_some(b)]
-            }
+            Inst::Binary(_, _, a, b)
+            | Inst::Compare(_, _, a, b)
+            | Inst::Math(_, _, a, b)
+            | Inst::Unless(a, b, _, _) => [Some(a), (a != b).then_some(b)],
             Inst::Move(_, s) if roots & (1 << s) == 0 => [Some(s), None],
             Inst::Unary(_, _, v) | Inst::TypeOfNumber(v) | Inst::StoreField(v) => [Some(v), None],
             Inst::StoreIndex(v, _, k) => [Some(v), Some(k)],
@@ -189,7 +192,8 @@ impl Checks {
             Inst::Index(_, v, _) if matches!(arrays[v as usize].1, Kind::Records(_)) => {
                 Some(N as u8 + 1 + v)
             }
-            Inst::Unary(_, d, _)
+            Inst::Binary(_, d, ..)
+            | Inst::Unary(_, d, _)
             | Inst::Move(d, _)
             | Inst::Index(d, ..)
             | Inst::Set(d, _)
@@ -274,6 +278,7 @@ impl Plan {
         };
         let mut replacements = Vec::new();
         let mut math = None;
+        let mut math_temps = 0;
         let mut call = None;
         let mut text = None;
         let mut concat = None;
@@ -284,6 +289,7 @@ impl Plan {
             let ctx = ctx?;
             if let Some(calls) = math::Calls::read(ctx, map) {
                 replacements = calls.lower(body.len(), &mut slot)?;
+                math_temps = calls.temps;
                 math = Some(calls.guard);
             } else if site.summary.calls == 2 {
                 replacements.resize(body.len(), None);
@@ -688,7 +694,10 @@ impl Plan {
             };
             ops.push(inst);
         }
-        let mut width = regs.len();
+        if regs.len() + math_temps > N {
+            return None;
+        }
+        let mut width = if math_temps == 0 { regs.len() } else { N };
         let guard = if let Some(c) = call {
             let mut expansion = inline::Expansion {
                 input: map,
@@ -1063,6 +1072,7 @@ impl NumberCode {
                         matches!(
                             op,
                             Inst::Math(O::Add | O::Mul | O::Sub | O::Div, ..)
+                                | Inst::Binary(..)
                                 | Inst::Unary(..)
                                 | Inst::Compare(..)
                                 | Inst::CompareUnits(..)

@@ -43,14 +43,16 @@ impl IntrinsicObject for Math {
         let ceil = unary(objects.math_ceil(), js_string!("ceil"), Self::ceil);
         let trunc = unary(objects.math_trunc(), js_string!("trunc"), Self::trunc);
         let fround = unary(objects.math_fround(), js_string!("fround"), Self::fround);
-        let pow = BuiltInBuilder::callable_with_object(
-            realm,
-            realm.intrinsics().objects().math_pow().into(),
-            Self::pow,
-        )
-        .name(js_string!("pow"))
-        .length(2)
-        .build();
+        let binary = |function: crate::object::builtins::JsFunction, name, body| {
+            BuiltInBuilder::callable_with_object(realm, function.into(), body)
+                .name(name)
+                .length(2)
+                .build()
+        };
+        let pow = binary(objects.math_pow(), js_string!("pow"), Self::pow);
+        let min = binary(objects.math_min(), js_string!("min"), Self::min);
+        let max = binary(objects.math_max(), js_string!("max"), Self::max);
+        let imul = binary(objects.math_imul(), js_string!("imul"), Self::imul);
         let builder = BuiltInBuilder::with_intrinsic::<Self>(realm)
             .static_property(js_string!("E"), std::f64::consts::E, attribute)
             .static_property(js_string!("LN10"), std::f64::consts::LN_10, attribute)
@@ -82,13 +84,13 @@ impl IntrinsicObject for Math {
             .static_property(js_string!("floor"), floor, method)
             .static_property(js_string!("fround"), fround, method)
             .static_method(Self::hypot, js_string!("hypot"), 2)
-            .static_method(Self::imul, js_string!("imul"), 2)
+            .static_property(js_string!("imul"), imul, method)
             .static_method(Self::log, js_string!("log"), 1)
             .static_method(Self::log1p, js_string!("log1p"), 1)
             .static_method(Self::log10, js_string!("log10"), 1)
             .static_method(Self::log2, js_string!("log2"), 1)
-            .static_method(Self::max, js_string!("max"), 2)
-            .static_method(Self::min, js_string!("min"), 2)
+            .static_property(js_string!("max"), max, method)
+            .static_property(js_string!("min"), min, method)
             .static_property(js_string!("pow"), pow, method)
             .static_method(Self::random, js_string!("random"), 0)
             .static_method(Self::round, js_string!("round"), 1)
