@@ -10,7 +10,10 @@ pub(in crate::vm::jit::compiler) fn compile(kernel: Kernel<'_>) -> Option<Image>
     let mut writer = Writer(Vec::with_capacity(256 + kernel.ops.len() * 24));
     let mut labels = [0; MAX_OPS + 2];
     let mut links = Vec::new();
-    let mut fail = Vec::new();
+    // Reserve the common index guard fixups up front. Track modified
+    // lanes while emitting, without building an analysis or a second IR.
+    let mut fail = Vec::with_capacity(kernel.arrays.len() * 4);
+    let mut dirty = 0u16;
     let mut done = None;
     writer.0.extend([0xf3, 0x0f, 0x1e, 0xfa, 0x31, 0xc9]); // endbr64, xor ecx,ecx
 
@@ -67,6 +70,7 @@ pub(in crate::vm::jit::compiler) fn compile(kernel: Kernel<'_>) -> Option<Image>
             Inst::CopyPrimitive(dst, src) => {
                 writer.primitive_tag(src, Some(dst), &mut fail);
                 writer.copy_number(dst, src);
+                dirty |= 1 << dst;
                 continue;
             }
             Inst::CompareUnits(kind, dst, a, b) | Inst::Compare(kind, dst, a, b) => {
@@ -164,6 +168,7 @@ pub(in crate::vm::jit::compiler) fn compile(kernel: Kernel<'_>) -> Option<Image>
                 dst
             }
         };
+        dirty |= 1 << dst;
         if let Some(tag) = checks.tag {
             writer.number_tag(dst, tag);
         }
@@ -176,13 +181,17 @@ pub(in crate::vm::jit::compiler) fn compile(kernel: Kernel<'_>) -> Option<Image>
     writer
         .0
         .extend((offset_of!(Frame, limit) as u32).to_le_bytes());
-    let again = writer.jcc(0x82);
-    writer.bind(again, head);
+    writer.backedge(0x82, head);
     writer.bind(done?, writer.0.len());
     for r in 0..kernel.slots {
-        writer.scalar(0x11, r as u8, offset_of!(Frame, values) + 8 * r);
+        if dirty & (1 << r) != 0 {
+            writer.scalar(0x11, r as u8, offset_of!(Frame, values) + 8 * r);
+        }
     }
     writer.0.extend([0x89, 0xc8, 0xc3]);
+    if fail.is_empty() {
+        return Some(Image(writer.0));
+    }
     for at in fail {
         writer.bind(at, writer.0.len());
     }

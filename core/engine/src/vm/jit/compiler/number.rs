@@ -1338,10 +1338,10 @@ impl NumberCode {
 
 impl Writer {
     pub(super) fn number_tag(&mut self, slot: u8, tag: u8) {
-        self.0.extend([0xc6, 0x87]);
+        // Every tag lies in range of a signed byte displacement.
+        const _: () = assert!(offset_of!(Frame, tags) + N <= 128);
         self.0
-            .extend(((std::mem::offset_of!(Frame, tags) + slot as usize) as u32).to_le_bytes());
-        self.0.push(tag);
+            .extend([0xc6, 0x47, offset_of!(Frame, tags) as u8 + slot, tag]);
     }
 }
 
@@ -1385,10 +1385,8 @@ impl Writer {
             _ => (checks.inputs, 0),
         };
         for s in inputs.into_iter().flatten() {
-            self.0.extend([0x80, 0xbf]);
             self.0
-                .extend(((offset_of!(Frame, tags) + s as usize) as u32).to_le_bytes());
-            self.0.push(expected);
+                .extend([0x80, 0x7f, offset_of!(Frame, tags) as u8 + s, expected]);
             fail.push(self.jcc(0x85));
         }
     }

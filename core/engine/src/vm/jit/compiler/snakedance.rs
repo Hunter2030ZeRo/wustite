@@ -41,9 +41,13 @@ impl Writer {
         match op {
             Op::Set(d, imm) => {
                 let out = a.regs[d].unwrap_or(0);
-                self.rex(0, out);
-                self.0.push(0xb8 + (out & 7));
-                self.0.extend(imm.to_le_bytes());
+                if imm == 0 {
+                    self.rr(0x31, out, out);
+                } else {
+                    self.rex(0, out);
+                    self.0.push(0xb8 + (out & 7));
+                    self.0.extend(imm.to_le_bytes());
+                }
                 self.save(a, d, out);
             }
             Op::Mov(d, s) => {
@@ -55,7 +59,11 @@ impl Writer {
                 let out = a.regs[d].unwrap_or(0);
                 self.load(a, out, s);
                 self.rex(0, out);
-                if let Ok(imm) = i8::try_from(step) {
+                if matches!(step, 1 | -1) {
+                    // INC/DEC set OF just like ADD. Carry is dead here.
+                    self.0
+                        .extend([0xff, if step == 1 { 0xc0 } else { 0xc8 } | (out & 7)]);
+                } else if let Ok(imm) = i8::try_from(step) {
                     self.0.extend([0x83, 0xc0 | (out & 7), imm as u8]);
                 } else {
                     self.0.extend([0x81, 0xc0 | (out & 7)]);
@@ -159,8 +167,7 @@ fn generate(plan: &Plan, a: &Allocation) -> Option<Image> {
     }
     w.0.extend([0xff, 0xc1, 0x81, 0xf9]); // inc ecx, cmp ecx,LIMIT
     w.0.extend(LIMIT.to_le_bytes());
-    let again = w.jcc(0x82); // jb
-    w.bind(again, head);
+    w.backedge(0x82, head);
     let commit = w.0.len();
     w.bind(done?, commit);
     w.commit(plan, a);
