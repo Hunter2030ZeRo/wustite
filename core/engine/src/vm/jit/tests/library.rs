@@ -312,7 +312,10 @@ fn unary_math_guards_and_number_semantics() {
             );
         }
         let native = stats(&f).number_iterations;
-        if matches!(name, "sqrt" | "fround") || std::is_x86_feature_detected!("sse4.1") {
+        if matches!(name, "sqrt" | "fround")
+            || (std::is_x86_feature_detected!("sse4.1")
+                && std::env::var_os("WUSTITE_X64_BASELINE").is_none())
+        {
             assert!(native > 400, "{name}");
         }
         eval(

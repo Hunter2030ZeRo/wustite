@@ -7,11 +7,27 @@ moves invariant arithmetic ahead of counted loops and specializes dense
 callback kernels. Only an installed Inferno image can run natively during
 [AOT execution](inferno-aot.md). Code without an image interprets.
 
+## x86-64 instruction selection
+
+All three Number emitters select three-operand AVX scalar arithmetic,
+square root and precision conversions when they save a register copy.
+BMI2 variable shifts keep the batch counter in ECX. Inferno can also
+combine adjacent bitwise complement and AND into BMI1 ANDN when no
+control-flow edge enters the second operation. The complemented temporary
+remains available for state restoration. No multiply-add contraction or
+reassociation is permitted.
+
+The process caches CPU features, including OS support for AVX. Set
+`WUSTITE_X64_BASELINE=1` at startup to test the SSE2 path. For example,
+run `cargo test -p boa_engine --features inferno-aot --lib` both with and
+without this variable. The [AOT format](inferno-aot.md) records the required
+features of each loop independently.
+
 ## Scalar SSE dependencies on x86-64
 
 Legacy SQRTSD and CVTSD2SS preserve the upper destination bits. When the
 source and destination differ, a loop can depend on the previous result
-even though only the low scalar is live. The shared emitter copies the
+even though only the low scalar is live. The SSE2 path copies the
 full source with MOVAPD before computing in place. Equal register numbers
 need no copy. This adds no optimization pass or CPU feature requirement.
 
@@ -77,8 +93,9 @@ They are excluded from the eight-loop sums.
 | reduce | 7.72 → 7.70 | 4.88 → 5.02 | 7.62 → 4.29 |
 
 For eligible dense arrays the JIT now tries the Inferno selector first.
-It uses unaligned SSE2 loads for independent pairs, a scalar tail for odd
-lengths and an ordered accumulator for reductions. Index-dependent callbacks
+It processes four independent doubles with AVX2 or two with SSE2. Unaligned
+loads stop at the last complete vector. VZEROUPPER precedes the scalar
+tail or return on the AVX2 path. Reductions keep one ordered accumulator. Index-dependent callbacks
 retain the checked selector. Tests cover both signed zeros, NaN, infinities,
 odd lengths, 65,536 elements, captures and conversion side effects. The
 specialized callback paths are disabled under AOT.

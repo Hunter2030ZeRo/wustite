@@ -115,7 +115,7 @@ pub(in crate::vm::jit::compiler) fn compile(kernel: Kernel<'_>) -> Option<Image>
     let property = (kernel.width + constants.len() < N
         && ops.iter().any(|op| matches!(op, Inst::StoreField(_))))
     .then_some((N - 1) as u8);
-    let mut w = Writer(Vec::with_capacity(256 + ops.len() * 28));
+    let mut w = Writer::new(Vec::with_capacity(256 + ops.len() * 28));
     let mut fail = Vec::with_capacity(ops.len());
     let mut cold = None;
     let mut edges = Vec::with_capacity(4);
@@ -252,16 +252,7 @@ pub(in crate::vm::jit::compiler) fn compile(kernel: Kernel<'_>) -> Option<Image>
                     O::Div => (0x5e, b),
                     _ => return None,
                 };
-                let rhs = if rhs == d && a != d {
-                    w.copy_number(15, rhs);
-                    15
-                } else {
-                    rhs
-                };
-                if a != d {
-                    w.copy_number(d, a);
-                }
-                w.xmm(0xf2, opcode, d, rhs);
+                w.scalar_binary(opcode, d, a, rhs);
             }
         }
         if let Some(tag) = check.tag {
@@ -303,7 +294,7 @@ pub(in crate::vm::jit::compiler) fn compile(kernel: Kernel<'_>) -> Option<Image>
         w.bind(resume, cold.resume);
     }
     if fail.is_empty() {
-        return Some(Image(w.0));
+        return Some(w.finish());
     }
     for at in fail {
         w.bind(at, w.0.len());
@@ -313,7 +304,7 @@ pub(in crate::vm::jit::compiler) fn compile(kernel: Kernel<'_>) -> Option<Image>
     w.0.extend(limit);
     w.rr(0x29, 0, 1);
     w.0.extend([0xf7, 0xd0, 0xc3]);
-    Some(Image(w.0))
+    Some(w.finish())
 }
 
 #[cfg(test)]

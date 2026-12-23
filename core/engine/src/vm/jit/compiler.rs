@@ -11,13 +11,16 @@ mod snakedance;
 mod x64;
 
 #[cfg(feature = "inferno-aot")]
-pub(super) use self::{number::Plan as NumberPlan, x64::install_text};
+pub(super) use self::{
+    number::Plan as NumberPlan,
+    x64::{Image, install_text, isa},
+};
 #[cfg(feature = "jit-inferno")]
 pub(super) use inferno::specializes;
 
 #[cfg(feature = "inferno-aot")]
-pub(super) fn integer_text(plan: &Plan) -> Option<Vec<u8>> {
-    Some(inferno::compile(plan)?.0)
+pub(super) fn integer_text(plan: &Plan) -> Option<Image> {
+    inferno::compile(plan)
 }
 pub(super) use number::NumberCode;
 

@@ -6,7 +6,7 @@ use super::super::{
         Binary, Frame, Inst, Kernel, Kind, N, O, Unary, VIEWS, View,
         optimize::{hoist, reduce_checks},
     },
-    x64::{Image, Writer},
+    x64::{Image, Writer, isa},
 };
 use std::mem::offset_of;
 // SysV volatile GPRs. R8D is reserved for division and EDX for remainder.
@@ -88,13 +88,19 @@ pub(in crate::vm::jit::compiler) fn compile(kernel: Kernel<'_>) -> Option<Image>
 // Tags always use VM slots. Every floating operand below names a physical XMM.
 enum Machine {
     Label(usize),
+    AndNot {
+        tmp: u8,
+        input: u8,
+        mask: u8,
+        dst: u8,
+    },
     Copy(u8, u8),
     Primitive(u8, u8),
     Tag(u8, u8),
     Literal(u8, u64),
     Load(u8, usize),
     Store(u8),
-    Binary(u8, u8, u8),
+    Binary(u8, u8, u8, u8),
     Transform(O, u8, u8, u8),
     Intrinsic(Binary, u8, u8, u8),
     Unary(Unary, u8, u8),
@@ -168,7 +174,28 @@ fn select(k: Kernel<'_>, entries: u128, reuse_index: u128) -> Option<Vec<Machine
             Inst::Not(d, s) => out.push(M::Not(d, s, reg(s))),
             Inst::Math(O::Rem, d, a, b) => out.push(M::Remainder(d, reg(a), reg(b))),
             Inst::Math(kind, d, a, b) if kind.is_numeric_transform() => {
-                out.push(M::Transform(kind, d, reg(a), reg(b)));
+                let (a, b) = (reg(a), reg(b));
+                // After copy allocation, fuse only adjacent instructions on
+                // the same edge. Keep both labels and run both guards first.
+                if kind == O::BitAnd
+                    && entries & (1 << i) == 0
+                    && a != b
+                    && let [.., M::Transform(O::BitNot, tmp, input, _), M::Label(_)] =
+                        out.as_slice()
+                    && (*tmp == a || *tmp == b)
+                    && isa::host() & isa::BMI1 != 0
+                {
+                    let fused = M::AndNot {
+                        tmp: *tmp,
+                        input: *input,
+                        mask: if *tmp == a { b } else { a },
+                        dst: d,
+                    };
+                    out.remove(out.len() - 2);
+                    out.push(fused);
+                } else {
+                    out.push(M::Transform(kind, d, a, b));
+                }
             }
             Inst::Math(kind, d, a, b) => {
                 let opcode = match kind {
@@ -184,14 +211,7 @@ fn select(k: Kernel<'_>, entries: u128, reuse_index: u128) -> Option<Vec<Machine
                 } else {
                     reg(b)
                 };
-                let dst = if d == b && a != b { 15 } else { d };
-                if dst != a {
-                    out.push(M::Copy(dst, a));
-                }
-                out.push(M::Binary(opcode, dst, b));
-                if dst != d {
-                    out.push(M::Copy(d, dst));
-                }
+                out.push(M::Binary(opcode, d, a, b));
             }
             Inst::Compare(kind, d, a, b) | Inst::CompareUnits(kind, d, a, b) => {
                 out.push(M::Compare(kind, d, reg(a), reg(b)));
@@ -271,15 +291,20 @@ impl Pool {
     }
 }
 
-fn emit(kernel: Kernel<'_>, prefix: &[u8], prelude: &[Inst], program: &[Machine]) -> Option<Image> {
+fn emit(
+    kernel: Kernel<'_>,
+    prefix: &Writer,
+    prelude: &[Inst],
+    program: &[Machine],
+) -> Option<Image> {
     use Machine as M;
-    let mut w = Writer(Vec::with_capacity(prefix.len() + 128 + program.len() * 9));
+    let mut w = Writer::new(Vec::with_capacity(prefix.0.len() + 128 + program.len() * 9));
     let mut pool = Pool::default();
     let mut fail = Vec::new();
     let mut links = Vec::new();
     let mut labels = vec![0; kernel.ops.len() + 1];
     w.0.extend([0xf3, 0x0f, 0x1e, 0xfa, 0x31, 0xc9]);
-    w.0.extend_from_slice(prefix);
+    w.append(prefix);
     for (view, &r) in VIEW_BASE.iter().take(kernel.arrays.len()).enumerate() {
         w.view_base(view as u8, r);
     }
@@ -293,7 +318,7 @@ fn emit(kernel: Kernel<'_>, prefix: &[u8], prelude: &[Inst], program: &[Machine]
             _ => return None,
         }
     }
-    if program.iter().any(|m| matches!(m, M::Binary(_, _, 14))) {
+    if program.iter().any(|m| matches!(m, M::Binary(_, _, _, 14))) {
         pool.load(&mut w, 14, 1f64.to_bits());
     }
     let head = w.0.len();
@@ -303,13 +328,32 @@ fn emit(kernel: Kernel<'_>, prefix: &[u8], prelude: &[Inst], program: &[Machine]
                 labels[i] = w.0.len();
                 w.check_tags(kernel.ops[i], kernel.checks[i], &mut fail);
             }
+            M::AndNot {
+                tmp,
+                input,
+                mask,
+                dst,
+            } => {
+                assert!(w.select(isa::BMI1));
+                w.truncate_word(0, input, &mut fail);
+                w.truncate_word(2, mask, &mut fail);
+                // Preserve the complemented VM temporary at batch exits,
+                // without a second checked conversion from f64 to integer.
+                if tmp != dst {
+                    w.mov(8, 0);
+                    w.0.extend([0x41, 0xf7, 0xd0]);
+                    w.xmm(0xf2, 0x2a, tmp, 8);
+                }
+                w.vex(2, 0, 0xf2, 0, 0, 2); // andn eax,eax,edx
+                w.xmm(0xf2, 0x2a, dst, 0);
+            }
             M::Primitive(d, s) => w.primitive_tag(s, Some(d), &mut fail),
             M::Tag(d, t) => w.number_tag(d, t),
             M::Copy(d, s) => w.copy_number(d, s),
             M::Literal(d, bits) => pool.load(&mut w, d, bits),
             M::Load(d, offset) => w.scalar(0x10, d, offset),
             M::Store(s) => w.scalar(0x11, s, offset_of!(Frame, property)),
-            M::Binary(op, d, b) => w.xmm(0xf2, op, d, b),
+            M::Binary(op, d, a, b) => w.scalar_binary(op, d, a, b),
             M::Transform(op, d, a, b) => w.transform(op, d, a, b, &mut fail)?,
             M::Intrinsic(op, d, a, b) => w.binary_math(op, d, a, b, &mut fail),
             M::Unary(op, d, s) => w.unary_number(op, d, s, &mut fail),
@@ -376,7 +420,7 @@ fn emit(kernel: Kernel<'_>, prefix: &[u8], prelude: &[Inst], program: &[Machine]
     w.mov(0, 1);
     w.0.extend([0xf7, 0xd0, 0xc3]);
     pool.finish(&mut w);
-    Some(Image(w.0))
+    Some(w.finish())
 }
 
 #[cfg(test)]

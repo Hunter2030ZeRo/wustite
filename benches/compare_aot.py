@@ -23,6 +23,8 @@ CASES = {
     "min": "(function(n){let s=0;for(let i=0;i<n;i++)s+=Math.min(i,20);return s})",
     "code": "(function(n){let a='가나다라',s=0;for(let i=0;i<n;i++)s+=a.charCodeAt(i%4);return s})",
     "unit": "(function(n){let a='hello',s=0;for(let i=0;i<n;i++)if(a.charAt(i%5)==='l')s++;return s})",
+    "andn": "(function(n){let s=0;for(let i=0;i<n;i++)s+=~i & n;return s})",
+    "shifts": "(function(n){let s=0;for(let i=0;i<n;i++)s+=(-17>>>i)+(i<<i)+(-123>>i);return s})",
     "bits": "(function(n){let s=0;for(let i=0;i<n;i++)s=(s+i)&65535;return s;})",
 }
 

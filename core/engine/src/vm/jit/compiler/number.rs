@@ -19,7 +19,7 @@ use super::snakedance;
 use super::x64::Page;
 use super::{
     super::lowering::{LIMIT, MAX_OPS},
-    x64::Writer,
+    x64::{Writer, isa},
 };
 #[cfg(all(feature = "jit-graviton", not(feature = "jit-number-bench")))]
 use crate::vm::jit::runtime::Promotion;
@@ -994,8 +994,8 @@ impl Executable {
 
 #[cfg(feature = "inferno-aot")]
 impl Plan {
-    pub(in crate::vm::jit) fn inferno_text(&self) -> Option<Vec<u8>> {
-        Some(inferno::number::compile(Kernel::new(self))?.0)
+    pub(in crate::vm::jit) fn inferno_text(&self) -> Option<super::Image> {
+        inferno::number::compile(Kernel::new(self))
     }
 }
 
@@ -1567,6 +1567,11 @@ impl Writer {
                 self.bind(positive, self.0.len());
                 self.bind(unchanged, self.0.len());
             }
+            Unary::Sqrt if d != src && self.select(isa::AVX) => self.vex(1, 3, 0x51, d, src, src),
+            Unary::Fround if d != src && self.select(isa::AVX) => {
+                self.vex(1, 3, 0x5a, d, src, src);
+                self.vex(1, 2, 0x5a, d, d, d);
+            }
             Unary::Sqrt => {
                 // Legacy scalar SSE preserves the high lane. A full-register
                 // move breaks the dependency on the previous iteration's
@@ -1580,6 +1585,7 @@ impl Writer {
                 self.xmm(0xf3, 0x5a, d, d);
             }
             Unary::Floor | Unary::Ceil | Unary::Trunc => {
+                assert!(self.select(isa::SSE41));
                 // ROUNDSD, with explicit rounding direction and no precision
                 // exception. The recognizer checks SSE4.1 before lowering.
                 let mode = if op == Unary::Floor {

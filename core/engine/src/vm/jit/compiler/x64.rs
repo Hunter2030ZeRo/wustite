@@ -5,16 +5,110 @@ pub(in crate::vm::jit) use pages::{Page, install_text};
 const _: () = assert!((SLOTS - 1) * 4 <= i8::MAX as usize);
 /// Complete position-independent `SysV` function. Entry is at byte zero.
 /// Producing an image requires neither executable memory nor a live VM.
-pub(super) struct Image(pub(super) Vec<u8>);
+pub(in crate::vm::jit) struct Image(pub(in crate::vm::jit) Vec<u8>, pub(in crate::vm::jit) u8);
+
+pub(in crate::vm::jit) mod isa {
+    pub(crate) const SSE41: u8 = 1;
+    pub(crate) const AVX: u8 = 2;
+    pub(crate) const BMI2: u8 = 4;
+    #[cfg(feature = "jit-inferno")]
+    pub(crate) const BMI1: u8 = 8;
+    #[cfg(feature = "jit-inferno")]
+    pub(crate) const AVX2: u8 = 16;
+
+    // Bits are part of the AOT file format. AVX detection includes OS support
+    // for saving the extended register state.
+    pub(crate) fn host() -> u8 {
+        static HOST: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+        *HOST.get_or_init(|| {
+            if std::env::var_os("WUSTITE_X64_BASELINE").is_some() {
+                return 0;
+            }
+            let mut bits = 0;
+            if std::is_x86_feature_detected!("sse4.1") {
+                bits |= SSE41;
+            }
+            if std::is_x86_feature_detected!("avx") {
+                bits |= AVX;
+            }
+            if std::is_x86_feature_detected!("bmi2") {
+                bits |= BMI2;
+            }
+            #[cfg(feature = "jit-inferno")]
+            {
+                if std::is_x86_feature_detected!("bmi1") {
+                    bits |= BMI1;
+                }
+                if bits & AVX != 0 && std::is_x86_feature_detected!("avx2") {
+                    bits |= AVX2;
+                }
+            }
+            bits
+        })
+    }
+}
 
 impl Image {
     pub(super) fn install(&self) -> Option<Page> {
+        if self.1 & !isa::host() != 0 {
+            return None;
+        }
         install_text(&self.0)
     }
 }
 
 #[derive(Default)]
-pub(super) struct Writer(pub(super) Vec<u8>);
+pub(super) struct Writer(pub(super) Vec<u8>, u8);
+
+impl Writer {
+    pub(super) fn new(bytes: Vec<u8>) -> Self {
+        Self(bytes, 0)
+    }
+    pub(super) fn finish(self) -> Image {
+        Image(self.0, self.1)
+    }
+
+    #[cfg(feature = "jit-inferno")]
+    pub(super) fn append(&mut self, prefix: &Self) {
+        self.0.extend_from_slice(&prefix.0);
+        self.1 |= prefix.1;
+    }
+
+    #[inline]
+    pub(super) fn select(&mut self, feature: u8) -> bool {
+        if isa::host() & feature != feature {
+            return false;
+        }
+        self.1 |= feature;
+        true
+    }
+
+    // Register-only NDS form. lp holds L:pp, W=0. VEX.R/B and vvvv
+    // are complemented. X is unused and the two-byte form implies map 0F.
+    pub(super) fn vex(&mut self, map: u8, lp: u8, opcode: u8, d: u8, a: u8, b: u8) {
+        debug_assert!(d < 16 && a < 16 && b < 16);
+        let reg_bit = (!d & 8) << 4;
+        let vvvv = ((!a & 15) << 3) | lp;
+        if map == 1 && b < 8 {
+            self.0.extend([0xc5, reg_bit | vvvv]);
+        } else {
+            self.0
+                .extend([0xc4, reg_bit | 0x40 | ((!b & 8) << 2) | map, vvvv]);
+        }
+        self.0.extend([opcode, 0xc0 | ((d & 7) << 3) | (b & 7)]);
+    }
+
+    pub(super) fn scalar_binary(&mut self, op: u8, d: u8, a: u8, b: u8) {
+        if d != a && self.select(isa::AVX) {
+            self.vex(1, 3, op, d, a, b);
+        } else {
+            let tmp = if d == b && a != d { 15 } else { d };
+            self.copy_number(tmp, a);
+            self.xmm(0xf2, op, tmp, b);
+            self.copy_number(d, tmp);
+        }
+    }
+}
 
 impl Writer {
     #[inline]
@@ -81,7 +175,7 @@ impl Writer {
             self.bind(trap, self.0.len());
         }
         self.0.extend([0xb8, 0xff, 0xff, 0xff, 0xff, 0xc3]); // return -1
-        Image(self.0)
+        self.finish()
     }
 }
 

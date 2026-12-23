@@ -550,8 +550,7 @@ fn binary(w: &mut Writer, op: O, d: u8, a: u8, b: u8) -> Option<()> {
         O::Div => 0x5e,
         _ => return None,
     };
-    w.copy_number(d, a);
-    w.xmm(0xf2, opcode, d, b);
+    w.scalar_binary(opcode, d, a, b);
     Some(())
 }
 
@@ -876,7 +875,7 @@ impl Reduction {
         Some(finished)
     }
 
-    fn emit(&self, arrays: &[(u8, Kind)]) -> Option<Vec<u8>> {
+    fn emit(&self, arrays: &[(u8, Kind)]) -> Option<Writer> {
         let mut w = Writer::default();
         let mut skip = Vec::new();
         let mut fail = Vec::new();
@@ -1036,11 +1035,11 @@ impl Reduction {
         for j in skip {
             w.bind(j, w.0.len());
         }
-        Some(w.0)
+        Some(w)
     }
 }
 
-pub(super) fn prefix(kernel: Kernel<'_>) -> Option<Vec<u8>> {
+pub(super) fn prefix(kernel: Kernel<'_>) -> Option<Writer> {
     Reduction::read(kernel)?.emit(kernel.arrays)
 }
 
@@ -1360,9 +1359,16 @@ mod tests {
             let graph = Reduction::read(kernel).unwrap();
             let mut w = super::Writer::default();
             let head = graph.body(&mut w, &[], &mut Vec::new()).unwrap();
-            assert!(w.0[..head].windows(2).any(|v| v == [0x0f, 0x59]));
-            assert!(!w.0[head..].windows(2).any(|v| v == [0x0f, 0x59]));
-            assert!(w.0[head..].windows(2).any(|v| v == [0x0f, 0x58]));
+            let has_scalar = |bytes: &[u8], op| {
+                bytes.windows(4).any(|v| {
+                    v[2] == op && v[3] >= 0xc0 && (v[1] == 0x0f || (v[0] == 0xc5 && v[1] & 7 == 3))
+                }) || bytes.windows(5).any(|v| {
+                    v[0] == 0xc4 && v[1] & 31 == 1 && v[2] & 7 == 3 && v[3] == op && v[4] >= 0xc0
+                })
+            };
+            assert!(has_scalar(&w.0[..head], 0x59));
+            assert!(!has_scalar(&w.0[head..], 0x59));
+            assert!(has_scalar(&w.0[head..], 0x58));
             let run = compare(kernel);
             for scale in [0., -0., 0.1, f64::INFINITY, f64::NAN] {
                 for limit in [1, 2, 37, 129] {

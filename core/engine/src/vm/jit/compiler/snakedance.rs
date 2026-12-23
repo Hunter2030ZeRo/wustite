@@ -128,7 +128,7 @@ fn emit(plan: &Plan, a: &Allocation) -> Option<(Page, u16)> {
 }
 
 fn generate(plan: &Plan, a: &Allocation) -> Option<Image> {
-    let mut w = Writer(Vec::with_capacity(80 + 16 * plan.ops.len()));
+    let mut w = Writer::new(Vec::with_capacity(80 + 16 * plan.ops.len()));
     let mut traps = Vec::new();
     let mut done = None;
     let mut labels = [0; MAX_OPS + 1];

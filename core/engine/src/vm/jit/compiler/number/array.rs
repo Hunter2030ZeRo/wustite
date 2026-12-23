@@ -395,14 +395,14 @@ fn aot_only_skips_callback_codegen() {
 
 #[cfg(all(test, feature = "jit-inferno", not(feature = "fuzz")))]
 #[test]
-fn dense_callbacks_match_scalar_order_at_pair_boundaries() {
+fn dense_callbacks_match_scalar_order_at_vector_boundaries() {
     use crate::Source;
     let ctx = &mut Context::default();
     let js = r"
     (function(){
         const vals = [NaN, -0, 0, Infinity, -Infinity, 1, -1, 0.125];
         const fs = [x=>x<0, x=>x<=0, x=>x>0, x=>x>=0, x=>x===0, x=>x!==0, x=>x];
-        for (let n of [128,129,255,257]){
+        for (let n of [128,129,130,131,255,257]){
             const a=Array.from({length:n},(_,i)=>vals[i%8]);
             const m=a.map(x=>(x-0)*3/2);
             for(let i=0;i<n;i++)if(!Object.is(m[i],(a[i]-0)*3/2))return false;

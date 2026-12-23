@@ -139,7 +139,7 @@ impl Cache {
 pub(super) fn compile(plan: &Plan) -> Option<Image> {
     let plan = simplify(plan)?;
     let cache = Cache::new(&plan);
-    let mut w = Writer(Vec::with_capacity(96 + plan.ops.len() * 14));
+    let mut w = Writer::new(Vec::with_capacity(96 + plan.ops.len() * 14));
     let mut traps = Vec::new();
     let mut edges = Vec::new();
     let mut labels = [0; MAX_OPS + 1];

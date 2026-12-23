@@ -61,17 +61,27 @@ impl Writer {
             }
             O::ShiftLeft | O::ShiftRight | O::UnsignedShiftRight => {
                 self.truncate_word(8, b, fail);
-                // CL supplies the low five bits. Preserve the batch count in R8D.
-                self.rr(0x87, 1, 8);
-                self.0.extend([
-                    0xd3,
-                    match kind {
-                        O::ShiftLeft => 0xe0,
-                        O::ShiftRight => 0xf8,
-                        _ => 0xe8,
-                    },
-                ]);
-                self.mov(1, 8);
+                if self.select(super::isa::BMI2) {
+                    // SHLX/SARX/SHRX mask the count to five bits without touching ECX.
+                    let pp = match kind {
+                        O::ShiftLeft => 1,
+                        O::ShiftRight => 2,
+                        _ => 3,
+                    };
+                    self.vex(2, pp, 0xf7, 0, 8, 0);
+                } else {
+                    // CL supplies the low five bits. Preserve the batch count in R8D.
+                    self.rr(0x87, 1, 8);
+                    self.0.extend([
+                        0xd3,
+                        match kind {
+                            O::ShiftLeft => 0xe0,
+                            O::ShiftRight => 0xf8,
+                            _ => 0xe8,
+                        },
+                    ]);
+                    self.mov(1, 8);
+                }
             }
             _ => return None,
         }

@@ -46,7 +46,7 @@ impl Unary {
 
     fn supported(self) -> bool {
         !matches!(self, Self::Floor | Self::Ceil | Self::Trunc)
-            || std::is_x86_feature_detected!("sse4.1")
+            || super::isa::host() & super::isa::SSE41 != 0
     }
 }
 

@@ -4,15 +4,16 @@ use super::{Active, Code, LIMIT, LoopStats, MAX_OPS, NumberCode, Plan, RegionId,
 use crate::vm::{
     CodeBlock,
     jit::{
-        compiler::{NumberPlan, install_text, integer_text},
+        compiler::{Image, NumberPlan, install_text, integer_text, isa},
         structure_map::Input,
     },
 };
 
 // Bump for changes to the bytecode, lowering, frame layouts or return convention.
 // Linux x86-64 SysV only. All integral fields are little endian.
-const MAGIC: &[u8; 8] = b"WIA64L\0\x04";
-const HEADER: usize = MAGIC.len() + 4 + 4;
+const MAGIC: &[u8; 8] = b"WIA64L\0\x05";
+const FEATURES: usize = MAGIC.len() + 4 + 4;
+const HEADER: usize = FEATURES + 1;
 const MAX_TEXT: usize = 64 * 1024;
 
 /// A failure preparing or installing an Inferno loop.
@@ -21,6 +22,9 @@ pub enum AotError {
     /// The requested region is not a supported loop.
     #[error("unsupported Inferno AOT loop")]
     Unsupported,
+    /// The host cannot execute all instructions in this image.
+    #[error("unsupported CPU features in Inferno AOT image")]
+    UnsupportedCpu,
     /// The artifact has an invalid header, length or checksum.
     #[error("invalid or damaged Inferno AOT image")]
     InvalidImage,
@@ -146,15 +150,16 @@ impl CodeBlock {
     pub fn compile_inferno_aot(&self, id: RegionId) -> Result<InfernoAot, AotError> {
         let input = loop_input(self, id).ok_or(AotError::Unsupported)?;
         let plan = LoopPlan::lower(self, input).ok_or(AotError::Unsupported)?;
-        let text = match &plan {
+        let Image(text, required) = match &plan {
             LoopPlan::Integer(p) => integer_text(p),
             LoopPlan::Number(p) => p.inferno_text(),
         }
-        .filter(|t| !t.is_empty() && t.len() <= MAX_TEXT)
+        .filter(|Image(t, _)| !t.is_empty() && t.len() <= MAX_TEXT)
         .ok_or(AotError::Unsupported)?;
         let mut bytes = MAGIC.to_vec();
         bytes.extend(id.0.to_le_bytes());
         bytes.extend((text.len() as u32).to_le_bytes());
+        bytes.push(required);
         bytes.extend(plan.identity(self, input));
         let text_start = bytes.len();
         bytes.extend(text);
@@ -206,7 +211,7 @@ impl InfernoAot {
         let id = RegionId(u32::from_le_bytes(
             bytes[8..12].try_into().map_err(|_| invalid)?,
         ));
-        let len = u32::from_le_bytes(bytes[12..HEADER].try_into().map_err(|_| invalid)?) as usize;
+        let len = u32::from_le_bytes(bytes[12..FEATURES].try_into().map_err(|_| invalid)?) as usize;
         if !(1..=MAX_TEXT).contains(&len) || payload.len() <= HEADER + len {
             return Err(invalid);
         }
@@ -223,6 +228,13 @@ impl InfernoAot {
     /// Rejects incompatible blocks and occupied sites. On failure no code
     /// is installed and the normal interpreter/JIT path remains available.
     pub fn install(&self, block: &CodeBlock) -> Result<(), AotError> {
+        self.install_for_cpu(block, isa::host())
+    }
+
+    fn install_for_cpu(&self, block: &CodeBlock, available: u8) -> Result<(), AotError> {
+        if self.bytes[FEATURES] & !available != 0 {
+            return Err(AotError::UnsupportedCpu);
+        }
         let input = loop_input(block, self.id).ok_or(AotError::Mismatch)?;
         let plan = LoopPlan::lower(block, input).ok_or(AotError::Mismatch)?;
         if self.bytes[HEADER..self.text_start] != plan.identity(block, input) {
@@ -273,7 +285,7 @@ fn reject_bad_layouts_before_mapping() {
     let mut bytes = MAGIC.to_vec();
     bytes.extend(0u32.to_le_bytes());
     bytes.extend(1u32.to_le_bytes());
-    bytes.extend([0, 0]);
+    bytes.extend([0, 0, 0]);
     bytes.extend(crc32fast::hash(&bytes).to_le_bytes());
     for n in 0..bytes.len() {
         assert_eq!(InfernoAot::layout(&bytes[..n]), Err(AotError::InvalidImage));
@@ -285,9 +297,42 @@ fn reject_bad_layouts_before_mapping() {
         bytes[i] ^= 1;
     }
     for len in [0u32, 2, u32::MAX] {
-        bytes[12..HEADER].copy_from_slice(&len.to_le_bytes());
+        bytes[12..FEATURES].copy_from_slice(&len.to_le_bytes());
         bytes.truncate(HEADER + 2);
         bytes.extend(crc32fast::hash(&bytes).to_le_bytes());
         assert_eq!(InfernoAot::layout(&bytes), Err(AotError::InvalidImage));
+    }
+}
+
+#[test]
+fn check_isa_before_installing_or_disabling_jit() {
+    use crate::{Context, Source, builtins::function::OrdinaryFunction};
+    for (expr, feature) in [
+        ("i >>> n", isa::BMI2),
+        ("~i & n", isa::BMI1),
+        ("(i + 0.5) * n", isa::AVX),
+    ] {
+        let src = format!("(function(n){{let s=0;for(let i=0;i<n;i++)s+={expr};return s}})");
+        let f = Context::default()
+            .eval(Source::from_bytes(&src))
+            .unwrap()
+            .as_object()
+            .unwrap();
+        let fun = f.downcast_ref::<OrdinaryFunction>().unwrap();
+        let block = fun.codeblock();
+        let image = block.compile_inferno_aot(RegionId(0)).unwrap();
+        assert_eq!(
+            image.bytes[FEATURES] & feature,
+            isa::host() & feature,
+            "{expr}"
+        );
+        if image.bytes[FEATURES] != 0 {
+            assert_eq!(
+                image.install_for_cpu(block, 0),
+                Err(AotError::UnsupportedCpu)
+            );
+            assert!(!block.jit_loop_stats().next().unwrap().aot_loaded);
+        }
+        image.install(block).unwrap();
     }
 }

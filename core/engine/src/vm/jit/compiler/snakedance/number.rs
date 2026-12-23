@@ -7,7 +7,7 @@ use super::super::{
 use std::mem::offset_of;
 pub(in crate::vm::jit::compiler) fn compile(kernel: Kernel<'_>) -> Option<Image> {
     debug_assert!(kernel.slots <= kernel.width && kernel.width <= super::super::number::N);
-    let mut writer = Writer(Vec::with_capacity(256 + kernel.ops.len() * 24));
+    let mut writer = Writer::new(Vec::with_capacity(256 + kernel.ops.len() * 24));
     let mut labels = [0; MAX_OPS + 2];
     let mut links = Vec::new();
     // Reserve the common index guard fixups up front. Track modified
@@ -140,10 +140,6 @@ pub(in crate::vm::jit::compiler) fn compile(kernel: Kernel<'_>) -> Option<Image>
                 } else {
                     b
                 };
-                let out = if dst == b && a != dst { 15 } else { dst };
-                if a != out {
-                    writer.copy_number(out, a);
-                }
                 let opcode = match kind {
                     O::Add | O::Inc => 0x58,
                     O::Sub | O::Dec => 0x5c,
@@ -151,10 +147,7 @@ pub(in crate::vm::jit::compiler) fn compile(kernel: Kernel<'_>) -> Option<Image>
                     O::Div => 0x5e,
                     _ => return None,
                 };
-                writer.xmm(0xf2, opcode, out, b);
-                if out != dst {
-                    writer.copy_number(dst, out);
-                }
+                writer.scalar_binary(opcode, dst, a, b);
                 dst
             }
             Inst::Rem(dst, key, divisor) => {
@@ -205,11 +198,11 @@ pub(in crate::vm::jit::compiler) fn compile(kernel: Kernel<'_>) -> Option<Image>
     }
     writer.0.extend([0x89, 0xc8, 0xc3]);
     if fail.is_empty() {
-        return Some(Image(writer.0));
+        return Some(writer.finish());
     }
     for at in fail {
         writer.bind(at, writer.0.len());
     }
     writer.0.extend([0x89, 0xc8, 0xf7, 0xd0, 0xc3]); // mov eax,ecx; not eax; ret
-    Some(Image(writer.0))
+    Some(writer.finish())
 }
