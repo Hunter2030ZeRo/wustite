@@ -38,6 +38,8 @@ impl IntrinsicObject for Math {
         };
         let objects = realm.intrinsics().objects();
         let abs = unary(objects.math_abs(), js_string!("abs"), Self::abs);
+        let sign = unary(objects.math_sign(), js_string!("sign"), Self::sign);
+        let clz32 = unary(objects.math_clz32(), js_string!("clz32"), Self::clz32);
         let sqrt = unary(objects.math_sqrt(), js_string!("sqrt"), Self::sqrt);
         let floor = unary(objects.math_floor(), js_string!("floor"), Self::floor);
         let ceil = unary(objects.math_ceil(), js_string!("ceil"), Self::ceil);
@@ -76,7 +78,7 @@ impl IntrinsicObject for Math {
             .static_method(Self::atan2, js_string!("atan2"), 2)
             .static_method(Self::cbrt, js_string!("cbrt"), 1)
             .static_property(js_string!("ceil"), ceil, method)
-            .static_method(Self::clz32, js_string!("clz32"), 1)
+            .static_property(js_string!("clz32"), clz32, method)
             .static_method(Self::cos, js_string!("cos"), 1)
             .static_method(Self::cosh, js_string!("cosh"), 1)
             .static_method(Self::exp, js_string!("exp"), 1)
@@ -94,7 +96,7 @@ impl IntrinsicObject for Math {
             .static_property(js_string!("pow"), pow, method)
             .static_method(Self::random, js_string!("random"), 0)
             .static_method(Self::round, js_string!("round"), 1)
-            .static_method(Self::sign, js_string!("sign"), 1)
+            .static_property(js_string!("sign"), sign, method)
             .static_method(Self::sin, js_string!("sin"), 1)
             .static_method(Self::sinh, js_string!("sinh"), 1)
             .static_property(js_string!("sqrt"), sqrt, method)

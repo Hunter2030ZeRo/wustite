@@ -63,7 +63,7 @@ time, excluding the separate AOT build and load.
   of arrays, typed arrays and primitive strings. The runtime checks live
   descriptors without calling getters. A changed method or accessor can
   force interpreter replay.
-- Recognized straight-line Math calls including abs, sqrt, fround, min,
+- Recognized straight-line Math calls including abs, sign, clz32, sqrt, fround, min,
   max, imul, square, and floor/ceil/trunc on SSE4.1. Primitive strings
   support charAt, charCodeAt and the one-unit substring(i, i+1) pattern.
   Cold string views use UTF-16, widening Latin-1 on entry.

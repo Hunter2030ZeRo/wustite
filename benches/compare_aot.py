@@ -17,6 +17,8 @@ CASES = {
     "typed": "(function(n){let a=new Uint16Array([1,2,3,4]),s=0;for(let i=0;i<n;i++)s+=a[i%4];return s})",
     "rows": "(function(n){let a=[{x:1},{x:2}],s=0;for(let i=0;i<n;i++)s+=a[i%2].x;return s})",
     "field": "(function(n){let o={x:3},s=0;for(let i=0;i<n;i++)s+=o.x;return s})",
+    "sign": "(function(n){let s=0;for(let i=0;i<n;i++)s+=Math.sign(i-47);return s})",
+    "clz32": "(function(n){let s=0;for(let i=0;i<n;i++)s+=Math.clz32(i);return s})",
     "sqrt": "(function(n){let s=0;for(let i=0;i<n;i++)s+=Math.sqrt(i);return s})",
     "min": "(function(n){let s=0;for(let i=0;i<n;i++)s+=Math.min(i,20);return s})",
     "code": "(function(n){let a='가나다라',s=0;for(let i=0;i<n;i++)s+=a.charCodeAt(i%4);return s})",

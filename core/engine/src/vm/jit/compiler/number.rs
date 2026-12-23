@@ -1532,8 +1532,41 @@ impl Writer {
         self.0.extend([0x0f, 0x94, 0xc0]); // sete al for either zero or NaN
         self.xmm(0xf2, 0x2a, dst, 0);
     }
-    pub(super) fn unary_number(&mut self, op: Unary, d: u8, src: u8) {
+    pub(super) fn unary_number(&mut self, op: Unary, d: u8, src: u8, fail: &mut Vec<usize>) {
         match op {
+            Unary::Clz32 => {
+                // R8 is scratch in all three tiers. Use the checked ToUint32
+                // path, then BSR (baseline x86-64). BSR sets ZF for zero
+                // and leaves its destination undefined, so replace it there.
+                self.truncate_word(8, src, fail);
+                self.0.extend([0x45, 0x0f, 0xbd, 0xc0]); // bsr r8d,r8d
+                self.0.extend([0x75, 6, 0x41, 0xb8, 63, 0, 0, 0]); // jnz +6; mov r8d,63
+                self.0.extend([0x41, 0x83, 0xf0, 31]); // msb ^ 31, or 63 ^ 31 = 32
+                self.xmm(0x66, 0x57, d, d);
+                self.xmm(0xf2, 0x2a, d, 8);
+            }
+            Unary::Sign => {
+                // Preserve NaN and both signed zeros. MOVABS and MOVQ keep
+                // the comparison flags live while materializing positive one.
+                self.copy_number(d, src);
+                self.xmm(0x66, 0x57, 15, 15);
+                self.xmm(0x66, 0x2e, d, 15);
+                let unchanged = self.jcc(0x84);
+                self.0.extend([0x49, 0xb8]); // movabs r8,1.0
+                self.0.extend(1f64.to_bits().to_le_bytes());
+                self.0.extend([
+                    0x66,
+                    0x49 | ((d >> 3) << 2),
+                    0x0f,
+                    0x6e,
+                    0xc0 | ((d & 7) << 3),
+                ]); // movq xmmD,r8
+                let positive = self.jcc(0x87);
+                self.xmm(0xf2, 0x5c, 15, d);
+                self.copy_number(d, 15);
+                self.bind(positive, self.0.len());
+                self.bind(unchanged, self.0.len());
+            }
             Unary::Sqrt => self.xmm(0xf2, 0x51, d, src),
             Unary::Fround => {
                 self.xmm(0xf2, 0x5a, d, src);

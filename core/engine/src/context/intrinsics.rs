@@ -1095,6 +1095,8 @@ pub struct IntrinsicObjects {
     array_push: JsFunction,
     array_pop: JsFunction,
     math_abs: JsFunction,
+    math_sign: JsFunction,
+    math_clz32: JsFunction,
     math_sqrt: JsFunction,
     math_floor: JsFunction,
     math_ceil: JsFunction,
@@ -1195,6 +1197,8 @@ impl IntrinsicObjects {
             array_push: JsFunction::empty_intrinsic_function(false),
             array_pop: JsFunction::empty_intrinsic_function(false),
             math_abs: JsFunction::empty_intrinsic_function(false),
+            math_sign: JsFunction::empty_intrinsic_function(false),
+            math_clz32: JsFunction::empty_intrinsic_function(false),
             math_sqrt: JsFunction::empty_intrinsic_function(false),
             math_floor: JsFunction::empty_intrinsic_function(false),
             math_ceil: JsFunction::empty_intrinsic_function(false),
@@ -1269,6 +1273,14 @@ impl IntrinsicObjects {
 
     pub(crate) fn math_abs(&self) -> JsFunction {
         self.math_abs.clone()
+    }
+
+    pub(crate) fn math_sign(&self) -> JsFunction {
+        self.math_sign.clone()
+    }
+
+    pub(crate) fn math_clz32(&self) -> JsFunction {
+        self.math_clz32.clone()
     }
 
     pub(crate) fn math_sqrt(&self) -> JsFunction {

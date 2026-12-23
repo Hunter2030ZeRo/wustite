@@ -197,7 +197,7 @@ pub(in crate::vm::jit::compiler) fn compile(kernel: Kernel<'_>) -> Option<Image>
             Inst::Set(d, bits) => w.literal(d, bits),
             Inst::Unit(d, v) => w.literal(d, f64::from(v).to_bits()),
             Inst::Binary(op, d, a, b) => w.binary_math(op, d, a, b, &mut fail),
-            Inst::Unary(op, d, s) => w.unary_number(op, d, s),
+            Inst::Unary(op, d, s) => w.unary_number(op, d, s, &mut fail),
             Inst::Not(d, s) => w.logical_not(d, s, s, &mut fail),
             Inst::Compare(kind, d, a, b) | Inst::CompareUnits(kind, d, a, b) => {
                 w.compare_numbers(kind, d, a, b)?;

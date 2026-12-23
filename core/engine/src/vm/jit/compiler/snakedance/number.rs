@@ -44,7 +44,7 @@ pub(in crate::vm::jit::compiler) fn compile(kernel: Kernel<'_>) -> Option<Image>
                 d
             }
             Inst::Unary(op, d, src) => {
-                writer.unary_number(op, d, src);
+                writer.unary_number(op, d, src, &mut fail);
                 d
             }
             Inst::Jump(t) => {

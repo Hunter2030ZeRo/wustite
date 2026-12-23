@@ -10,6 +10,8 @@ const POW: u8 = 252;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub(in crate::vm::jit::compiler) enum Unary {
+    Sign = 232,
+    Clz32,
     Abs = 246,
     Sqrt,
     Floor,
@@ -19,7 +21,9 @@ pub(in crate::vm::jit::compiler) enum Unary {
 }
 
 impl Unary {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 8] = [
+        Self::Sign,
+        Self::Clz32,
         Self::Abs,
         Self::Sqrt,
         Self::Floor,
@@ -29,6 +33,8 @@ impl Unary {
     ];
     fn name(self) -> crate::JsString {
         match self {
+            Self::Sign => js_string!("sign"),
+            Self::Clz32 => js_string!("clz32"),
             Self::Abs => js_string!("abs"),
             Self::Sqrt => js_string!("sqrt"),
             Self::Floor => js_string!("floor"),
@@ -54,6 +60,8 @@ pub(super) fn restore(ctx: &Context, tag: u8) -> Option<JsObject> {
         236 => Some(objects.math_imul().into()),
         _ => Some(
             match Unary::ALL.into_iter().find(|&op| op as u8 == tag)? {
+                Unary::Sign => objects.math_sign(),
+                Unary::Clz32 => objects.math_clz32(),
                 Unary::Abs => objects.math_abs(),
                 Unary::Sqrt => objects.math_sqrt(),
                 Unary::Floor => objects.math_floor(),

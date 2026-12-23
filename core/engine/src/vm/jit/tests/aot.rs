@@ -22,6 +22,8 @@ fn cold_images_run_without_jit_or_redecoding() {
     for src in [
         COUNT,
         SUM,
+        "(function(n){let s=0;for(let i=0;i<n;i++)s+=Math.sign(i-47);return s})",
+        "(function(n){let s=0;for(let i=0;i<n;i++)s+=Math.clz32(i);return s})",
         "(function(n){let a=[1,2];let x=0;for(let i=0;i<n;i++)x+=a[i%2];return x;})",
         "(function(n){let a=[{x:1},{x:2}],s=0;for(let i=0;i<n;i++)s+=a[i%2].x;return s})",
         "(function(n){let x=0;for(let i=0;i<n;i++)x+=Math.sqrt(i);return x;})",

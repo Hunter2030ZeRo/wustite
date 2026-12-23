@@ -312,7 +312,7 @@ fn emit(kernel: Kernel<'_>, prefix: &[u8], prelude: &[Inst], program: &[Machine]
             M::Binary(op, d, b) => w.xmm(0xf2, op, d, b),
             M::Transform(op, d, a, b) => w.transform(op, d, a, b, &mut fail)?,
             M::Intrinsic(op, d, a, b) => w.binary_math(op, d, a, b, &mut fail),
-            M::Unary(op, d, s) => w.unary_number(op, d, s),
+            M::Unary(op, d, s) => w.unary_number(op, d, s, &mut fail),
             M::Not(d, slot, s) => w.logical_not(d, slot, s, &mut fail),
             M::Compare(op, d, a, b) => w.compare_numbers(op, d, a, b)?,
             M::Remainder(d, a, b) => w.remainder(d, a, b, &mut fail),

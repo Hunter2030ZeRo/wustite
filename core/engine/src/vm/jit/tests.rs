@@ -1805,6 +1805,47 @@ fn inlined_numeric_leaves_reuse_dead_temporaries_and_keep_live_arguments() {
 }
 
 #[test]
+fn unary_sign_and_clz32_guard_numbers_and_replacements() {
+    for name in ["sign", "clz32"] {
+        let src =
+            format!("(function(x){{let s=0;for(let i=0;i<512;i++)s=Math.{name}(x);return s}})");
+        for value in [
+            "0",
+            "-0",
+            "-0.2",
+            "5e-324",
+            "1",
+            "2",
+            "-1.5",
+            "2147483648",
+            "4294967296",
+            "4294967297",
+            "NaN",
+            "Infinity",
+            "-Infinity",
+            "1e90",
+        ] {
+            let stats = differential_number(&src, value);
+            if name == "sign" || value.parse::<f64>().unwrap().abs() < 1e15 {
+                assert!(stats.number_iterations > 900, "{name} {value}: {stats:?}");
+            }
+        }
+        let ctx = &mut Context::default();
+        let f = function(ctx, &src);
+        call(ctx, &f, 42);
+        ctx.eval(Source::from_bytes(&format!(
+            "let hits=0;Math.{name}=()=>{{hits++;return 77}}"
+        )))
+        .unwrap();
+        assert_eq!(call(ctx, &f, 42), 77.);
+        assert_eq!(
+            ctx.eval(Source::from_bytes("hits")).unwrap().as_i32(),
+            Some(512)
+        );
+    }
+}
+
+#[test]
 fn binary_math_and_nested_arguments_preserve_ieee_and_word_semantics() {
     for expr in [
         "Math.min(x,0)",

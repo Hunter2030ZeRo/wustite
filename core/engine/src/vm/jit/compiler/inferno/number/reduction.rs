@@ -209,7 +209,10 @@ impl Reduction {
         // A failed conversion replays the completed prefix using EAX as
         // the current linear index. Do not speculate across a branch or
         // combine this with stores, cyclic indices or property updates.
-        if graph.nodes.iter().any(|n| matches!(n, Expr::Imul(..)))
+        if graph
+            .nodes
+            .iter()
+            .any(|n| matches!(n, Expr::Imul(..) | Expr::Unary(Unary::Clz32, _)))
             && (graph.stored
                 || graph.property.is_some()
                 || matches!(graph.address, Some(Address::Cyclic(_)))
@@ -752,7 +755,7 @@ impl Reduction {
                     w.copy_number(d, 14);
                     w.xmm(0x66, 0x55, d, regs[src]);
                 }
-                Expr::Unary(op, src) => w.unary_number(op, d, regs[src]),
+                Expr::Unary(op, src) => w.unary_number(op, d, regs[src], fail),
                 Expr::Imul(a, k) => {
                     // EAX, ECX and EDX carry loop state. R8 is scratch.
                     w.truncate_word(8, regs[a], fail);
