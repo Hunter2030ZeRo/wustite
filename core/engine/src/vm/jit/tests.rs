@@ -1869,3 +1869,38 @@ fn nested_math_checks_both_methods_and_replays_effects_once() {
         Some(512)
     );
 }
+
+#[test]
+fn inline_math_wrappers_guard_the_actual_closure_and_intrinsics() {
+    let src = "(function(f){let s=0;for(let i=0;i<1024;i++)s+=f(i);return s})";
+    for (leaf, sites) in [
+        ("(k=>x=>Math.abs(x-k))(3)", 2),
+        ("x=>Math.max(-30,Math.min(30,x))", 3),
+        ("x=>Math.imul(x+3,Math.abs(x-5))", 3),
+    ] {
+        let st = differential_number(src, leaf);
+        assert!(
+            st.inlined_calls == sites && st.number_iterations > 1900,
+            "{leaf} {st:?}"
+        );
+    }
+    let ctx = &mut Context::default();
+    let f = function(ctx, src);
+    let a = ctx
+        .eval(Source::from_bytes("let make=k=>x=>Math.abs(x-k);make(0)"))
+        .unwrap();
+    assert_eq!(call(ctx, &f, a), 523776.);
+    assert_eq!(stats(&f).inlined_calls, 2);
+    let b = ctx.eval(Source::from_bytes("make(1)")).unwrap();
+    assert_eq!(call(ctx, &f, b.clone()), 522754.);
+    ctx.eval(Source::from_bytes(
+        "let hits=0;Object.defineProperty(Math,'abs',{get(){hits++;return ()=>7}})",
+    ))
+    .unwrap();
+    assert_eq!(call(ctx, &f, b), 7168.);
+    assert_eq!(
+        ctx.eval(Source::from_bytes("hits")).unwrap().as_i32(),
+        Some(1024)
+    );
+    differential_number(src, "(Math=>x=>Math.abs(x))({abs:x=>x+42})");
+}

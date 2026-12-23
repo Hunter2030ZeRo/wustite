@@ -1045,7 +1045,7 @@ impl NumberCode {
             inlined_calls: if plan.math.is_some() || plan.text.is_some() || plan.stack.is_some() {
                 input.summary.calls
             } else {
-                u32::from(plan.guard.is_some())
+                plan.guard.as_ref().map_or(0, |guard| guard.sites)
             },
             ..Default::default()
         };

@@ -1,5 +1,6 @@
 //! Specialize a straight-line leaf from its structure map. Retain only
 //! immutable metadata and property names, never a GC object or row pointer.
+use super::math::{self, LeafStep};
 use super::{Action, Context, FIELDS, Inst, JsValue, Kind, N, O, V, VIEWS, field};
 use crate::{
     JsObject, JsString,
@@ -149,6 +150,8 @@ pub(super) struct Guard {
     names: Vec<JsString>,
     arity: usize,
     captures: Vec<u32>,
+    math: Option<math::Guard>,
+    pub(super) sites: u32,
 }
 
 impl Guard {
@@ -169,6 +172,9 @@ impl Guard {
         }
         if !Rc::ptr_eq(&self.map, &code.structure_map) {
             return None;
+        }
+        if let Some(math) = &self.math {
+            math.check_leaf(ctx, &function, self.arity)?;
         }
         // A code block is shared by closures with different environments.
         // Fetch the actual bindings after checking identity on every entry.
@@ -299,11 +305,36 @@ impl Expansion<'_> {
         if map.instructions.len() > 32 {
             return None;
         }
-        let (expr, result) = map.leaf_expression()?;
+        let mut steps = [None; 32];
+        let mut math = None;
+        let (expr, result) = if let Some(expr) = map.leaf_expression() {
+            expr
+        } else {
+            let guard = math::Calls::leaf(code, map, &mut steps)?;
+            let end = map
+                .instructions
+                .iter()
+                .position(|f| matches!(f.action, Action::Result(_)))?;
+            let Action::Result(result) = map.instructions[end].action else {
+                return None;
+            };
+            if map.instructions.get(end + 1)?.action != Action::CheckReturn
+                || map.instructions.get(end + 2)?.action != Action::Return
+                || map.instructions[end.checked_sub(1)?].action != Action::Pop(result)
+                || !matches!(steps[end.checked_sub(2)?],Some(LeafStep::Apply(_,r,_,_)) if r == result)
+            {
+                return None;
+            }
+            math = Some(guard);
+            (&map.instructions[..end - 1], result)
+        };
         // A later argument may reuse any earlier register. Capture each
         // non-final numeric argument exactly where its push occurred.
         let mut args = [None; 3];
         let arity = 1 + usize::from(call.second.is_some()) + usize::from(call.third.is_some());
+        if let Some(guard) = &math {
+            guard.check_leaf(self.ctx, &fun, arity)?;
+        }
         for (i, reg) in [Some(call.argument), call.second, call.third]
             .into_iter()
             .flatten()
@@ -329,7 +360,8 @@ impl Expansion<'_> {
         let arg = args[0]?;
         let dst = self.slot(call.result)?;
         let mut out = Vec::new();
-        let mut slots = [None; 24];
+        let mut slots = [None; 32];
+        let mut sites = 1;
         let mut projected = false;
         let mut numeric = false;
         let mut names = Vec::new();
@@ -342,6 +374,16 @@ impl Expansion<'_> {
         let mut live = [0u32; 32];
         let mut mask = 1u32.checked_shl(result)?;
         for (at, fact) in expr.iter().enumerate().rev() {
+            if let Some(step) = steps[at] {
+                match step {
+                    LeafStep::Kill(d) => mask &= !(1 << d),
+                    LeafStep::Save(d, a) => mask = (mask & !(1 << d)) | (1 << a),
+                    LeafStep::Apply(_, d, a, b) => mask = (mask & !(1 << d)) | (1 << a) | (1 << b),
+                    LeafStep::Skip => {}
+                }
+                live[at] = mask;
+                continue;
+            }
             match fact.action {
                 Action::Define(id) => {
                     let def = map.value(id)?;
@@ -376,6 +418,26 @@ impl Expansion<'_> {
                 Some(free as u8)
             };
 
+            if let Some(step) = steps[at] {
+                match step {
+                    LeafStep::Skip => {}
+                    LeafStep::Kill(r) => slots[r as usize] = None,
+                    // Saved values are aliases. Liveness keeps the original
+                    // physical lane reserved across nested argument evaluation.
+                    LeafStep::Save(d, a) => slots[d as usize] = Some(slots[a as usize]?),
+                    LeafStep::Apply(op, d, a, b) => {
+                        let output = if at + 1 == expr.len() {
+                            dst
+                        } else {
+                            scratch()?
+                        };
+                        out.push(op.apply(output, slots[a as usize]?, slots[b as usize]?));
+                        slots[d as usize] = Some(output);
+                        sites += 1;
+                    }
+                }
+                continue;
+            }
             let (register, slot) = match fact.action {
                 Action::Define(id) => {
                     let def = map.value(id)?;
@@ -419,7 +481,7 @@ impl Expansion<'_> {
                         scratch()?
                     };
                     match op.kind {
-                        O::Named(ic) if a == arg && arity == 1 => {
+                        O::Named(ic) if math.is_none() && a == arg && arity == 1 => {
                             let key = names.len() as u32;
                             names.push(code.ic.get(ic as usize)?.name.clone());
                             match self.ops[source] {
@@ -514,6 +576,8 @@ impl Expansion<'_> {
             return None;
         }
         Some(Guard {
+            math,
+            sites,
             captures,
             target,
             map: Rc::clone(&code.structure_map),

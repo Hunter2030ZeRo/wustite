@@ -75,7 +75,7 @@ pub(in crate::vm::jit::compiler) enum Binary {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Method {
+pub(super) enum Method {
     Unary(Unary),
     Binary(Binary),
     Square,
@@ -128,6 +128,49 @@ impl Guard {
         }
         self.check_object(ctx, &Target::Binding(self.binding, None).load(ctx)?)
     }
+    pub(super) fn check_leaf(
+        &self,
+        ctx: &Context,
+        fun: &crate::builtins::function::OrdinaryFunction,
+        arity: usize,
+    ) -> Option<()> {
+        // The inlined function contributes one more active frame at the
+        // Math call. Resolve Math in that closure, never in the caller.
+        let code = fun.codeblock();
+        let limits = &ctx.vm.runtime_limits;
+        if ctx.vm.frames.len().saturating_add(ctx.vm.host_call_depth) >= limits.recursion_limit()
+            || ctx
+                .vm
+                .stack
+                .stack
+                .len()
+                .checked_add(2 + arity + code.register_count as usize + self.depth)?
+                >= limits.stack_size_limit()
+            || !matches!(
+                code.bindings.get(self.binding as usize)?.scope(),
+                boa_ast::scope::BindingLocatorScope::GlobalObject
+            )
+        {
+            return None;
+        }
+        let realm = fun.realm();
+        let env = fun
+            .environments
+            .current_declarative_ref(realm.environment())?;
+        let global = realm.global_object();
+        if env.with() || env.poisoned() || !global.is_ordinary() {
+            return None;
+        }
+        let object = global
+            .try_borrow()
+            .ok()?
+            .properties()
+            .get(&js_string!("Math").into())?
+            .value()?
+            .as_object()?;
+        self.check_object(ctx, &object)
+    }
+
     fn check_object(&self, ctx: &Context, object: &JsObject) -> Option<()> {
         if !JsObject::equals(object, &restore(ctx, MATH)?) {
             return None;
@@ -167,7 +210,41 @@ pub(super) struct Calls {
     pub(super) temps: usize,
 }
 
+// A small leaf has at most 24 registers. Model saved arguments as
+// additional virtual registers in the same 32-bit liveness set.
+#[derive(Clone, Copy)]
+pub(super) enum LeafStep {
+    Kill(u32),
+    Save(u32, u32),
+    Apply(Method, u32, u32, u32),
+    Skip,
+}
+
 impl Calls {
+    pub(super) fn leaf(
+        block: &crate::vm::CodeBlock,
+        map: Input<'_>,
+        steps: &mut [Option<LeafStep>; 32],
+    ) -> Option<Guard> {
+        let calls = Self::parse(block, map, true)?;
+        if calls.temps > 8 {
+            return None;
+        }
+        let index = |v| match v {
+            Value::Reg(r) => r,
+            Value::Temp(n) => 24 + n as u32,
+        };
+        for (dst, step) in steps.iter_mut().zip(calls.steps) {
+            *dst = step.map(|s| match s {
+                Step::Object(r, _) => LeafStep::Kill(r),
+                Step::Skip => LeafStep::Skip,
+                Step::Save(d, r) => LeafStep::Save(index(d), r),
+                Step::Apply(op, d, a, b) => LeafStep::Apply(op, index(d), index(a), index(b)),
+            });
+        }
+        Some(calls.guard)
+    }
+
     pub(super) fn read(ctx: &Context, map: Input<'_>) -> Option<Self> {
         let calls = Self::parse(&ctx.vm.frame().code_block, map, false)?;
         calls.guard.check(ctx)?;
@@ -383,7 +460,7 @@ impl Calls {
     }
 }
 impl Method {
-    fn apply(self, d: u8, a: u8, b: u8) -> Inst {
+    pub(super) fn apply(self, d: u8, a: u8, b: u8) -> Inst {
         match self {
             Self::Unary(op) => Inst::Unary(op, d, a),
             Self::Binary(op) => Inst::Binary(op, d, a, b),
