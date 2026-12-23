@@ -7,7 +7,8 @@
   const fileURLToPath = (value) => host("path", String(value));
   const pathToFileURL = (path) => new URL(host("url", path));
   const dirname = (file) => host("dirname", file);
-  const builtin = (name) => builtins.get(name.startsWith("node:") ? name.slice(5) : name);
+  const builtin = (name) =>
+    builtins.get(name) ?? builtins.get(name.startsWith("node:") ? name.slice(5) : name);
   const isBuiltin = (name) => typeof name === "string" && builtin(name) !== undefined;
 
   function resolve(name, parent, options) {
@@ -103,6 +104,7 @@
       throw error;
     }
   }
+  for (const name of ["wusrt:ffi", "node:ffi", "bun:ffi"]) builtins.set(name, WusRT.ffi);
   builtins.set("module", Module);
   builtins.set("process", process);
   builtins.set("child_process", { spawn });

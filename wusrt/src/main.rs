@@ -1,6 +1,7 @@
 //! `WusRT` runs JavaScript modules in Wustite. The host owns all terminal and process handles.
 mod commonjs;
 mod fetch;
+mod ffi;
 mod host;
 mod loader;
 mod process;
@@ -31,6 +32,9 @@ struct Cli {
 enum Action {
     #[command(about = "Run a JavaScript or TypeScript module with local user privileges")]
     Run {
+        /// Allow trusted code to load and call native C libraries.
+        #[arg(long)]
+        allow_ffi: bool,
         /// Entry module.
         file: PathBuf,
         /// Arguments passed to the application.
@@ -41,9 +45,13 @@ enum Action {
 
 fn main() -> ExitCode {
     let Cli {
-        command: Action::Run { file, args },
+        command: Action::Run {
+            file,
+            args,
+            allow_ffi,
+        },
     } = Cli::parse();
-    match run(&file, args) {
+    match run(&file, args, allow_ffi) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             drop(writeln!(io::stderr(), "wrt: {err}"));
@@ -52,7 +60,11 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(file: &std::path::Path, arguments: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
+fn run(
+    file: &std::path::Path,
+    arguments: Vec<String>,
+    allow_ffi: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     rustls::crypto::ring::default_provider()
         .install_default()
         .map_err(|_| "cannot install TLS provider")?;
@@ -70,7 +82,7 @@ fn run(file: &std::path::Path, arguments: Vec<String>) -> Result<(), Box<dyn std
         file.display().to_string(),
     ];
     argv.extend(arguments);
-    let result = execute(&mut context, &loader, &file, &argv);
+    let result = execute(&mut context, &loader, &file, &argv, allow_ffi);
     // Restore the terminal even if a JS error interrupts the renderer.
     drop(context.remove_data::<host::Host>());
     result.map_err(|err| err.into_erased(&mut context).into())
@@ -81,6 +93,7 @@ fn execute(
     loader: &Loader,
     file: &std::path::Path,
     argv: &[String],
+    allow_ffi: bool,
 ) -> JsResult<()> {
     boa_runtime::register(
         (
@@ -99,6 +112,7 @@ fn execute(
     let values = JsValue::from_json(&serde_json::json!(argv), ctx)?;
     ctx.register_global_property(js_string!("__argv"), values, Attribute::CONFIGURABLE)?;
     ctx.eval(Source::from_bytes(include_str!("bootstrap.js")))?;
+    ffi::install(ctx, allow_ffi)?;
     commonjs::install(ctx)?;
     let module = loader.load(file, ctx)?;
     let promise = module.load_link_evaluate(ctx);

@@ -85,6 +85,9 @@ impl Loader {
             )
         };
         let code = match path.to_str() {
+            Some("node:ffi" | "bun:ffi" | "wusrt:ffi") => {
+                builtin("node:ffi", "dlopen,FFIType,suffix,enabled")
+            }
             Some("node:child_process") => builtin("child_process", "spawn"),
             Some("node:module") => {
                 builtin("module", "Module,createRequire,isBuiltin,builtinModules")
@@ -164,7 +167,7 @@ impl Loader {
         }
         let spec = request.specifier().to_std_string_escaped();
         let path = match spec.as_str() {
-            "wusrt:opentui" => PathBuf::from(&spec),
+            "wusrt:opentui" | "node:ffi" | "bun:ffi" | "wusrt:ffi" => PathBuf::from(&spec),
             _ if matches!(
                 spec.strip_prefix("node:").unwrap_or(&spec),
                 "process" | "module" | "child_process" | "url"

@@ -113,3 +113,32 @@ fn commonjs_package_conditions_cycles_and_esm_identity() {
         );
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ffi_requires_opt_in_and_preserves_native_representations() {
+    let denied = fixture("ffi.mjs");
+    assert!(
+        !denied.status.success() && String::from_utf8_lossy(&denied.stderr).contains("--allow-ffi")
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fixture.so");
+    assert!(
+        Command::new("cc")
+            .args(["-shared", "-fPIC", "tests/fixtures/ffi.c", "-o"])
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_wrt"))
+        .args(["run", "--allow-ffi", "tests/fixtures/ffi.mjs"])
+        .arg(path)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success() && String::from_utf8_lossy(&out.stdout).contains("passed"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

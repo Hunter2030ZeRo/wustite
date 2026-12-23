@@ -20,6 +20,8 @@ boa_engine = { workspace = true, features = ["intl_bundled", "annex-b"] }
 boa_runtime = { workspace = true, features = ["process"] }
 serde_json.workspace = true
 url.workspace = true
+libffi = "=5.1.0"
+libloading = "0.8.9"
 cow-utils.workspace = true
 rustls.workspace = true
 boa_gc.workspace = true
