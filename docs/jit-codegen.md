@@ -97,6 +97,18 @@ or an internal branch disqualifies this optimization. The emitter leaves
 one full iteration for the normal tier to reconstruct scratch values and
 tags before a poll or exit. The same proof applies to Inferno-only AOT.
 
+### Variable shifts
+
+When both operands use the same register, all three emitters share one
+checked conversion. For a counted loop, Inferno can also use the exact
+nonnegative i32 induction variable directly as the shift count. The left
+operand must be that same counter or a constant whose low word can be
+computed at compile time. BMI2 masks the count to five bits, and the
+unsigned result of `>>>` is zero-extended before conversion back to Number.
+The prefix leaves the final iteration to the checked loop as usual.
+A wrapped address cannot serve as a linear count. Such loops and hosts
+without BMI2 keep the ordinary checked path.
+
 ### Measurements
 
 Median user cycles per additional iteration using the

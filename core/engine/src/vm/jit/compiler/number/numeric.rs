@@ -64,7 +64,7 @@ impl Writer {
         // Break the legacy conversion's dependency on the old high lane.
         self.xmm(0x66, 0x57, dst, dst);
         if kind == O::UnsignedShiftRight {
-            self.unsigned_to_number(dst);
+            self.unsigned_to_number(dst, 0);
         } else {
             self.xmm(0xf2, 0x2a, dst, 0);
         }
@@ -106,16 +106,15 @@ impl Writer {
                 );
             }
             O::ShiftLeft | O::ShiftRight | O::UnsignedShiftRight => {
-                self.truncate_word(8, b, fail);
-                if self.select(super::isa::BMI2) {
-                    // SHLX/SARX/SHRX mask the count to five bits without touching ECX.
-                    let pp = match kind {
-                        O::ShiftLeft => 1,
-                        O::ShiftRight => 2,
-                        _ => 3,
-                    };
-                    self.vex(2, pp, 0xf7, 0, 8, 0);
+                // A self-shift needs only one checked ToUint32 conversion.
+                let count = if a == b {
+                    0
                 } else {
+                    self.truncate_word(8, b, fail);
+                    8
+                };
+                if !self.bmi_shift(kind, 0, 0, count) {
+                    self.mov(8, count);
                     // CL supplies the low five bits. Preserve the batch count in R8D.
                     self.rr(0x87, 1, 8);
                     self.0.extend([
@@ -134,20 +133,42 @@ impl Writer {
         if kind == O::UnsignedShiftRight {
             // Even a zero shift must zero-extend before signed i64 conversion.
             self.rr(0x89, 0, 0);
-            self.unsigned_to_number(dst);
+            self.unsigned_to_number(dst, 0);
         } else {
             self.xmm(0xf2, 0x2a, dst, 0);
         }
         Some(())
     }
 
-    fn unsigned_to_number(&mut self, dst: u8) {
+    // SHLX/SARX/SHRX mask the count to five bits without touching ECX.
+    pub(in crate::vm::jit::compiler) fn bmi_shift(
+        &mut self,
+        kind: O,
+        dst: u8,
+        value: u8,
+        count: u8,
+    ) -> bool {
+        let pp = match kind {
+            O::ShiftLeft => 1,
+            O::ShiftRight => 2,
+            O::UnsignedShiftRight => 3,
+            _ => return false,
+        };
+        if !self.select(super::isa::BMI2) {
+            return false;
+        }
+        self.vex(2, pp, 0xf7, dst, count, value);
+        true
+    }
+
+    // Convert a zero-extended u32 via signed i64.
+    pub(in crate::vm::jit::compiler) fn unsigned_to_number(&mut self, dst: u8, src: u8) {
         self.0.extend([
             0xf2,
-            0x48 | ((dst >> 3) << 2),
+            0x48 | ((dst >> 3) << 2) | (src >> 3),
             0x0f,
             0x2a,
-            0xc0 | ((dst & 7) << 3),
+            0xc0 | ((dst & 7) << 3) | (src & 7),
         ]);
     }
 
@@ -167,7 +188,7 @@ impl Writer {
                 self.rex(0, data);
                 if kind == Kind::U32 {
                     self.0.extend([0x8b, 0x04, 0x80 | base]); // mov eax,[base+rax*4]
-                    self.unsigned_to_number(dst);
+                    self.unsigned_to_number(dst, 0);
                 } else {
                     let (opcode, scale) = match kind {
                         Kind::I8 => (0xbe, 0),

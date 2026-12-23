@@ -16,6 +16,8 @@ enum Expr {
     Store(u8, Id),
     Property,
     Induction,
+    // Shift a known low word (or the induction variable itself) by i.
+    Shift(O, Option<u32>),
     First(u8),
     Field(u8),
     Constant(u64),
@@ -262,7 +264,11 @@ impl Reduction {
             }
         }
         if matches!(graph.address, Some(Address::Cyclic(_)))
-            && (graph.property.is_some() || graph.nodes.contains(&Expr::Induction))
+            && (graph.property.is_some()
+                || graph
+                    .nodes
+                    .iter()
+                    .any(|n| matches!(n, Expr::Induction | Expr::Shift(..))))
         {
             return None;
         }
@@ -321,6 +327,14 @@ impl Reduction {
                 self.nodes.len() - 1
             });
         N + id
+    }
+
+    fn constant_word(&self, id: Id) -> Option<u32> {
+        let Expr::Constant(bits) = *self.nodes.get(id.checked_sub(N)?)? else {
+            return None;
+        };
+        let n = f64::from_bits(bits);
+        (n > i64::MIN as f64 && n < -(i64::MIN as f64)).then_some(n as i64 as u32)
     }
 
     fn number(&mut self, v: Value) -> Option<Id> {
@@ -467,19 +481,26 @@ impl Reduction {
                     let a = self.number(get(s))?;
                     Value::Number(self.define(Expr::Unary(op, a)))
                 }
+                Inst::Math(
+                    kind @ (O::ShiftLeft | O::ShiftRight | O::UnsignedShiftRight),
+                    _,
+                    a,
+                    b,
+                ) if matches!(get(b), Value::Index) => {
+                    let value = match get(a) {
+                        Value::Index => None,
+                        Value::Number(id) => Some(self.constant_word(id)?),
+                        _ => return None,
+                    };
+                    Value::Number(self.define(Expr::Shift(kind, value)))
+                }
                 Inst::Binary(Binary::Imul, _, a, b) => {
                     let lhs = self.number(get(a))?;
                     let rhs = self.number(get(b))?;
-                    let constant = |id: Id| {
-                        let Expr::Constant(bits) = *self.nodes.get(id.checked_sub(N)?)? else {
-                            return None;
-                        };
-                        let n = f64::from_bits(bits);
-                        (n > i64::MIN as f64 && n < -(i64::MIN as f64)).then_some(n as i64 as u32)
-                    };
-                    let (value, k) = constant(rhs)
+                    let (value, k) = self
+                        .constant_word(rhs)
                         .map(|k| (lhs, k))
-                        .or_else(|| constant(lhs).map(|k| (rhs, k)))?;
+                        .or_else(|| self.constant_word(lhs).map(|k| (rhs, k)))?;
                     Value::Number(self.define(Expr::Imul(value, k)))
                 }
                 Inst::Binary(op @ (Binary::Min | Binary::Max), _, a, b) => {
@@ -599,6 +620,7 @@ impl Reduction {
                 | Expr::Element(..)
                 | Expr::Constant(_)
                 | Expr::Induction
+                | Expr::Shift(..)
                 | Expr::Field(_)
                 | Expr::First(_) => {}
                 Expr::Unary(_, a) | Expr::Imul(a, _) => last[a] = last[a].max(id),
@@ -764,6 +786,26 @@ impl Reduction {
                     w.xmm(0x66, 0x55, d, regs[src]);
                 }
                 Expr::Unary(op, src) => w.unary_number(op, d, regs[src], fail),
+                Expr::Shift(kind, value) => {
+                    // EAX holds the exact linear index. R8D is scratch and
+                    // a 32-bit BMI2 write always clears its upper half.
+                    let src = if let Some(bits) = value {
+                        w.0.extend([0x41, 0xb8]); // mov r8d, imm32
+                        w.0.extend(bits.to_le_bytes());
+                        8
+                    } else {
+                        0
+                    };
+                    if !w.bmi_shift(kind, 8, src, 0) {
+                        return None;
+                    }
+                    w.xmm(0x66, 0x57, d, d);
+                    if kind == O::UnsignedShiftRight {
+                        w.unsigned_to_number(d, 8);
+                    } else {
+                        w.xmm(0xf2, 0x2a, d, 8);
+                    }
+                }
                 Expr::Imul(a, k) => {
                     // EAX, ECX and EDX carry loop state. R8 is scratch.
                     w.truncate_word(8, regs[a], fail);
@@ -1292,6 +1334,54 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn induction_shifts_preserve_counts_and_frame_across_word_boundaries() {
+        use crate::vm::jit::compiler::x64::isa;
+        for op in [O::ShiftLeft, O::ShiftRight, O::UnsignedShiftRight] {
+            for src in [0, 3] {
+                let ops = [
+                    STEP,
+                    EXIT,
+                    Inst::Set(3, (-4_294_967_313.5f64).to_bits()),
+                    Inst::Math(op, 4, src, 0),
+                    Inst::Math(O::Add, 5, 5, 4),
+                ];
+                with_kernel(&ops, &[], |kernel| {
+                    if isa::host() & isa::BMI2 == 0 {
+                        assert!(prefix(kernel).is_none());
+                        return;
+                    }
+                    assert_ne!(prefix(kernel).unwrap().finish().1 & isa::BMI2, 0);
+                    let run = compare(kernel);
+                    for start in [-1., 0., 0.5, 30., 31., 62., 2_147_483_610.] {
+                        for limit in [1, 2, 33, 65, 257] {
+                            let mut f = Frame {
+                                limit,
+                                ..Frame::default()
+                            };
+                            f.values[0] = start;
+                            f.values[1] = (start + 130.).min(f64::from(i32::MAX));
+                            f.values[5] = 0.125;
+                            run(f);
+                        }
+                    }
+                });
+            }
+        }
+        // A cyclic address wraps EAX. It cannot double as the linear count.
+        let ops = [
+            STEP,
+            EXIT,
+            Inst::Rem(2, 0, 3),
+            Inst::Index(3, 0, 2),
+            Inst::Math(O::ShiftLeft, 4, 0, 0),
+            Inst::Math(O::Add, 5, 5, 4),
+        ];
+        with_kernel(&ops, &[(6, Kind::F64)], |k| {
+            assert!(Reduction::read(k).is_none());
+        });
     }
 
     #[test]
