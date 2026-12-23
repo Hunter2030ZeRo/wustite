@@ -97,7 +97,7 @@ xsum = ["dep:xsum"]
 native-backtrace = []
 
 # Enable support for JIT compilation
-jit = ["jit-graviton"]
+jit = ["jit-inferno"]
 jit-graviton = ["snakedance"]
 jit-inferno = ["jit-graviton"]
 # Explicit ahead-of-time compilation and trusted local loading of scalar loops.

@@ -8,8 +8,8 @@ original bytecode format and does not store loop metadata.
 | --------------------------- | ---------------------------------------------------- |
 | structure-map               | Interpreter with static analysis and inspection APIs |
 | snakedance                  | Direct x86-64 emission                               |
-| jit or jit-graviton         | Graviton, local optimization and direct emission     |
-| jit-inferno                 | Inferno, loop specialization and value numbering     |
+| jit-graviton                | Graviton, local optimization and direct emission     |
+| jit or jit-inferno          | Inferno, loop specialization and value numbering     |
 
 The old Cargo feature names `jit-cranelift` and `jit-llvm` select Graviton
 and Inferno respectively. All three tiers use the built-in encoder.
@@ -473,7 +473,7 @@ cargo test --locked -p boa_engine --lib --features snakedance vm::jit
 cargo test --locked -p boa_engine --lib --features jit-inferno
 export CARGO_PROFILE_RELEASE_LTO=false
 export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
-for features in structure-map snakedance jit jit-inferno
+for features in structure-map snakedance jit-graviton jit
 do
     cargo run --locked --release -p boa_engine --features "$features" --example snakedance
     cargo run --locked --release -p boa_engine --features "$features" --example trace_region
@@ -601,13 +601,13 @@ The table shows microseconds per warm call. Each of the 25 processes
 checked all 18 results against the interpreter. The driver verified matching
 checksums across binaries.
 
-| Case | Previous | Adaptive | SnakeDance | Graviton | Inferno |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Eight shapes | 612.6 | 226.6 | 225.7 | 232.5 | 223.4 |
-| UTF-16 comparison | 5,785.6 | 105.8 | 132.1 | 106.1 | 101.7 |
-| Array writes | 2,570.9 | 38.5 | 39.4 | 38.4 | 38.5 |
-| Object writes | 1,786.6 | 15.0 | 14.9 | 14.9 | 14.9 |
-| Binary callback | 4,989.4 | 22.4 | 28.6 | 21.9 | 21.8 |
+| Case              | Previous | Adaptive | SnakeDance | Graviton | Inferno |
+| ----------------- | -------: | -------: | ---------: | -------: | ------: |
+| Eight shapes      |    612.6 |    226.6 |      225.7 |    232.5 |   223.4 |
+| UTF-16 comparison |  5,785.6 |    105.8 |      132.1 |    106.1 |   101.7 |
+| Array writes      |  2,570.9 |     38.5 |       39.4 |     38.4 |    38.5 |
+| Object writes     |  1,786.6 |     15.0 |       14.9 |     14.9 |    14.9 |
+| Binary callback   |  4,989.4 |     22.4 |       28.6 |     21.9 |    21.8 |
 
 The geometric mean of previous time divided by current time was 2.95
 across the 18 cases and 1.01 across the original 13 alone. Four added
@@ -653,10 +653,10 @@ were discarded and the current engine was rebuilt. All three measured
 binaries had distinct hashes.
 
 | Workload group | Cases | Adaptive | SnakeDance | Graviton | Inferno |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Added coverage | 7 | 84.74× | 78.67× | 85.04× | 84.59× |
-| Previous suite | 18 | 1.004× | 0.928× | 1.011× | 1.048× |
-| Combined | 25 | 3.48× | 3.22× | 3.50× | 3.58× |
+| -------------- | ----: | -------: | ---------: | -------: | ------: |
+| Added coverage |     7 |   84.74× |     78.67× |   85.04× |  84.59× |
+| Previous suite |    18 |   1.004× |     0.928× |   1.011× |  1.048× |
+| Combined       |    25 |    3.48× |      3.22× |    3.50× |   3.58× |
 
 Each column uses the previous adaptive build as its baseline and the
 geometric mean of per-case speedups. The seven new cases went from
