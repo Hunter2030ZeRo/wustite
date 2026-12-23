@@ -201,7 +201,7 @@ incremental = false
 # The release profile, used for `cargo build --release`.
 [profile.release]
 # Enables "fat" LTO, for faster release builds
-lto = "fat"
+lto = "thin"
 # Makes sure that all code is compiled together, for LTO
 codegen-units = 1
 # Strips debug information and symbols from the binary, reducing its size
@@ -220,7 +220,7 @@ opt-level = 1
 # The benchmark profile, used for `cargo bench`.
 [profile.bench]
 # Enables "fat" LTO, for faster benchmark builds
-lto = "fat"
+lto = "thin"
 # Makes sure that all code is compiled together, for LTO
 codegen-units = 1
 
