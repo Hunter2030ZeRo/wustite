@@ -22,6 +22,7 @@ enum Expr {
     Unary(Unary, Id),
     Binary(O, Id, Id),
     Extremum(bool, Id, Id),
+    Imul(Id, u32),
 }
 
 #[derive(Clone, Copy)]
@@ -205,6 +206,17 @@ impl Reduction {
         };
         let mut leaves = Vec::new();
         graph.paths(kernel, state, step + header + 1, &mut leaves)?;
+        // A failed conversion replays the completed prefix using EAX as
+        // the current linear index. Do not speculate across a branch or
+        // combine this with stores, cyclic indices or property updates.
+        if graph.nodes.iter().any(|n| matches!(n, Expr::Imul(..)))
+            && (graph.stored
+                || graph.property.is_some()
+                || matches!(graph.address, Some(Address::Cyclic(_)))
+                || graph.exits.len() != 1)
+        {
+            return None;
+        }
         let visible = (1u16 << kernel.slots) - 1;
         for leaf in &leaves {
             if !matches!(leaf.slots[index as usize], Value::Index) {
@@ -443,6 +455,21 @@ impl Reduction {
                     let a = self.number(get(s))?;
                     Value::Number(self.define(Expr::Unary(op, a)))
                 }
+                Inst::Binary(Binary::Imul, _, a, b) => {
+                    let lhs = self.number(get(a))?;
+                    let rhs = self.number(get(b))?;
+                    let constant = |id: Id| {
+                        let Expr::Constant(bits) = *self.nodes.get(id.checked_sub(N)?)? else {
+                            return None;
+                        };
+                        let n = f64::from_bits(bits);
+                        (n > i64::MIN as f64 && n < -(i64::MIN as f64)).then_some(n as i64 as u32)
+                    };
+                    let (value, k) = constant(rhs)
+                        .map(|k| (lhs, k))
+                        .or_else(|| constant(lhs).map(|k| (rhs, k)))?;
+                    Value::Number(self.define(Expr::Imul(value, k)))
+                }
                 Inst::Binary(op @ (Binary::Min | Binary::Max), _, a, b) => {
                     let lhs = self.number(get(a))?;
                     let rhs = self.number(get(b))?;
@@ -563,7 +590,7 @@ impl Reduction {
                 | Expr::Induction
                 | Expr::Field(_)
                 | Expr::First(_) => {}
-                Expr::Unary(_, a) => last[a] = last[a].max(id),
+                Expr::Unary(_, a) | Expr::Imul(a, _) => last[a] = last[a].max(id),
                 Expr::Binary(_, a, b) | Expr::Extremum(_, a, b) => {
                     last[a] = last[a].max(id);
                     last[b] = last[b].max(id);
@@ -726,6 +753,14 @@ impl Reduction {
                     w.xmm(0x66, 0x55, d, regs[src]);
                 }
                 Expr::Unary(op, src) => w.unary_number(op, d, regs[src]),
+                Expr::Imul(a, k) => {
+                    // EAX, ECX and EDX carry loop state. R8 is scratch.
+                    w.truncate_word(8, regs[a], fail);
+                    w.0.extend([0x45, 0x69, 0xc0]); // imul r8d,r8d,imm32
+                    w.0.extend(k.to_le_bytes());
+                    w.xmm(0x66, 0x57, d, d);
+                    w.xmm(0xf2, 0x2a, d, 8);
+                }
                 Expr::Extremum(min, a, b) => w.extremum(min, d, regs[a], regs[b]),
                 Expr::Binary(op, a, b) => binary(w, op, d, regs[a], regs[b])?,
             }
@@ -1242,6 +1277,39 @@ mod tests {
                     other.values.map(f64::to_bits)
                 );
             }
+        }
+    }
+
+    #[test]
+    fn immediate_imul_keeps_index_and_replays_at_the_first_bad_conversion() {
+        for (a, b) in [(3, 4), (4, 3)] {
+            let ops = [
+                STEP,
+                EXIT,
+                Inst::Index(3, 0, 0),
+                Inst::Set(4, 2_654_435_761.75f64.to_bits()),
+                Inst::Binary(Binary::Imul, 4, a, b),
+                Inst::Math(O::Add, 5, 5, 4),
+            ];
+            with_kernel(&ops, &[(6, Kind::F64)], |kernel| {
+                let run = compare(kernel);
+                for x in [-1.5, 4_294_967_295., f64::NAN, f64::INFINITY, 1e90] {
+                    let data = [0., 3., -4., x, -0., 2., 7., 0.];
+                    for limit in [2, 4, 6, 16] {
+                        let mut f = Frame {
+                            limit,
+                            ..Frame::default()
+                        };
+                        f.tags[6] = 7;
+                        f.values[1] = data.len() as f64;
+                        f.views[0] = View {
+                            data: data.as_ptr().cast(),
+                            len: data.len() as u64,
+                        };
+                        run(f);
+                    }
+                }
+            });
         }
     }
 

@@ -5,7 +5,12 @@ impl Writer {
     // Truncating to i64 then taking the low word implements ToUint32 for
     // finite inputs in range. CVTTSD2SI returns i64::MIN for unordered or
     // out-of-range inputs. CMP with 1 overflows exactly for that sentinel.
-    fn truncate_word(&mut self, out: u8, src: u8, fail: &mut Vec<usize>) {
+    pub(in crate::vm::jit::compiler) fn truncate_word(
+        &mut self,
+        out: u8,
+        src: u8,
+        fail: &mut Vec<usize>,
+    ) {
         self.0.extend([
             0xf2,
             0x48 | ((out >> 3) << 2) | (src >> 3),
