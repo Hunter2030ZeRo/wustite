@@ -442,6 +442,10 @@ impl<'a> Input<'a> {
                 }
                 Action::Pop(_) if call.is_some_and(|c| c.result_at == i) => {}
                 Action::Jump(_) if i + 1 == code.len() => {}
+                // A post-call store can consume an expanded result. The
+                // backend still has to prove destination and alias safety.
+                Action::StoreNamed { .. } | Action::StoreElement { .. }
+                    if call.is_some_and(|c| i > c.result_at) => {}
                 // A forward branch following the result cannot skip the call.
                 Action::Jump(pc)
                     if call.is_some_and(|c| i > c.result_at) && pc > f.pc && pc <= self.tail => {}

@@ -2274,7 +2274,7 @@ fn mixed_string_and_regexp_intrinsics_guard_live_methods() {
 fn mixed_inlines_numeric_leaves_at_the_call_pc() {
     for (src, sites) in [
         (
-            "(function(n){function mix(x,y,z){return (x*y+z)/(y+1)}const o={x:0};let s=0;for(let i=0;i<n;i++){o.x=mix(i,2,i+3);s+=o.x}return s})",
+            "(function(n){function mix(x,y,z){return (x*y+z)/(y+1)}const o={x:0};let s=0;for(let i=0;i<n;i++){o.x=mix(i,2,i+3);o.y=o.x;s+=o.y}return s})",
             1,
         ),
         (
@@ -2307,7 +2307,7 @@ fn mixed_closure_captures_and_targets_are_live() {
     let ctx = &mut Context::default();
     let f = function(
         ctx,
-        "function work(n,f){let o={x:0},s=0;for(let i=0;i<n;i++){o.x=f(i);s+=o.x}return s}work",
+        "function work(n,f){let o={x:0},s=0;for(let i=0;i<n;i++){o.x=f(i);o.y=o.x;s+=o.y}return s}work",
     );
     let mut eval = |s: &str| {
         ctx.eval(Source::from_bytes(s))
@@ -2354,4 +2354,54 @@ fn mixed_property_updates_preserve_conversions_and_short_circuiting() {
     ctx.runtime_limits_mut().set_loop_iteration_limit(u64::MAX);
     assert_eq!(call(ctx, &f, 512), expected);
     assert!(stats(&f).mixed_iterations > 400, "{:?}", stats(&f));
+}
+
+#[test]
+fn number_leaf_store_and_readback_share_one_batch() {
+    for src in [
+        "(function(n){function mix(x,y,z){return (x*y+z)/(y+1)} const o={x:0}; let s=0; for(let i=0;i<n;i++){o.x=mix(i,2,i+3);s+=o.x} return s+o.x})",
+        "(function(n){const k=3,f=x=>x*k+2;const o={x:0};let s=0;for(let i=0;i<n;i++){o.x=f(i);s+=o.x}return s+o.x})",
+        "(function(n){const f=x=>x*2+1;let a=new Uint8Array(32),s=0;for(let i=0;i<n;i++){a[i&31]=f(i);s+=a[i&31]}return s+a[0]})",
+    ] {
+        let ctx = &mut Context::default();
+        let f = function(ctx, src);
+        ctx.runtime_limits_mut().set_loop_iteration_limit(100000);
+        let reference = call(ctx, &f, 66000);
+        ctx.runtime_limits_mut().set_loop_iteration_limit(u64::MAX);
+        assert_eq!(call(ctx, &f, 66000), reference, "{src}");
+        let s = stats(&f);
+        assert!(
+            s.inlined_calls > 0 && s.number_iterations > 65000 && s.mixed_iterations == 0,
+            "{src} {s:?}"
+        );
+    }
+}
+
+#[test]
+fn number_inlined_stores_recheck_closure_and_destination() {
+    let ctx = &mut Context::default();
+    let f = function(
+        ctx,
+        "function write(n,f,o){let s=0;for(let i=0;i<n;i++){o.x=f(i);s+=o.x}return s}write",
+    );
+    let mut eval = |s: &str| {
+        ctx.eval(Source::from_bytes(s))
+            .unwrap()
+            .as_number()
+            .unwrap()
+    };
+    assert_eq!(
+        eval("function make(k){return x=>x+k}let obj={x:0};write(512,make(1),obj)"),
+        131328.
+    );
+    assert!(stats(&f).number_iterations > 400, "{:?}", stats(&f));
+    assert_eq!(eval("write(512,make(4),obj)"), 132864.);
+    assert_eq!(
+        eval(
+            "let hits=0;Object.defineProperty(obj,'x',{set(v){hits++},get(){return 3}});write(512,make(2),obj)"
+        ),
+        1536.
+    );
+    assert_eq!(eval("hits"), 512.);
+    assert_eq!(eval("write(512,x=>x<10,{x:1})"), 10.);
 }

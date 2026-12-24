@@ -384,7 +384,11 @@ impl Plan {
                 }
                 Action::StoreNamed { object, value, .. }
                 | Action::StoreElement { object, value, .. }
-                    if counted && sink.is_none() && call.is_none() && math.is_none() =>
+                    if counted
+                        && sink.is_none()
+                        && math.is_none()
+                        && text.is_none()
+                        && call.is_none_or(|c| pos > c.result_at) =>
                 {
                     ctx?;
                     let mut root = slot(object)?;

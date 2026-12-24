@@ -123,6 +123,13 @@ fn print_stats(
             counters.profiled_hot,
             counters.admitted_at
         )?;
+        if counters.number_iterations != 0 && counters.inlined_calls != 0 {
+            writeln!(
+                out,
+                "number_iterations={} inline_sites={}",
+                counters.number_iterations, counters.inlined_calls
+            )?;
+        }
         if counters.mixed_compilations != 0 {
             writeln!(
                 out,

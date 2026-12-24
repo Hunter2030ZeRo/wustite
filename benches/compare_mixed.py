@@ -117,15 +117,21 @@ def sample(binary, mode, path, n, expected, env, extended):
     sites = int(fields.get("mixed_expressions", 0))
     if output.count("loop=") != 1 or fields["result"] != expected:
         raise ValueError(f"{mode} expected {expected}, got {output}")
-    if mode != "previous" and not (0.99 * n < mixed <= n and sum(hits) == mixed and sites):
-        raise ValueError(f"{mode} mixed coverage dropped: {output}")
-    if mode in TIERS and hits[TIERS.index(mode)] != mixed:
+    number = int(fields.get("number_iterations", 0))
+    if mode != "previous":
+        if path.stem == "function":
+            if not (0.99 * n < number <= n and sum(hits) == number and int(fields["inline_sites"])):
+                raise ValueError(f"{mode} lost composed Number lowering: {output}")
+        elif not (0.99 * n < mixed <= n and sum(hits) == mixed and sites):
+            raise ValueError(f"{mode} mixed coverage dropped: {output}")
+    if mode in TIERS and hits[TIERS.index(mode)] != sum(hits):
         raise ValueError(f"incorrect tier for {mode}: {output}")
     row = [int(fields["call_ns"]), *hits, mixed, sites, int(fields.get("side_exits", 0))]
     if extended:
-        if mode != "previous" and any(int(fields[key]) < mixed for key in REQUIRED[path.stem]):
+        if mode != "previous" and mixed and any(int(fields[key]) < mixed for key in REQUIRED[path.stem]):
             raise ValueError(f"{mode} missed fast path: {output}")
         row.extend(int(fields.get(key, 0)) for key in COUNTERS)
+        row.append(number)
     return row
 
 
@@ -144,7 +150,7 @@ def main():
         env.pop(key, None)
     modes = ["previous", "adaptive", *TIERS]
     writer = csv.writer(sys.stdout, lineterminator="\n")
-    extra = COUNTERS if args.extended else ()
+    extra = (*COUNTERS, "number_iterations") if args.extended else ()
     writer.writerow(["case", "n", "round", "mode", "result", "call_ns", *TIERS,
                      "mixed_iterations", "mixed_expressions", "side_exits", *extra])
     with tempfile.TemporaryDirectory() as tmp:
