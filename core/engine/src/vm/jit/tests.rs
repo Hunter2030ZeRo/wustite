@@ -2831,3 +2831,26 @@ fn path_jit_paired_arms_keep_signed_zero_and_exit_before_coercion() {
     );
     assert!(paths(&f).type_exits > s.type_exits);
 }
+
+#[test]
+fn path_jit_unavoidable_store_does_not_interrupt_hot_arms() {
+    let ctx = &mut Context::default();
+    let f = function(
+        ctx,
+        "(function(n){let o={},i=0,s=0;do{let x=i&255;if((x&1)<1){s+=x*3+7}else{s+=x/2-11}o.x=i;i++;}while(i<n);return s+o.x;})",
+    );
+    let n = 10000;
+    let sum: f64 = (0..n)
+        .map(|i| {
+            let x = f64::from(i & 255);
+            if i % 2 == 0 {
+                x * 3. + 7.
+            } else {
+                x / 2. - 11.
+            }
+        })
+        .sum();
+    assert_eq!(call(ctx, &f, n), sum + f64::from(n - 1));
+    let s = paths(&f);
+    assert!(s.paired_executions > 9900, "{s:?}");
+}

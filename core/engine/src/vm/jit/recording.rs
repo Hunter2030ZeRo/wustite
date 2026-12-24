@@ -60,23 +60,7 @@ impl Recording {
         } else {
             super::structure_map::local::action(&frame.code_block, pc)
         };
-        if matches!(
-            action,
-            Action::Call
-                | Action::CallZero
-                | Action::CallOne
-                | Action::CallTwo
-                | Action::CallThree
-                | Action::Opaque
-                | Action::Discard
-                | Action::StoreNamed { .. }
-                | Action::StoreElement { .. }
-                | Action::Push(_)
-                | Action::Pop(_)
-                | Action::Result(_)
-                | Action::Return
-                | Action::CheckReturn
-        ) {
+        if interrupts(action) {
             return false;
         }
         self.path.push((pc, next));
@@ -85,31 +69,61 @@ impl Recording {
     }
 }
 
-/// Keep the straight loop path free of recording. An internal comparison
-/// may bypass even an unsupported cold arm.
-pub(super) fn has_branch(map: Input<'_>) -> bool {
-    let facts = map.instructions;
+fn interrupts(action: Action) -> bool {
+    matches!(
+        action,
+        Action::Call
+            | Action::CallZero
+            | Action::CallOne
+            | Action::CallTwo
+            | Action::CallThree
+            | Action::Opaque
+            | Action::Discard
+            | Action::StoreNamed { .. }
+            | Action::StoreElement { .. }
+            | Action::Push(_)
+            | Action::Pop(_)
+            | Action::Result(_)
+            | Action::Return
+            | Action::CheckReturn
+    )
+}
+
+/// A path can skip an unsupported cold arm, but a mandatory effect
+/// would cancel every recording and interrupt the finer-grained path JIT.
+/// Overestimate reachability: even a jump in dead code may cover an effect.
+pub(super) fn can_record_branch(map: Input<'_>) -> bool {
     let mut body = false;
-    for f in facts {
-        match f.action {
-            Action::Count if body => return false,
-            Action::Count => body = true,
-            Action::Compute(s)
-                if body
-                    && map.operation_site(s).is_some_and(|s| {
-                        matches!(
-                            s.kind,
-                            Operation::JumpUnlessLess(_)
-                                | Operation::JumpUnlessLessEqual(_)
-                                | Operation::JumpUnlessGreater(_)
-                                | Operation::JumpUnlessGreaterEqual(_)
-                        )
-                    }) =>
-            {
-                return true;
+    let mut branch = false;
+    let mut furthest = map.head;
+    for f in map.instructions {
+        let target = match f.action {
+            Action::Count if body => return branch,
+            Action::Count => {
+                body = true;
+                continue;
             }
-            _ => {}
+            Action::Jump(t) => t,
+            Action::Compute(id) => match map.operation_site(id).map(|op| op.kind) {
+                Some(
+                    Operation::JumpUnlessLess(t)
+                    | Operation::JumpUnlessLessEqual(t)
+                    | Operation::JumpUnlessGreater(t)
+                    | Operation::JumpUnlessGreaterEqual(t),
+                ) => {
+                    branch |= body;
+                    t
+                }
+                Some(Operation::JumpIf(t, _)) => t,
+                _ => continue,
+            },
+            action if furthest <= f.pc && interrupts(action) => return false,
+            _ => continue,
+        };
+        // An exit from the loop cannot rejoin at the original backedge.
+        if target <= map.tail {
+            furthest = furthest.max(target);
         }
     }
-    false
+    branch
 }

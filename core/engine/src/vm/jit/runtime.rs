@@ -15,7 +15,7 @@ use super::structure_map::{RegionId, RegionSummary};
 use super::{
     compiler::{Code, NumberCode},
     lowering::{Frame, LIMIT, MAX_OPS, Plan, SIDE_UNIT, SLOTS},
-    recording::{Recording, has_branch},
+    recording::{Recording, can_record_branch},
 };
 use crate::Context;
 use payback::{Calibration, Forecast};
@@ -518,7 +518,7 @@ fn run_ready(
             state.decodes.set(state.decodes.get() + 1);
             // Only a path with an interior branch can need another pass.
             // Straight regions retain the compact lowered plan alone.
-            if policy() != Policy::Direct && has_branch(local.view()) {
+            if policy() != Policy::Direct && can_record_branch(local.view()) {
                 state.region.get_or_init(|| Box::new(local)).view()
             } else {
                 decoded = local;
@@ -646,7 +646,7 @@ fn run_ready(
         }
         active
     } else {
-        if trace.is_none() && has_branch(source()) {
+        if trace.is_none() && can_record_branch(source()) {
             // Normal interpreter dispatch records exactly one iteration. A
             // cancelled recording must warm up again instead of spinning.
             state.hits.set(0);
