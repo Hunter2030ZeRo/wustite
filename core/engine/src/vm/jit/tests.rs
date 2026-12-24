@@ -1996,6 +1996,10 @@ fn mixed_counted_loops_match_vm_at_polls_and_forward_edges() {
             231,
         ),
         (
+            "(function(n){let s=0;for(let i=0;i<n;i++){let obj={a:i,b:i+1};let a=[obj.a,obj.b];s+=a[i&1]}return s})",
+            319,
+        ),
+        (
             "(function(n){const r=/a([0-9]+)/;let s=0;for(let i=0;i<n;i++){let m=r.exec('a58');s+=Number(m[1])+m[0].length}return s})",
             312,
         ),
@@ -2069,4 +2073,38 @@ fn mixed_cache_cannot_run_in_aot_only_mode() {
     ctx.enable_inferno_aot_only();
     assert_eq!(call(ctx, &f, 512), expected);
     assert_eq!(stats(&f).iterations, before.iterations);
+}
+
+#[test]
+fn mixed_computed_slots_observe_key_conversions_and_descriptor_changes() {
+    for setup in [
+        "let o={a:1},k='a';",
+        "let o=Object.create({a:1}),k='a';",
+        "let o={a:1},k={toString(){calls++;return 'a'}};",
+        "let o={a:1},k=Symbol();o[k]=1;",
+        "let o=[1],k=0;",
+        "let o={a:1},k='a';Object.defineProperty(o,k,{writable:false});",
+        "let o=new Proxy({a:1},{get(t,k){calls++;return t[k]},set(t,k,v){calls++;t[k]=v;return true}}),k='a';",
+    ] {
+        let src = format!(
+            "(function(n){{let calls=0,s=0;{setup}for(let i=0;i<n;i++){{o[k]+=i;s+=o[k]}}return s+calls}})"
+        );
+        let ctx = &mut Context::default();
+        let f = function(ctx, &src);
+        ctx.runtime_limits_mut().set_loop_iteration_limit(1000);
+        let reference = call(ctx, &f, 301);
+        ctx.runtime_limits_mut().set_loop_iteration_limit(u64::MAX);
+        assert_eq!(call(ctx, &f, 301), reference, "{src}");
+        assert!(stats(&f).mixed_iterations > 200, "{src} {:?}", stats(&f));
+    }
+    let ctx = &mut Context::default();
+    let f = function(
+        ctx,
+        "(function(n){let o={a:1},k='a',s=0;for(let i=0;i<n;i++){if(i===88) Object.defineProperty(o,k,{writable:false});o[k]+=1;s+=o[k]}return s})",
+    );
+    assert_eq!(
+        call(ctx, &f, 200),
+        f64::from((2..=89).sum::<i32>()) + 112. * 89.
+    );
+    assert!(stats(&f).mixed_iterations > 150, "{:?}", stats(&f));
 }

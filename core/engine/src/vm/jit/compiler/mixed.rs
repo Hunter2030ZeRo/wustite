@@ -13,6 +13,7 @@ use crate::{
         opcode::OPCODE_HANDLERS,
     },
 };
+use crate::{object::shape::slot::SlotAttributes, property::PropertyKey, vm::Instruction};
 use std::{
     any::Any,
     ops::ControlFlow,
@@ -24,7 +25,95 @@ type Handler = fn(&mut Context, usize) -> ControlFlow<CompletionRecord>;
 enum Effect {
     Copy(usize, usize),
     Integer(usize, i32),
+    Read {
+        preserves_key: bool,
+        dst: u32,
+        base: u32,
+        key: u32,
+        fallback: Handler,
+    },
+    Write {
+        base: u32,
+        key: u32,
+        src: u32,
+        fallback: Handler,
+    },
     Vm(Handler),
+}
+
+impl Effect {
+    fn lower(code: &CodeBlock, map: Input<'_>, i: usize) -> Option<Self> {
+        let f = map.instructions[i];
+        let opcode = code.bytecode.bytes[f.pc as usize];
+        let fallback = OPCODE_HANDLERS[opcode as usize];
+        Some(match f.action {
+            Action::Define(id) => {
+                let value = map.value(id)?;
+                let dst = value.register as usize;
+                match value.origin {
+                    ValueOrigin::Integer(x) => Effect::Integer(dst, x),
+                    ValueOrigin::Move(src) => Effect::Copy(dst, src.register as usize),
+                    _ => Effect::Vm(fallback),
+                }
+            }
+            Action::Compute(id) if map.operation_site(id)?.kind == O::Element => {
+                let op = map.operation_site(id)?;
+                Effect::Read {
+                    preserves_key: false,
+                    dst: map.value(op.output?)?.register,
+                    base: op.lhs.register,
+                    key: op.rhs?.register,
+                    fallback,
+                }
+            }
+            Action::StoreElement { object, key, value } => Effect::Write {
+                base: object,
+                key,
+                src: value,
+                fallback,
+            },
+            Action::Opaque if Opcode::decode(opcode) == Opcode::GetPropertyByValuePush => {
+                let (
+                    Instruction::GetPropertyByValuePush {
+                        object,
+                        key,
+                        receiver,
+                        dst,
+                    },
+                    _,
+                ) = code.bytecode.next_instruction(f.pc as usize)
+                else {
+                    return None;
+                };
+                if u32::from(object) == u32::from(receiver) {
+                    Effect::Read {
+                        preserves_key: true,
+                        dst: dst.into(),
+                        base: object.into(),
+                        key: key.into(),
+                        fallback,
+                    }
+                } else {
+                    Effect::Vm(fallback)
+                }
+            }
+            Action::Opaque | Action::Call => match Opcode::decode(opcode) {
+                Opcode::StoreEmptyObject
+                | Opcode::StoreNewArray
+                | Opcode::StoreRegexp
+                | Opcode::DefineOwnPropertyByName
+                | Opcode::DefineOwnPropertyByValue
+                | Opcode::PushValueToArray
+                | Opcode::PushElisionToArray
+                | Opcode::ConcatToString
+                | Opcode::ToPropertyKey
+                | Opcode::Call
+                | Opcode::New => Effect::Vm(fallback),
+                _ => return None,
+            },
+            _ => Effect::Vm(fallback),
+        })
+    }
 }
 
 struct Step {
@@ -101,17 +190,7 @@ impl Plan {
                     _ => continue,
                 },
                 Action::Jump(t) => t,
-                Action::Opaque
-                    if Opcode::decode(code.bytecode.bytes[f.pc as usize])
-                        == Opcode::GetPropertyByValuePush =>
-                {
-                    continue;
-                }
-                Action::Opaque
-                | Action::Count
-                | Action::Return
-                | Action::CheckReturn
-                | Action::Call => return None,
+                Action::Count | Action::Return | Action::CheckReturn => return None,
                 _ => continue,
             };
             if t <= f.pc || t > tail.pc {
@@ -133,19 +212,7 @@ impl Plan {
             let mut steps = Vec::with_capacity(end - start);
             for i in start..end {
                 let f = facts[i];
-                let opcode = code.bytecode.bytes[f.pc as usize];
-                let vm = Effect::Vm(OPCODE_HANDLERS[opcode as usize]);
-                let effect = if let Action::Define(id) = f.action {
-                    let value = map.value(id)?;
-                    let dst = value.register as usize;
-                    match value.origin {
-                        ValueOrigin::Integer(x) => Effect::Integer(dst, x),
-                        ValueOrigin::Move(src) => Effect::Copy(dst, src.register as usize),
-                        _ => vm,
-                    }
-                } else {
-                    vm
-                };
+                let effect = Effect::lower(code, map, i)?;
                 steps.push(Step {
                     pc: f.pc,
                     next: facts[i + 1].pc,
@@ -176,6 +243,55 @@ impl Plan {
     }
 }
 
+// Guard the live descriptor on each access. A computed key can change
+// between iterations, and the preceding operation may have run JS. Keep
+// coercion, misses, exotic receivers and accessors on the original handler.
+fn read(ctx: &mut Context, dst: u32, base: u32, key: u32, preserves_key: bool) -> Option<()> {
+    let object = ctx.vm.get_register(base as usize).as_object()?;
+    let key = ctx.vm.get_register(key as usize);
+    // GetPropertyByValuePush writes back a canonical string for an index.
+    let result = if !preserves_key && object.is_array() {
+        let index = u32::try_from(key.as_i32()?).ok()?;
+        object
+            .try_borrow()
+            .ok()?
+            .properties()
+            .get_dense_property(index)?
+    } else if object.is_ordinary() {
+        // An own named data slot already has a canonical string key. The
+        // compound-assignment opcode therefore need not convert it again.
+        let name = PropertyKey::String(key.as_string()?);
+        let obj = object.try_borrow().ok()?;
+        let slot = obj.shape().lookup(&name)?;
+        if slot.attributes.is_accessor_descriptor() {
+            return None;
+        }
+        obj.properties().storage.get(slot.index as usize)?.clone()
+    } else {
+        return None;
+    };
+    ctx.vm.set_register(dst as usize, result);
+    Some(())
+}
+
+fn write(ctx: &Context, base: u32, key: u32, src: u32) -> Option<()> {
+    let object = ctx.vm.get_register(base as usize).as_object()?;
+    if !object.is_ordinary() {
+        return None;
+    }
+    let name = PropertyKey::String(ctx.vm.get_register(key as usize).as_string()?);
+    let mut obj = object.try_borrow_mut().ok()?;
+    let slot = obj.shape().lookup(&name)?;
+    if slot.attributes.is_accessor_descriptor()
+        || !slot.attributes.contains(SlotAttributes::WRITABLE)
+    {
+        return None;
+    }
+    *obj.properties_mut().storage.get_mut(slot.index as usize)? =
+        ctx.vm.get_register(src as usize).clone();
+    Some(())
+}
+
 struct Run<'a> {
     ctx: &'a mut Context,
     plan: &'a Plan,
@@ -200,7 +316,21 @@ impl Run<'_> {
             match step.effect {
                 Effect::Copy(d, s) => ctx.vm.set_register(d, ctx.vm.get_register(s).clone()),
                 Effect::Integer(d, x) => ctx.vm.set_register(d, x.into()),
-                Effect::Vm(handler) => {
+                Effect::Read {
+                    dst,
+                    base,
+                    key,
+                    preserves_key,
+                    ..
+                } if read(ctx, dst, base, key, preserves_key).is_some() => {}
+                Effect::Write { base, key, src, .. } if write(ctx, base, key, src).is_some() => {}
+                Effect::Read {
+                    fallback: handler, ..
+                }
+                | Effect::Write {
+                    fallback: handler, ..
+                }
+                | Effect::Vm(handler) => {
                     // Handlers decode operands at the supplied offset and set
                     // the PC before any call, getter or exception can observe it.
                     self.completion = handler(ctx, step.pc as usize);
