@@ -28,7 +28,7 @@ impl Active {
         let plan = Plan::read(block, input)?;
         #[cfg(feature = "jit-timing")]
         timing::lowered();
-        let tier = Code::initial_tier()?;
+        let tier = crate::vm::jit::compiler::initial_tier()?;
         let code = Code::compile(&plan, tier)?;
         let mut stats = LoopStats {
             mixed_compilations: 1,

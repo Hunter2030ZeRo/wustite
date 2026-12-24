@@ -2405,3 +2405,129 @@ fn number_inlined_stores_recheck_closure_and_destination() {
     assert_eq!(eval("hits"), 512.);
     assert_eq!(eval("write(512,x=>x<10,{x:1})"), 10.);
 }
+
+fn paths(f: &JsObject) -> super::TraceStats {
+    f.downcast_ref::<OrdinaryFunction>()
+        .unwrap()
+        .codeblock()
+        .jit_trace_stats()
+}
+
+#[test]
+fn path_jit_follows_branches_outside_loops() {
+    for (comparison, less, equal, greater) in [
+        ("<", true, false, false),
+        ("<=", true, true, false),
+        (">", false, false, true),
+        (">=", false, true, true),
+    ] {
+        let ctx = &mut Context::default();
+        let f = function(
+            ctx,
+            &format!("(function(x){{ if(x {comparison} 5) return x*3+4; return x/2-7; }})"),
+        );
+        for i in 0..400 {
+            let (x, yes) = match i % 4 {
+                0 => (2., less),
+                1 => (5., equal),
+                2 => (9., greater),
+                _ => (f64::NAN, false),
+            };
+            let actual = call(ctx, &f, x);
+            let expected = if yes { x * 3. + 4. } else { x / 2. - 7. };
+            assert!(actual == expected || (actual.is_nan() && expected.is_nan()));
+        }
+        let s = paths(&f);
+        assert!(
+            s.executions.iter().sum::<u64>() > 250 && s.side_traces > 0 && s.branch_exits > 0,
+            "{comparison} {s:?}"
+        );
+    }
+}
+
+#[test]
+fn path_jit_splits_at_effects_and_preserves_coercion() {
+    let ctx = &mut Context::default();
+    let f = function(
+        ctx,
+        "(function(x){let y=x*3+4; globalThis.hits++; return y*2-7;})",
+    );
+    ctx.eval(Source::from_bytes("globalThis.hits=0")).unwrap();
+    for i in 0..256 {
+        assert_eq!(call(ctx, &f, i), f64::from(i) * 6. + 1.);
+    }
+    let before = paths(&f);
+    assert!(before.executions.iter().sum::<u64>() > 350, "{before:?}");
+    let object = ctx
+        .eval(Source::from_bytes("({valueOf(){hits+=10; return 2;}})"))
+        .unwrap();
+    assert_eq!(call(ctx, &f, object), 13.);
+    assert_eq!(
+        ctx.eval(Source::from_bytes("hits")).unwrap().as_number(),
+        Some(267.)
+    );
+    assert!(paths(&f).type_exits > before.type_exits);
+    let throwing = ctx
+        .eval(Source::from_bytes("({valueOf(){hits++; throw 1;}})"))
+        .unwrap();
+    assert!(f.call(&JsValue::undefined(), &[throwing], ctx).is_err());
+    assert_eq!(
+        ctx.eval(Source::from_bytes("hits")).unwrap().as_number(),
+        Some(268.)
+    );
+}
+
+#[test]
+fn path_jit_cached_code_respects_limits_and_aot() {
+    let ctx = &mut Context::default();
+    let f = function(ctx, "(function(x){return x*3/2;})");
+    for i in 0..160 {
+        assert_eq!(call(ctx, &f, i), f64::from(i) * 1.5);
+    }
+    assert_eq!(call(ctx, &f, -0.0).to_bits(), (-0.0f64).to_bits());
+    let before = paths(&f);
+    assert!(before.instructions > 0, "{before:?}");
+    ctx.runtime_limits_mut().set_loop_iteration_limit(100);
+    assert_eq!(call(ctx, &f, 4), 6.);
+    assert_eq!(paths(&f), before);
+    #[cfg(feature = "inferno-aot")]
+    {
+        ctx.runtime_limits_mut().set_loop_iteration_limit(u64::MAX);
+        ctx.enable_inferno_aot_only();
+        assert_eq!(call(ctx, &f, 8), 12.);
+        assert_eq!(paths(&f), before);
+    }
+}
+
+#[test]
+fn path_jit_spans_long_expressions_inside_called_functions() {
+    let ctx = &mut Context::default();
+    let leaf = function(
+        ctx,
+        "(function(x){let t=x*x+x*x+x*x+x*x+x*x;t=t*5-11;t=t/2+1;t=t*3+7;return t*5-11;})",
+    );
+    // Force an eager structure map before the first path is recorded.
+    let _ = leaf
+        .downcast_ref::<OrdinaryFunction>()
+        .unwrap()
+        .codeblock()
+        .structure_map();
+    let caller = function(ctx, "(function(f,x){let v=f(x);return v*2+3;})");
+    for i in 0..4400 {
+        let x = f64::from(i % 97);
+        let result = caller
+            .call(&JsValue::undefined(), &[leaf.clone().into(), x.into()], ctx)
+            .unwrap();
+        let t = (5. * x * x * 5. - 11.) / 2. + 1.;
+        assert_eq!(
+            result.as_number(),
+            Some(((t * 3. + 7.) * 5. - 11.) * 2. + 3.)
+        );
+    }
+    let s = paths(&leaf);
+    assert!(s.instructions > 4400 * 12, "{s:?}");
+    #[cfg(all(feature = "jit-inferno", not(feature = "jit-number-bench")))]
+    assert!(s.executions[2] > 0, "{s:?}");
+    let outer = paths(&caller);
+    assert!(outer.instructions > 4400, "{outer:?}");
+}

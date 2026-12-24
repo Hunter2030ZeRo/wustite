@@ -1,0 +1,273 @@
+//! Synchronous path recording, independent of loop admission. A call, store,
+//! backedge or unsupported opcode ends a transaction before the effect. The
+//! next frame or continuation can immediately start its own recording.
+use super::compiler::{
+    initial_tier,
+    trace::{Outcome, Trace},
+};
+use crate::{
+    Context,
+    vm::{CodeBlock, Opcode},
+};
+use std::cell::{Cell, OnceCell, RefCell};
+
+const MAX_SITES: usize = 24;
+const MAX_PATHS: usize = 3;
+const MAX_LENGTH: usize = 20;
+
+/// Per-code-block native path counters, independent of whole-loop counters.
+/// Array indices are `SnakeDance`, Graviton and Inferno respectively.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct TraceStats {
+    /// Attempts to record a new path.
+    pub recordings: u64,
+    /// Native images installed, including recompilation at a higher tier.
+    pub compilations: [u64; 3],
+    /// Successful native transactions per tier.
+    pub executions: [u64; 3],
+    /// Bytecodes covered by committed transactions.
+    pub instructions: u64,
+    /// New alternative paths installed for existing sites.
+    pub side_traces: u64,
+    /// Entries that fell back to the VM after a branch mismatch.
+    pub branch_exits: u64,
+    /// Entries that fell back to the VM after a type mismatch.
+    pub type_exits: u64,
+}
+
+#[derive(Default)]
+pub(super) struct Profile {
+    heat: Cell<u8>,
+    // Last two rejected PCs, encoded plus one. Avoid borrowing the path
+    // table for common singleton operations like the loop test.
+    skipped: Cell<[u32; 2]>,
+    cache: OnceCell<RefCell<Box<Cache>>>,
+}
+
+impl std::fmt::Debug for Profile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Paths")
+            .field("heat", &self.heat)
+            .finish_non_exhaustive()
+    }
+}
+
+impl CodeBlock {
+    /// A snapshot of the code block's synchronous path JIT counters.
+    #[must_use]
+    pub fn jit_trace_stats(&self) -> TraceStats {
+        self.jit_profile
+            .paths
+            .cache
+            .get()
+            .map_or_else(TraceStats::default, |cache| cache.borrow().stats)
+    }
+}
+
+#[derive(Default)]
+struct Cache {
+    stats: TraceStats,
+    sites: Vec<Site>,
+}
+
+#[derive(Default)]
+struct Site {
+    pc: u32,
+    heat: u8,
+    paths: Vec<Trace>,
+    failures: u8,
+    preferred: usize,
+}
+
+#[derive(Default)]
+pub(in crate::vm) struct Recorder {
+    code: u64,
+    base: u32,
+    pcs: Vec<u32>,
+    used: usize,
+}
+
+impl Recorder {
+    #[inline]
+    pub(in crate::vm) fn dispatch(&mut self, ctx: &mut Context, op: Opcode) -> bool {
+        let start = matches!(
+            op,
+            Opcode::Add
+                | Opcode::Sub
+                | Opcode::Mul
+                | Opcode::Div
+                | Opcode::JumpIfNotLessThan
+                | Opcode::JumpIfNotGreaterThan
+                | Opcode::JumpIfNotLessThanOrEqual
+                | Opcode::JumpIfNotGreaterThanOrEqual
+        );
+        if cfg!(feature = "fuzz") || (!start && self.pcs.is_empty()) {
+            return false;
+        }
+        let frame = ctx.vm.frame();
+        if self.pcs.is_empty()
+            && frame
+                .code_block
+                .jit_profile
+                .paths
+                .skipped
+                .get()
+                .contains(&(frame.pc + 1))
+        {
+            return false;
+        }
+        self.dispatch_candidate(ctx, op, start)
+    }
+
+    fn dispatch_candidate(&mut self, ctx: &mut Context, op: Opcode, start: bool) -> bool {
+        if ctx.vm.runtime_limits.loop_iteration_limit() != u64::MAX {
+            self.pcs.clear();
+            return false;
+        }
+        #[cfg(feature = "inferno-aot")]
+        if ctx.inferno_aot_only() {
+            self.pcs.clear();
+            return false;
+        }
+        #[cfg(feature = "trace")]
+        if ctx.vm.trace || ctx.vm.frame().code_block.traceable() {
+            self.pcs.clear();
+            return false;
+        }
+        let frame = ctx.vm.frame();
+        if let Some(&prev) = self.pcs.last() {
+            if frame.code_block.debug_id != self.code || frame.rp != self.base || frame.pc <= prev {
+                self.pcs.clear();
+            } else if self.pcs.len() < MAX_LENGTH
+                && (start
+                    || matches!(
+                        op,
+                        Opcode::Move
+                            | Opcode::StoreZero
+                            | Opcode::StoreOne
+                            | Opcode::StoreInt8
+                            | Opcode::StoreInt16
+                            | Opcode::StoreInt32
+                            | Opcode::StoreFloat
+                            | Opcode::StoreDouble
+                    ))
+            {
+                self.pcs.push(frame.pc);
+                if start {
+                    self.used = self.pcs.len();
+                }
+                return false;
+            } else {
+                self.finish(ctx);
+            }
+        }
+        if !start {
+            return false;
+        }
+        let profile = &ctx.vm.frame().code_block.jit_profile.paths;
+        if profile.heat.get() < 64 {
+            profile.heat.set(profile.heat.get() + 1);
+            return false;
+        }
+        self.probe(ctx)
+    }
+
+    #[cold]
+    fn finish(&mut self, ctx: &Context) {
+        let frame = ctx.vm.frame();
+        let profile = &frame.code_block.jit_profile.paths;
+        // Drop trailing setup for the next effect. In particular a Move
+        // of the receiver must not introduce an object into numeric inputs.
+        let end = self.pcs.get(self.used).copied().unwrap_or(frame.pc);
+        self.pcs.truncate(self.used);
+        if let Some(cache) = profile.cache.get() {
+            let mut cache = cache.borrow_mut();
+            let Cache { sites, stats } = &mut **cache;
+            if let Some(site) = sites.iter_mut().find(|s| s.pc == self.pcs[0]) {
+                if site.paths.len() < MAX_PATHS
+                    && self.pcs.len() > 1
+                    && let Some(tier) = initial_tier()
+                    && let Some(trace) = Trace::compile(ctx, &self.pcs, end, tier)
+                {
+                    stats.compilations[tier] += 1;
+                    stats.side_traces += u64::from(!site.paths.is_empty());
+                    site.paths.push(trace);
+                } else {
+                    site.failures = site.failures.saturating_add(1);
+                    if site.failures >= 2 && site.paths.is_empty() {
+                        profile.skipped.set([site.pc + 1, profile.skipped.get()[0]]);
+                    }
+                }
+            }
+        }
+        self.pcs.clear();
+    }
+
+    fn probe(&mut self, ctx: &mut Context) -> bool {
+        let frame = ctx.vm.frames.last_mut().expect("frame must exist");
+        let pc = frame.pc;
+        let base = frame.rp;
+        let block = &frame.code_block;
+        let mut cache = block
+            .jit_profile
+            .paths
+            .cache
+            .get_or_init(Default::default)
+            .borrow_mut();
+        let Cache { sites, stats } = &mut **cache;
+        let site = if let Some(i) = sites.iter().position(|s| s.pc == pc) {
+            &mut sites[i]
+        } else if sites.len() < MAX_SITES {
+            sites.push(Site {
+                pc,
+                ..Default::default()
+            });
+            sites.last_mut().expect("inserted site")
+        } else {
+            return false;
+        };
+        let mut branch = false;
+        for offset in 0..site.paths.len() {
+            let i = site.preferred + offset;
+            let i = if i >= site.paths.len() {
+                i - site.paths.len()
+            } else {
+                i
+            };
+            let trace = &mut site.paths[i];
+            match trace.run(&mut ctx.vm.stack.stack[base as usize..]) {
+                Outcome::Hit(end) => {
+                    site.preferred = i;
+                    frame.pc = end;
+                    stats.executions[trace.tier] += 1;
+                    stats.instructions += trace.len as u64;
+                    if trace.promote() {
+                        stats.compilations[trace.tier] += 1;
+                    }
+                    return true;
+                }
+                Outcome::Branch => branch = true,
+                Outcome::Type => {}
+            }
+        }
+        if branch {
+            stats.branch_exits += 1;
+        } else if !site.paths.is_empty() {
+            stats.type_exits += 1;
+            return false;
+        }
+        if site.failures >= 2 || site.paths.len() >= MAX_PATHS {
+            return false;
+        }
+        site.heat += 1;
+        if site.heat >= 8 {
+            site.heat = 0;
+            stats.recordings += 1;
+            self.code = block.debug_id;
+            self.base = base;
+            self.pcs.push(pc);
+            self.used = 1;
+        }
+        false
+    }
+}

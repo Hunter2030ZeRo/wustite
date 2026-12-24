@@ -139,6 +139,27 @@ mod decode {
     }
 
     impl Decoded {
+        // Preserve the observed order, excluding untaken arms. Consumers must
+        // validate each edge and guard the observed branch direction.
+        pub(crate) fn path(block: &CodeBlock, pcs: &[u32], end: u32) -> Self {
+            let mut facts = Facts::default();
+            let ops = pcs
+                .iter()
+                .map(|&pc| {
+                    let (i, _) = block.bytecode.next_instruction(pc as usize);
+                    InstructionFact {
+                        pc,
+                        action: facts.record(pc, &i),
+                    }
+                })
+                .collect();
+            Self {
+                bounds: (pcs[0], pcs[pcs.len() - 1], end),
+                summary: RegionSummary::default(),
+                ops,
+                facts,
+            }
+        }
         pub(crate) fn leaf(block: &CodeBlock) -> Option<Self> {
             Self::read(block, (0, 0, block.bytecode.bytes.len() as u32), 32, false)
         }

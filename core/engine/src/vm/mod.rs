@@ -49,8 +49,6 @@ mod completion_record;
 mod inline_cache;
 #[cfg(feature = "structure-map")]
 pub(crate) mod jit;
-#[cfg(all(feature = "snakedance", target_arch = "x86_64", target_os = "linux"))]
-pub use jit::LoopStats;
 #[cfg(all(feature = "jit-profile", target_arch = "x86_64", target_os = "linux"))]
 pub use jit::ProfileError;
 #[cfg(all(feature = "jit-graviton", target_arch = "x86_64", target_os = "linux"))]
@@ -59,6 +57,8 @@ pub use jit::PromotionPolicy;
 pub use jit::structure_map;
 #[cfg(all(feature = "inferno-aot", target_arch = "x86_64", target_os = "linux"))]
 pub use jit::{AotError, InfernoAot};
+#[cfg(all(feature = "snakedance", target_arch = "x86_64", target_os = "linux"))]
+pub use jit::{LoopStats, TraceStats};
 mod runtime_limits;
 
 pub(crate) mod opcode;
@@ -1004,6 +1004,8 @@ impl Context {
     pub(crate) fn run(&mut self) -> CompletionRecord {
         #[cfg(all(feature = "snakedance", target_arch = "x86_64", target_os = "linux"))]
         let mut recording: Option<jit::Recording> = None;
+        #[cfg(all(feature = "snakedance", target_arch = "x86_64", target_os = "linux"))]
+        let mut paths = jit::tracing::Recorder::default();
         while let Some(byte) = self
             .vm
             .frame()
@@ -1014,6 +1016,10 @@ impl Context {
         {
             let opcode = Opcode::decode(*byte);
 
+            #[cfg(all(feature = "snakedance", target_arch = "x86_64", target_os = "linux"))]
+            if recording.is_none() && paths.dispatch(self, opcode) {
+                continue;
+            }
             match self.execute_one(
                 |context, opcode| {
                     let frame = context.vm.frame();

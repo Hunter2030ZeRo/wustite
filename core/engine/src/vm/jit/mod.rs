@@ -11,6 +11,8 @@ mod recording;
 #[cfg(all(feature = "snakedance", target_arch = "x86_64", target_os = "linux"))]
 mod runtime;
 #[cfg(all(feature = "snakedance", target_arch = "x86_64", target_os = "linux"))]
+pub(super) mod tracing;
+#[cfg(all(feature = "snakedance", target_arch = "x86_64", target_os = "linux"))]
 pub(crate) use compiler::array;
 #[cfg(all(feature = "snakedance", target_arch = "x86_64", target_os = "linux"))]
 pub(super) use recording::Recording;
@@ -26,6 +28,8 @@ pub use runtime::aot::{AotError, InfernoAot};
 pub(super) use runtime::on_backedge;
 #[cfg(all(feature = "jit-profile", target_arch = "x86_64", target_os = "linux"))]
 pub use runtime::persistence::ProfileError;
+#[cfg(all(feature = "snakedance", target_arch = "x86_64", target_os = "linux"))]
+pub use tracing::TraceStats;
 
 #[cfg(all(
     test,

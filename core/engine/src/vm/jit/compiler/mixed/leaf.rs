@@ -17,12 +17,7 @@ enum Input {
     Capture(u32),
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Op {
-    Load(usize),
-    Literal(u64),
-    Binary(u8, u8, u8),
-}
+use super::super::linear::{self, Op};
 
 pub(super) struct Leaf {
     map: Rc<Maps>,
@@ -119,7 +114,7 @@ impl Leaf {
                 }
                 _ => return None,
             };
-            if ops.len() >= 14 {
+            if ops.len() >= linear::LANES {
                 return None;
             }
             *regs.get_mut(dst as usize)? = Some(ops.len() as u8);
@@ -164,30 +159,7 @@ impl Leaf {
     }
 
     pub(super) fn emit(&self, w: &mut Writer, tier: usize, offset: usize) {
-        let mut names = [0u8; 14];
-        let mut emitted = [None; 14];
-        for (index, op) in self.ops.iter().copied().enumerate() {
-            let inst = match op {
-                Op::Binary(kind, a, b) => Op::Binary(kind, names[a as usize], names[b as usize]),
-                _ => op,
-            };
-            // Graviton shares inputs and constants. Inferno also shares arithmetic.
-            if tier > 0
-                && (tier == 2 || !matches!(inst, Op::Binary(..)))
-                && let Some(prev) = emitted[..index].iter().position(|v| *v == Some(inst))
-            {
-                names[index] = prev as u8;
-                continue;
-            }
-            let dst = index as u8;
-            names[index] = dst;
-            emitted[index] = Some(inst);
-            match inst {
-                Op::Load(i) => w.scalar(0x10, dst, offset + 8 * i),
-                Op::Literal(bits) => w.literal(dst, bits),
-                Op::Binary(op, a, b) => w.scalar_binary(op, dst, a, b),
-            }
-        }
+        let names = linear::emit(w, &self.ops, tier, offset);
         w.scalar(0x11, names[self.result as usize], offset);
     }
 }

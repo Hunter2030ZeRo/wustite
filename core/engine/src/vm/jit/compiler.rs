@@ -1,4 +1,6 @@
+mod linear;
 pub(super) mod mixed;
+pub(super) mod trace;
 use super::lowering::{Frame, Plan};
 #[cfg(feature = "jit-graviton")]
 mod graviton;
@@ -92,3 +94,15 @@ impl Code {
 
 #[cfg(all(test, feature = "jit-inferno"))]
 mod differential;
+
+pub(super) fn initial_tier() -> Option<usize> {
+    #[cfg(feature = "jit-number-bench")]
+    return match number::Executable::pinned_backend() {
+        "snakedance" => Some(0),
+        "graviton" => Some(1),
+        "inferno" => Some(2),
+        _ => None,
+    };
+    #[cfg(not(feature = "jit-number-bench"))]
+    Some(0)
+}

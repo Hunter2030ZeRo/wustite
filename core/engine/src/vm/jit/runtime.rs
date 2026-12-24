@@ -71,6 +71,7 @@ impl std::fmt::Debug for State {
 pub(crate) struct Profile {
     #[cfg(feature = "inferno-aot")]
     has_aot: Cell<bool>,
+    pub(super) paths: super::tracing::Profile,
     sites: OnceCell<Box<[State]>>,
     #[cfg(feature = "jit-graviton")]
     pub(super) policy: Cell<PromotionPolicy>,
@@ -95,6 +96,7 @@ impl Profile {
 impl Clone for Profile {
     fn clone(&self) -> Self {
         Self {
+            paths: super::tracing::Profile::default(),
             sites: OnceCell::new(),
             #[cfg(feature = "inferno-aot")]
             has_aot: Cell::new(false),

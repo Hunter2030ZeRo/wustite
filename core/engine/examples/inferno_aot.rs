@@ -103,16 +103,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if command == "profile" {
         fs::File::create_new(&rest[0])?.write_all(&fun.codeblock().export_jit_profile())?;
     }
-    print_stats(out, fun.codeblock().jit_loop_stats())?;
+    print_stats(out, fun.codeblock())?;
     Ok(())
 }
 
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 fn print_stats(
     mut out: impl std::io::Write,
-    stats: impl Iterator<Item = boa_engine::vm::LoopStats>,
+    block: &boa_engine::vm::CodeBlock,
 ) -> std::io::Result<()> {
-    for (index, counters) in stats.enumerate() {
+    let paths = block.jit_trace_stats();
+    if paths.recordings != 0 {
+        writeln!(
+            out,
+            "trace_executions={:?} trace_instructions={} side_traces={} branch_exits={} type_exits={}",
+            paths.executions,
+            paths.instructions,
+            paths.side_traces,
+            paths.branch_exits,
+            paths.type_exits
+        )?;
+    }
+    for (index, counters) in block.jit_loop_stats().enumerate() {
         writeln!(
             out,
             "loop={index} aot={} iterations={:?} jit_ns={:?} bailouts={} profiled={} admitted_at={}",
@@ -123,7 +135,7 @@ fn print_stats(
             counters.profiled_hot,
             counters.admitted_at
         )?;
-        if counters.number_iterations != 0 && counters.inlined_calls != 0 {
+        if counters.number_iterations != 0 {
             writeln!(
                 out,
                 "number_iterations={} inline_sites={}",

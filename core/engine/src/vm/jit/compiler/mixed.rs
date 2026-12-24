@@ -510,18 +510,6 @@ pub(in crate::vm::jit) struct Code {
 }
 
 impl Code {
-    pub(in crate::vm::jit) fn initial_tier() -> Option<usize> {
-        #[cfg(feature = "jit-number-bench")]
-        return match super::number::Executable::pinned_backend() {
-            "snakedance" => Some(0),
-            "graviton" => Some(1),
-            "inferno" => Some(2),
-            _ => None,
-        };
-        #[cfg(not(feature = "jit-number-bench"))]
-        Some(0)
-    }
-
     pub(in crate::vm::jit) fn compile(plan: &Plan, tier: usize) -> Option<Self> {
         let mut w = Writer::default();
         // SysV: RBX=Run, R12D=index, R13D=bound, R14D=remaining, R15=helper.
