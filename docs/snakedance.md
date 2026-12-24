@@ -1,5 +1,7 @@
 # SnakeDance and tiered loop compilation
 
+See [synchronous path tracing](jit-paths.md) for numeric code outside recognized loops, branch guards and measurements.
+
 This experimental path targets Linux x86-64 with the SysV ABI. Other targets
 keep the interpreter. All tiers are opt-in. The default build keeps the
 original bytecode format and does not store loop metadata.
