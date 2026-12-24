@@ -2,7 +2,7 @@
 //! during the native call. The executable never embeds GC addresses.
 pub(super) use crate::vm::jit::structure_map::Operation as O;
 pub(crate) mod array;
-mod inline;
+pub(super) mod inline;
 mod math;
 pub(super) use math::{Binary, Unary};
 mod numeric;

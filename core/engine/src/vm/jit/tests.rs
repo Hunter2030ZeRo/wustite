@@ -2269,3 +2269,65 @@ fn mixed_string_and_regexp_intrinsics_guard_live_methods() {
         }
     }
 }
+
+#[test]
+fn mixed_inlines_numeric_leaves_at_the_call_pc() {
+    for (src, sites) in [
+        (
+            "(function(n){function mix(x,y,z){return (x*y+z)/(y+1)}const o={x:0};let s=0;for(let i=0;i<n;i++){o.x=mix(i,2,i+3);s+=o.x}return s})",
+            1,
+        ),
+        (
+            "(function(n){const f=x=>x*2+1,g=(x,y)=>x-y,o={};let s=0;for(let i=0;i<n;i++){o.x=f(i);o.y=g(o.x,i);s+=o.y}return s})",
+            2,
+        ),
+        (
+            "(function(n){function make(k){return x=>x*k+1}const fs=[make(2),make(7)],o={x:0};let s=0;for(let i=0;i<n;i++){o.x=fs[i&1](i);s+=o.x}return s})",
+            1,
+        ),
+        (
+            "(function(n){const k=8,f=()=>k+3;let s=0;for(let i=0;i<n;i++){let o={x:f()};s+=o.x+i}return s})",
+            1,
+        ),
+    ] {
+        let ctx = &mut Context::default();
+        let f = function(ctx, src);
+        ctx.runtime_limits_mut().set_loop_iteration_limit(2048);
+        let expected = call(ctx, &f, 731);
+        ctx.runtime_limits_mut().set_loop_iteration_limit(u64::MAX);
+        assert_eq!(call(ctx, &f, 731), expected, "{src}");
+        let s = stats(&f);
+        assert_eq!(s.inlined_calls, sites, "{src} {s:?}");
+        assert!(s.mixed_inline_hits > 600 * u64::from(sites), "{src} {s:?}");
+    }
+}
+
+#[test]
+fn mixed_closure_captures_and_targets_are_live() {
+    let ctx = &mut Context::default();
+    let f = function(
+        ctx,
+        "function work(n,f){let o={x:0},s=0;for(let i=0;i<n;i++){o.x=f(i);s+=o.x}return s}work",
+    );
+    let mut eval = |s: &str| {
+        ctx.eval(Source::from_bytes(s))
+            .unwrap()
+            .as_number()
+            .unwrap()
+    };
+    assert_eq!(
+        eval("function make(k){return [x=>x+k,v=>k=v]}let [add,set]=make(1);work(512,add)"),
+        131328.
+    );
+    let hits = stats(&f).mixed_inline_hits;
+    assert!(hits > 400, "{:?}", stats(&f));
+    assert_eq!(eval("set(3);work(512,add)"), 132352.);
+    assert_eq!(eval("work(512,make(4)[0])"), 132864.);
+    assert!(stats(&f).mixed_inline_hits > hits + 900);
+    assert_eq!(
+        eval("let calls=0;set({valueOf(){calls++;return 3}});work(512,add)"),
+        132352.
+    );
+    assert_eq!(eval("calls"), 512.);
+    assert_eq!(eval("work(512,x=>x*2)"), 261632.);
+}

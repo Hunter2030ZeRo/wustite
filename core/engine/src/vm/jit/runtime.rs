@@ -202,6 +202,8 @@ pub struct LoopStats {
     pub mixed_string_calls: u64,
     /// Calls to guarded `RegExp` test and exec.
     pub mixed_regexp_calls: u64,
+    /// Calls completed by mixed-loop inline arithmetic.
+    pub mixed_inline_hits: u64,
     /// Adaptive Number promotions retaining Graviton for a timed comparison.
     pub number_tier_trials: u32,
     /// Slower Inferno images replaced by the saved Graviton image.

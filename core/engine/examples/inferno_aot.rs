@@ -129,6 +129,17 @@ fn print_stats(
                 "mixed_iterations={} mixed_expressions={} side_exits={}",
                 counters.mixed_iterations, counters.mixed_expressions, counters.side_exits
             )?;
+            writeln!(
+                out,
+                "slot_hits={} json_parses={} json_strings={} string_calls={} regexp_calls={} inline_sites={} inline_hits={}",
+                counters.mixed_slot_hits,
+                counters.mixed_json_parses,
+                counters.mixed_json_strings,
+                counters.mixed_string_calls,
+                counters.mixed_regexp_calls,
+                counters.inlined_calls,
+                counters.mixed_inline_hits
+            )?;
         }
     }
     Ok(())

@@ -185,7 +185,7 @@ impl Guard {
     }
 }
 
-pub(super) fn capture(fun: &OrdinaryFunction, index: u32) -> Option<f64> {
+pub(in crate::vm::jit::compiler) fn capture(fun: &OrdinaryFunction, index: u32) -> Option<f64> {
     let binding = fun.codeblock().bindings.get(index as usize)?;
     let envs = &fun.environments;
     let global = fun.realm().environment();

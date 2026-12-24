@@ -3,6 +3,7 @@
 //! side exit must resume at the exact current PC, never replay a store/call.
 mod intrinsics;
 mod json;
+mod leaf;
 mod slots;
 mod text;
 use slots::{Key, Slots};
@@ -155,6 +156,7 @@ impl Effect {
                     Effect::Vm(fallback)
                 }
             }
+            Action::CallZero => Effect::Call { arity: 0, fallback },
             Action::CallOne => Effect::Call { arity: 1, fallback },
             Action::CallTwo => Effect::Call { arity: 2, fallback },
             Action::CallThree => Effect::Call { arity: 3, fallback },
@@ -178,6 +180,7 @@ impl Effect {
 }
 
 struct Step {
+    leaf: Option<Box<leaf::Leaf>>,
     pc: u32,
     next: u32,
     effect: Effect,
@@ -277,6 +280,7 @@ impl Plan {
                 let f = facts[i];
                 let effect = Effect::lower(code, map, i, counter, bound, &mut values)?;
                 steps.push(Step {
+                    leaf: None,
                     pc: f.pc,
                     next: facts[i + 1].pc,
                     effect,
@@ -315,6 +319,9 @@ impl Plan {
 struct Run<'a> {
     // Native stores use offsets from RDI. Keep the scratch array first.
     values: [f64; values::CAPACITY],
+    args: [f64; leaf::INPUTS],
+    resume: usize,
+    observed: Option<(usize, usize, Box<leaf::Leaf>)>,
     slots: Slots,
     stats: &'a mut LoopStats,
     ctx: &'a mut Context,
@@ -329,14 +336,29 @@ impl Run<'_> {
     fn block(&mut self, id: usize, index: i32) -> u32 {
         let block = &self.plan.blocks[id];
         let ctx = &mut *self.ctx;
-        if id == 0 {
+        let start = std::mem::take(&mut self.resume);
+        if start != 0 {
+            ctx.vm.stack.push(self.args[0]);
+            ctx.vm.frame_mut().pc = block.steps[start - 1].next;
+            self.stats.mixed_inline_hits += 1;
+        } else if id == 0 {
             ctx.vm.set_register(self.plan.counter, index.into());
             ctx.vm.frame_mut().pc = block.steps[0].pc;
         }
         let depth = ctx.vm.frames.len();
         let code = ctx.vm.frame().code_block.debug_id;
         let mut edge = 1;
-        for step in &block.steps {
+        for (at, step) in block.steps.iter().enumerate().skip(start) {
+            if let Effect::Call { arity, .. } = step.effect
+                && let Some(leaf) = &step.leaf
+                && let Some(base) = leaf.guard(ctx, arity, &mut self.args)
+            {
+                // All inputs are now plain numbers. Return to this block's
+                // machine code and resume immediately after this exact call.
+                ctx.vm.stack.stack.truncate(base);
+                self.resume = at + 1;
+                return 3 + at as u32;
+            }
             match step.effect {
                 Effect::Call { arity, .. }
                     if intrinsics::apply(ctx, arity, self.stats).is_some() => {}
@@ -374,6 +396,13 @@ impl Run<'_> {
                     fallback: handler, ..
                 }
                 | Effect::Vm(handler) => {
+                    if let Effect::Call { arity, .. } = step.effect
+                        && step.leaf.is_none()
+                        && self.stats.inlined_calls < leaf::SITES
+                        && let Some(leaf) = leaf::Leaf::observe(ctx, arity)
+                    {
+                        self.observed = Some((id, at, leaf));
+                    }
                     // Handlers decode operands at the supplied offset and set
                     // the PC before any call, getter or exception can observe it.
                     self.completion = handler(ctx, step.pc as usize);
@@ -487,9 +516,23 @@ impl Code {
                 2 => super::inferno::mixed_values(&mut w, &block.values)?,
                 _ => return None,
             }
+            let resume = w.0.len();
             w.mov(2, 12);
             w.0.extend([0x41, 0xff, 0xd7, 0x85, 0xc0]); // call r15; test eax,eax
             exits.push(w.jcc(0x84));
+            for (at, step) in block.steps.iter().enumerate() {
+                let Some(leaf) = &step.leaf else { continue };
+                w.0.push(0x3d); // cmp eax, resume tag
+                w.0.extend((3 + at as u32).to_le_bytes());
+                let skip = w.jcc(0x85);
+                w.0.extend([0x48, 0x89, 0xdf]); // rdi=rbx
+                leaf.emit(&mut w, tier, std::mem::offset_of!(Run<'_>, args));
+                w.0.push(0xbe); // esi=block
+                w.0.extend((id as u32).to_le_bytes());
+                let back = w.jump();
+                w.bind(back, resume);
+                w.bind(skip, w.0.len());
+            }
             if let Some((_, target)) = block.taken {
                 w.0.extend([0x83, 0xf8, 2]);
                 edges.push((w.jcc(0x84), target));
@@ -513,8 +556,8 @@ impl Code {
     }
 
     pub(in crate::vm::jit) fn run(
-        &self,
-        plan: &Plan,
+        &mut self,
+        plan: &mut Plan,
         ctx: &mut Context,
         stats: &mut LoopStats,
     ) -> (u32, bool, ControlFlow<CompletionRecord>) {
@@ -543,6 +586,9 @@ impl Code {
         }
         let mut run = Run {
             values: [0.; values::CAPACITY],
+            args: [0.; leaf::INPUTS],
+            resume: 0,
+            observed: None,
             slots: Slots::default(),
             stats,
             ctx,
@@ -553,8 +599,9 @@ impl Code {
             panic: None,
         };
         // SAFETY: compile constructs the sole entry above. The page is held
-        // across the call. Generated stores target only the leading scratch
-        // array (at most CAPACITY lanes). Only execute accesses the VM.
+        // across the call. Stores target the leading values array or the
+        // first lane of args. Only execute accesses the VM. Recompilation
+        // cannot replace the executable until the native frame returns.
         let remaining = unsafe {
             std::mem::transmute::<*const u8, Entry>(self.page.as_ptr())(
                 &mut run, i, bound, budget, execute,
@@ -564,6 +611,19 @@ impl Code {
             resume_unwind(panic);
         }
         run.stats.mixed_slot_hits += run.slots.hits;
-        ((budget - remaining) as u32, run.stopped, run.completion)
+        let result = ((budget - remaining) as u32, run.stopped, run.completion);
+        if let Some((id, at, leaf)) = run.observed {
+            let start = std::time::Instant::now();
+            plan.blocks[id].steps[at].leaf = Some(leaf);
+            if let Some(next) = Self::compile(plan, self.tier) {
+                *self = next;
+                stats.inlined_calls += 1;
+                stats.mixed_compilations += 1;
+            } else {
+                plan.blocks[id].steps[at].leaf = None;
+            }
+            stats.compile_ns[self.tier] += start.elapsed().as_nanos();
+        }
+        result
     }
 }

@@ -16,8 +16,7 @@ use std::{
 };
 
 pub(super) struct Active {
-    plan: Plan,
-    current: RefCell<Code>,
+    current: RefCell<(Plan, Code)>,
     pub(super) stats: Cell<LoopStats>,
     #[cfg(all(feature = "jit-graviton", not(feature = "jit-number-bench")))]
     promotion: RefCell<super::Promotion>,
@@ -38,8 +37,7 @@ impl Active {
         };
         timing::finish(start, &mut stats, tier);
         Some(Self {
-            plan,
-            current: RefCell::new(code),
+            current: RefCell::new((plan, code)),
             stats: Cell::new(stats),
             #[cfg(all(feature = "jit-graviton", not(feature = "jit-number-bench")))]
             promotion: RefCell::new(super::Promotion::new(
@@ -52,30 +50,34 @@ impl Active {
 
     pub(super) fn run(&self, ctx: &mut Context, site: &State) -> ControlFlow<CompletionRecord> {
         // Recursive access through a getter or native callback stays in the VM.
-        let Ok(code) = self.current.try_borrow_mut() else {
+        let Ok(mut current) = self.current.try_borrow_mut() else {
             return ControlFlow::Continue(());
         };
         let mut stats = self.stats.get();
-        #[cfg(all(feature = "jit-graviton", not(feature = "jit-number-bench")))]
-        let mut code = code;
+        let (plan, code) = &mut *current;
         #[cfg(all(feature = "jit-graviton", not(feature = "jit-number-bench")))]
         if let Some(next) = self
             .promotion
             .borrow_mut()
-            .advance(code.tier, &mut stats, |target| {
-                Code::compile(&self.plan, target)
-            })
+            .advance(code.tier, &mut stats, |target| Code::compile(plan, target))
         {
             *code = next;
         }
-        let (n, stopped, completion) = code.run(&self.plan, ctx, &mut stats);
+        let previous = stats.inlined_calls;
+        let (n, stopped, completion) = code.run(plan, ctx, &mut stats);
         stats.iterations[code.tier] += u64::from(n);
         stats.mixed_iterations += u64::from(n);
         if stopped {
             stats.side_exits += 1;
-            site.hits.set(0);
-            site.retry_after
-                .set((site.retry_after.get() * 2).clamp(super::WARMUP, super::LIMIT as u32));
+            // An observed callee takes one interpreter call while we install
+            // its inline body. Retry immediately with the specialized code.
+            if stats.inlined_calls == previous {
+                site.hits.set(0);
+                site.retry_after
+                    .set((site.retry_after.get() * 2).clamp(super::WARMUP, super::LIMIT as u32));
+            } else {
+                site.retry_after.set(0);
+            }
         } else {
             site.retry_after.set(0);
         }
