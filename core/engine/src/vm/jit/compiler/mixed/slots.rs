@@ -29,7 +29,8 @@ impl Key {
 
 #[derive(Default)]
 pub(super) struct Slots {
-    entries: Vec<(Shape, JsString, Slot)>,
+    entries: [Option<(Shape, JsString, Slot)>; 4],
+    recent: usize,
     pub(super) hits: u64,
 }
 
@@ -39,26 +40,29 @@ impl Slots {
         // may become stale without a receiver transition, so never cache them.
         if shape.is_shared() {
             let id = shape.to_addr_usize();
-            if let Some(i) = self
-                .entries
-                .iter()
-                .position(|(old, key, _)| old.to_addr_usize() == id && *key == name)
-            {
-                self.hits += 1;
-                self.entries.swap(0, i);
-                return Some(self.entries[0].2);
+            for offset in 0..self.entries.len() {
+                let at = (self.recent + offset) % self.entries.len();
+                if let Some((old, key, slot)) = &self.entries[at]
+                    && key.ptr_eq(&name)
+                    && old.to_addr_usize() == id
+                {
+                    self.recent = at;
+                    self.hits += 1;
+                    return Some(*slot);
+                }
             }
         }
-        let slot = shape.lookup(&PropertyKey::String(name.clone()))?;
+        // Distinct strings with equal contents still resolve through the shape.
+        let key = PropertyKey::String(name);
+        let slot = shape.lookup(&key)?;
         if slot.attributes.is_accessor_descriptor() {
             return None;
         }
-        if shape.is_shared() {
-            // A computed read is frequently followed by a write to the same key.
-            if self.entries.len() == 4 {
-                self.entries.pop();
-            }
-            self.entries.insert(0, (shape.clone(), name, slot));
+        if shape.is_shared()
+            && let PropertyKey::String(name) = key
+        {
+            self.recent = (self.recent + 1) % self.entries.len();
+            self.entries[self.recent] = Some((shape.clone(), name, slot));
         }
         Some(slot)
     }

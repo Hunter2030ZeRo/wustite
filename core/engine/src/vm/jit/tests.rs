@@ -2331,3 +2331,27 @@ fn mixed_closure_captures_and_targets_are_live() {
     assert_eq!(eval("calls"), 512.);
     assert_eq!(eval("work(512,x=>x*2)"), 261632.);
 }
+
+#[test]
+fn mixed_property_updates_preserve_conversions_and_short_circuiting() {
+    let src = "(function(n){
+        let calls=0;
+        const key={toString(){calls++;return 'field'}};
+        const value={valueOf(){calls++;return 11}};
+        let o={field:0},s=0;
+        for(let i=0;i<n;i++){
+            let k=(i&1)?key:('fiel'+ 'd');
+            o[k]=(i&2) ? 'str' : i;
+            o[k]+=(i&4)?value:2;
+            s+=(o[k] && (o[k].length || o[k])) || 1;
+        }
+        return s+calls;
+    })";
+    let ctx = &mut Context::default();
+    let f = function(ctx, src);
+    ctx.runtime_limits_mut().set_loop_iteration_limit(2048);
+    let expected = call(ctx, &f, 512);
+    ctx.runtime_limits_mut().set_loop_iteration_limit(u64::MAX);
+    assert_eq!(call(ctx, &f, 512), expected);
+    assert!(stats(&f).mixed_iterations > 400, "{:?}", stats(&f));
+}

@@ -32,6 +32,17 @@ type Handler = fn(&mut Context, usize) -> ControlFlow<CompletionRecord>;
 
 enum Effect {
     Copy(usize, usize),
+    Add {
+        dst: usize,
+        lhs: usize,
+        rhs: usize,
+        fallback: Handler,
+    },
+    Branch {
+        reg: usize,
+        truthy: bool,
+        target: u32,
+    },
     Integer(usize, i32),
     Read {
         preserves_key: bool,
@@ -100,15 +111,30 @@ impl Effect {
                     fallback,
                 }
             }
-            Action::Compute(id) if values.len() < values::CAPACITY => {
+            Action::Compute(id) => {
                 let op = map.operation_site(id)?;
-                if let Some(expr) = Expression::read(map, op, counter, bound) {
+                if let O::JumpIf(target, truthy) = op.kind {
+                    Effect::Branch {
+                        reg: op.lhs.register as usize,
+                        truthy,
+                        target,
+                    }
+                } else if values.len() < values::CAPACITY
+                    && let Some(expr) = Expression::read(map, op, counter, bound)
+                {
                     let lane = values.len() as u8;
                     values.push(expr);
                     Effect::Native {
                         dst: map.value(op.output?)?.register,
                         rhs: op.rhs?.register,
                         lane,
+                        fallback,
+                    }
+                } else if op.kind == O::Add {
+                    Effect::Add {
+                        dst: map.value(op.output?)?.register as usize,
+                        lhs: op.lhs.register as usize,
+                        rhs: op.rhs?.register as usize,
                         fallback,
                     }
                 } else {
@@ -370,6 +396,25 @@ impl Run<'_> {
                     ctx.vm
                         .set_register(dst as usize, self.values[lane as usize].into());
                 }
+                Effect::Branch {
+                    reg,
+                    truthy,
+                    target,
+                } => {
+                    if ctx.vm.get_register(reg).to_boolean() == truthy {
+                        ctx.vm.frame_mut().pc = target;
+                        edge = 2;
+                        break;
+                    }
+                }
+                Effect::Add { dst, lhs, rhs, .. }
+                    if let (Some(a), Some(b)) = (
+                        ctx.vm.get_register(lhs).as_number(),
+                        ctx.vm.get_register(rhs).as_number(),
+                    ) =>
+                {
+                    ctx.vm.set_register(dst, (a + b).into());
+                }
                 Effect::Copy(d, s) => ctx.vm.set_register(d, ctx.vm.get_register(s).clone()),
                 Effect::Integer(d, x) => ctx.vm.set_register(d, x.into()),
                 Effect::Read {
@@ -393,6 +438,9 @@ impl Run<'_> {
                     fallback: handler, ..
                 }
                 | Effect::Call {
+                    fallback: handler, ..
+                }
+                | Effect::Add {
                     fallback: handler, ..
                 }
                 | Effect::Vm(handler) => {

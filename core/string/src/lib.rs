@@ -490,6 +490,14 @@ impl JsString {
         self.into()
     }
 
+    /// Returns whether both strings refer to the same immutable allocation.
+    /// Equal strings can have distinct allocations.
+    #[inline]
+    #[must_use]
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        self.ptr == other.ptr
+    }
+
     /// Consumes the [`JsString`], returning the internal pointer.
     ///
     /// To avoid a memory leak the pointer must be converted back to a `JsString` using
