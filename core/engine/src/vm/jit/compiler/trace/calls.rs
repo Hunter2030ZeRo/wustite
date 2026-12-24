@@ -166,6 +166,7 @@ impl Call {
                 hits: 0,
                 continuation: None,
                 linked: len != 0,
+                receiver_checks: 0,
             });
         }
         if arms.is_empty() {

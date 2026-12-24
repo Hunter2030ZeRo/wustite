@@ -2682,3 +2682,40 @@ fn path_jit_observes_inherited_slot_changes_and_proxy_traps() {
         Some(2.)
     );
 }
+
+#[test]
+fn path_jit_groups_only_identical_receivers_and_reloads_live_fields() {
+    let ctx = &mut Context::default();
+    let f = function(ctx, "(function(a,b){return a.x*3+b.x*7;})");
+    let a = ctx
+        .eval(Source::from_bytes("globalThis.left={x:2};left"))
+        .unwrap();
+    let b = ctx.eval(Source::from_bytes("({x:9})")).unwrap();
+    let invoke = |ctx: &mut Context, b: &JsValue| {
+        f.call(&JsValue::undefined(), &[a.clone(), b.clone()], ctx)
+            .unwrap()
+            .as_number()
+            .unwrap()
+    };
+    for _ in 0..200 {
+        assert_eq!(invoke(ctx, &a), 20.);
+    }
+    let before = paths(&f);
+    assert!(before.property_reads > 200, "{before:?}");
+    assert_eq!(before.receiver_checks * 2, before.property_reads);
+    assert_eq!(invoke(ctx, &b), 69.);
+    assert_eq!(paths(&f).receiver_checks, before.receiver_checks + 2);
+    ctx.eval(Source::from_bytes("left.x=4;")).unwrap();
+    assert_eq!(invoke(ctx, &a), 40.);
+    let getter = ctx
+        .eval(Source::from_bytes(
+            "globalThis.count=0;({get x(){count++;return 11;}})",
+        ))
+        .unwrap();
+    assert_eq!(invoke(ctx, &getter), 89.);
+    assert_eq!(invoke(ctx, &a), 40.);
+    assert_eq!(
+        ctx.eval(Source::from_bytes("count")).unwrap().as_number(),
+        Some(1.)
+    );
+}

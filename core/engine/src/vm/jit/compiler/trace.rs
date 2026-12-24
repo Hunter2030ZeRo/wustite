@@ -26,7 +26,11 @@ enum Source {
     Register(u32),
     Argument(u32),
     Capture(u32),
-    Field { base: u32, ic: u32 },
+    Field {
+        base: u32,
+        ic: u32,
+        previous: Option<u8>,
+    },
     Unused,
 }
 
@@ -72,7 +76,7 @@ impl Plan {
 
     // A Move of a receiver can be overwritten by its own property read.
     // Resolve to an entry register, never to a register modified by arithmetic.
-    fn field(&mut self, base: u32, ic: u32) -> Option<u8> {
+    fn field(&mut self, block: &CodeBlock, base: u32, ic: u32) -> Option<u8> {
         let base = if let Some(&(_, v)) = self.writes.iter().find(|&&(r, _)| r == base) {
             let Op::Load(i) = self.ops[v as usize] else {
                 return None;
@@ -85,7 +89,11 @@ impl Plan {
             base
         };
         self.fields += 1;
-        Some(self.input(Source::Field { base, ic }))
+        // IC sites differ for repeated reads of the same name. A previous
+        // value is reusable only after checking receiver identity at entry.
+        let name = &block.ic.get(ic as usize)?.name;
+        let previous=self.inputs.iter().position(|&(s,_)|matches!(s, Source::Field{ic:old,..} if block.ic[old as usize].name==*name)).map(|i|i as u8);
+        Some(self.input(Source::Field { base, ic, previous }))
     }
 
     fn discard_dead_copies(&mut self) {
@@ -188,7 +196,7 @@ impl Plan {
                         if next != fallthrough {
                             return None;
                         }
-                        let lane = plan.field(op.lhs.register, ic)?;
+                        let lane = plan.field(block, op.lhs.register, ic)?;
                         plan.write(map.value(op.output?)?.register, lane);
                         continue;
                     }
@@ -273,6 +281,7 @@ pub(in crate::vm::jit) struct Trace {
     hits: u32,
     continuation: Option<Box<[u32]>>,
     pub(in crate::vm::jit) linked: bool,
+    pub(in crate::vm::jit) receiver_checks: u32,
 }
 
 pub(in crate::vm::jit) enum Outcome {
@@ -309,6 +318,7 @@ impl Trace {
             end: stop,
             continuation,
             linked: false,
+            receiver_checks: 0,
             len,
             tier,
             hits: 0,
@@ -321,10 +331,16 @@ impl Trace {
 
     pub(in crate::vm::jit) fn run(&mut self, block: &CodeBlock, regs: &mut [JsValue]) -> Outcome {
         let mut values = [0.; LANES];
+        if self.plan.fields != 0 {
+            let Some(checks) = self.plan.gather_fields(block, regs, &mut values) else {
+                return Outcome::Type;
+            };
+            self.receiver_checks = checks;
+            return self.execute(regs, &mut values);
+        }
         for (slot, &(source, _)) in values.iter_mut().zip(&self.plan.inputs) {
             let value = match source {
                 Source::Register(reg) => regs[reg as usize].as_number(),
-                Source::Field { base, ic } => data_slot(block, &regs[base as usize], ic),
                 Source::Unused => continue,
                 _ => return Outcome::Type,
             };
@@ -400,34 +416,82 @@ impl Trace {
     }
 }
 
-// Use the same weak PIC as GetPropertyByName. Never retain a GC address,
-// run a getter, or perform a lookup with observable side effects here.
-fn data_slot(block: &CodeBlock, base: &JsValue, ic: u32) -> Option<f64> {
-    use crate::object::shape::slot::SlotAttributes;
-    let object = base.as_object()?;
-    if !object.is_ordinary() {
-        return None;
-    }
-    let receiver = object.try_borrow().ok()?;
-    if !receiver.shape().is_shared() {
-        return None;
-    }
-    let (shape, slot) = block.ic.get(ic as usize)?.get(receiver.shape())?;
-    if !slot.attributes.is_cacheable() || slot.attributes.is_accessor_descriptor() {
-        return None;
-    }
-    let index = slot.index as usize;
-    if slot.attributes.contains(SlotAttributes::PROTOTYPE) {
-        let prototype = shape.prototype()?;
-        if !prototype.is_ordinary() {
-            return None;
+impl Plan {
+    // The group lasts only as long as this immutable object borrow. Never
+    // retain a pointer, a shape or a property value between transactions.
+    fn gather_fields(
+        &self,
+        block: &CodeBlock,
+        regs: &[JsValue],
+        values: &mut [f64; LANES],
+    ) -> Option<u32> {
+        use crate::{JsObject, object::shape::slot::SlotAttributes};
+        let mut i = 0;
+        let mut checks = 0;
+        while i < self.inputs.len() {
+            let Source::Field { base, .. } = self.inputs[i].0 else {
+                match self.inputs[i].0 {
+                    Source::Register(r) => values[i] = regs[r as usize].as_number()?,
+                    Source::Unused => {}
+                    _ => return None,
+                }
+                i += 1;
+                continue;
+            };
+            let object = regs[base as usize].as_object()?;
+            if !object.is_ordinary() {
+                return None;
+            }
+            let receiver = object.try_borrow().ok()?;
+            if !receiver.shape().is_shared() {
+                return None;
+            }
+            checks += 1;
+            let first = i;
+            while let Some(&(source, _)) = self.inputs.get(i) {
+                if source == Source::Unused {
+                    i += 1;
+                    continue;
+                }
+                let Source::Field {
+                    base: r,
+                    ic,
+                    previous,
+                } = source
+                else {
+                    break;
+                };
+                if r != base && !JsObject::equals(&object, &regs[r as usize].as_object()?) {
+                    break;
+                }
+                if let Some(slot) = previous
+                    && usize::from(slot) >= first
+                {
+                    values[i] = values[slot as usize];
+                    i += 1;
+                    continue;
+                }
+                let (shape, slot) = block.ic[ic as usize].get(receiver.shape())?;
+                if !slot.attributes.is_cacheable() || slot.attributes.is_accessor_descriptor() {
+                    return None;
+                }
+                let index = slot.index as usize;
+                values[i] = if slot.attributes.contains(SlotAttributes::PROTOTYPE) {
+                    let prototype = shape.prototype()?;
+                    if !prototype.is_ordinary() {
+                        return None;
+                    }
+                    let owner = prototype.try_borrow().ok()?;
+                    if !owner.shape().is_shared() {
+                        return None;
+                    }
+                    owner.properties().storage.get(index)?.as_number()?
+                } else {
+                    receiver.properties().storage.get(index)?.as_number()?
+                };
+                i += 1;
+            }
         }
-        let owner = prototype.try_borrow().ok()?;
-        if !owner.shape().is_shared() {
-            return None;
-        }
-        owner.properties().storage.get(index)?.as_number()
-    } else {
-        receiver.properties().storage.get(index)?.as_number()
+        Some(checks)
     }
 }

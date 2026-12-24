@@ -35,6 +35,8 @@ pub struct TraceStats {
     pub call_exits: u64,
     /// Named numeric reads committed using the bytecode inline cache.
     pub property_reads: u64,
+    /// Receiver guards on committed field paths.
+    pub receiver_checks: u64,
     /// New alternative paths installed for existing sites.
     pub side_traces: u64,
     /// Entries that fell back to the VM after a branch mismatch.
@@ -359,6 +361,7 @@ impl Recorder {
 impl TraceStats {
     fn hit(&mut self, trace: &mut Trace, block: &CodeBlock) {
         self.executions[trace.tier] += 1;
+        self.receiver_checks += u64::from(trace.receiver_checks);
         self.property_reads += u64::from(trace.fields());
         self.instructions += trace.len as u64;
         self.linked_executions += u64::from(trace.linked);
