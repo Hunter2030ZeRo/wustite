@@ -40,8 +40,7 @@ def main():
         print("ffi-node: skipped, Node.js does not provide node:ffi")
     for case, options in cases:
         reference = probe([args.node, "--no-warnings"], case, options)
-        flags = ["--allow-ffi"] if case == "ffi-node" else []
-        actual = probe([args.binary.resolve(), "run", *flags], case, options)
+        actual = probe([args.binary.resolve(), "run"], case, options)
         if reference != actual:
             raise AssertionError(f"{case} differs from Node.js")
         print(f"{case}: {len(reference)} values match")

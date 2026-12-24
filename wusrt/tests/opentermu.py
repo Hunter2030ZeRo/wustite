@@ -40,7 +40,7 @@ def check(binary, project, search=False):
     initial = termios.tcgetattr(slave)
     entry = [FIXTURES / "search.js", project / "src/index.ts"] if search else ["src/index.ts"]
     proc = subprocess.Popen(
-        [binary, "run", "--allow-ffi", *entry],
+        [binary, "run", *entry],
         cwd=project, stdin=slave, stdout=slave, stderr=slave,
     )
 
@@ -96,15 +96,15 @@ if __name__ == "__main__":
     binary, project = args.binary.resolve(), args.project.resolve()
     check_raw_error(binary)
     denied = subprocess.run(
-        [binary, "run", "src/index.ts"], cwd=project, stdin=subprocess.DEVNULL,
+        [binary, "run", "--deny-ffi", "src/index.ts"], cwd=project, stdin=subprocess.DEVNULL,
         capture_output=True, timeout=40,
     )
-    assert denied.returncode != 0 and b"--allow-ffi" in denied.stderr, denied.stderr
-    print("ok native renderer requires explicit FFI permission", flush=True)
+    assert denied.returncode != 0 and b"--deny-ffi" in denied.stderr, denied.stderr
+    print("ok native renderer blocked by --deny-ffi", flush=True)
     check(binary, project)
     check(binary, project, search=True)
     subprocess.run(
-        [binary, "run", "--allow-ffi", FIXTURES / "artwork.mjs", project / "src/tui/art.ts"],
+        [binary, "run", FIXTURES / "artwork.mjs", project / "src/tui/art.ts"],
         check=True, timeout=40,
     )
     with tempfile.TemporaryDirectory() as tmp:

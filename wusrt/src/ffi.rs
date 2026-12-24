@@ -192,7 +192,7 @@ type Signature = (String, Vec<String>, String, Option<usize>);
 
 impl Handle {
     fn open(path: &str) -> JsResult<Self> {
-        // SAFETY: --allow-ffi explicitly trusts the selected library, including
+        // SAFETY: The script author trusts the selected library, including
         // its initializers and destructors. Symbols cannot outlive this handle.
         let library = unsafe { Library::new(path) }.map_err(JsError::from_rust)?;
         Ok(Self {
@@ -429,7 +429,7 @@ fn memory_buffer(
                 let bytes = buffer.data()?;
                 (bytes.as_ptr().addr() == base && addr - base < bytes.len()).then(|| buffer.clone())
             });
-        // SAFETY: --allow-ffi places lifetime, initialization, writable
+        // SAFETY: The FFI contract places lifetime, initialization, writable
         // extent and synchronization of foreign memory on the caller.
         // For a known JS allocation the engine checks bounds and pins it.
         return Ok(unsafe { JsArrayBuffer::from_external(ptr, size, owner, ctx)? }.into());
@@ -437,7 +437,7 @@ fn memory_buffer(
     let buffer = JsArrayBuffer::new(size, ctx)?;
     if size != 0 {
         let mut bytes = buffer.data_mut().ok_or_else(|| error("detached buffer"))?;
-        // SAFETY: --allow-ffi requires the supplied range to be readable
+        // SAFETY: The FFI contract requires the supplied range to be readable
         // and initialized. The destination is a fresh JS allocation.
         unsafe {
             std::ptr::copy_nonoverlapping(addr as *const u8, bytes.as_mut_ptr(), size);
@@ -450,7 +450,7 @@ fn dispatch(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValu
     let registry = ctx
         .get_data::<Rc<RefCell<Registry>>>()
         .cloned()
-        .ok_or_else(|| error("native FFI requires wrt run --allow-ffi"))?;
+        .ok_or_else(|| error("native FFI disabled by --deny-ffi"))?;
     let [op, key, rest @ ..] = args else {
         return Err(error("invalid FFI request"));
     };

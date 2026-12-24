@@ -110,8 +110,10 @@ APIs, recursive directory listings and BigInt stats remain unsupported.
 
 ## Native libraries
 
-`wrt run --allow-ffi app.mjs` enables synchronous C ABI
-calls. The default rejects native calls. Building the bundled libffi on
+`wrt run app.mjs` enables synchronous C ABI calls by default. Run only
+trusted code and dependencies. Use `wrt run --deny-ffi app.mjs` to disable
+the native bridge for this invocation. This does not sandbox the process
+or restrict child processes. The older `--allow-ffi` flag is still accepted. Building the bundled libffi on
 Linux requires a C toolchain and make. The three entry points
 `wusrt:ffi`, `node:ffi` and `bun:ffi` expose the same subset through
 both import and require. The following example targets Linux with glibc.
@@ -138,7 +140,7 @@ try {
   one call. Views preserve offsets and overlapping writes. A ptr accepts
   those same buffers, a native address or null. Strings are copied as
   NUL-terminated UTF-8. Returned cstrings must remain readable until copied.
-- Only enable FFI for trusted code. Incorrect signatures, invalid pointers
+- Use FFI only with trusted code. Incorrect signatures, invalid pointers
   and out-of-bounds accesses can corrupt memory or crash the process.
   The caller owns buffer lengths and native resource lifetimes. Never retain
   JS memory across calls or use native pointers after unloading their library.
@@ -265,8 +267,7 @@ python3 wusrt/tests/node_compat.py target/release/wrt
 
 The comparison runs the same fixtures on the installed Node.js and WusRT.
 Use Linux with glibc, a loopback interface and Node.js 26 for the full set.
-The FFI comparison is skipped if Node.js lacks `node:ffi`. Only the FFI
-fixture receives `--allow-ffi`. Volatile values such as free memory and
+The FFI comparison is skipped if Node.js lacks `node:ffi`. Volatile values such as free memory and
 random data are checked against expected ranges and formats.
 
 ### OpenTerMu integration test
@@ -278,7 +279,7 @@ OpenTUI loads a native library, so only run this with trusted dependencies.
 ```sh
 python3 wusrt/tests/opentermu.py target/release/wrt /path/to/opentermu
 cd /path/to/opentermu
-/path/to/wustite/target/release/wrt run --allow-ffi src/index.ts
+/path/to/wustite/target/release/wrt run src/index.ts
 ```
 
 The test checks FFI denial, terminal cleanup on errors, rendering in a

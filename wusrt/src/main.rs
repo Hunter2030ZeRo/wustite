@@ -35,8 +35,11 @@ struct Cli {
 enum Action {
     #[command(about = "Run a JavaScript or TypeScript module with local user privileges")]
     Run {
-        /// Allow trusted code to load and call native C libraries.
-        #[arg(long)]
+        /// Disable the runtime's native FFI APIs for this invocation.
+        #[arg(long, conflicts_with = "allow_ffi")]
+        deny_ffi: bool,
+        // Compatibility with older scripts. FFI is enabled by default.
+        #[arg(long, hide = true)]
         allow_ffi: bool,
         /// Entry module.
         file: PathBuf,
@@ -58,13 +61,15 @@ fn main() -> ExitCode {
         }
     }
     let Cli {
-        command: Action::Run {
-            file,
-            args,
-            allow_ffi,
-        },
+        command:
+            Action::Run {
+                file,
+                args,
+                deny_ffi,
+                ..
+            },
     } = Cli::parse();
-    match run(&file, args, allow_ffi) {
+    match run(&file, args, !deny_ffi) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             drop(writeln!(io::stderr(), "wrt: {err}"));

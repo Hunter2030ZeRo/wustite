@@ -127,11 +127,7 @@ fn commonjs_package_conditions_cycles_and_esm_identity() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn ffi_requires_opt_in_and_preserves_native_representations() {
-    let denied = fixture("ffi.mjs");
-    assert!(
-        !denied.status.success() && String::from_utf8_lossy(&denied.stderr).contains("--allow-ffi")
-    );
+fn ffi_defaults_to_enabled_and_preserves_native_representations() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("fixture.so");
     assert!(
@@ -142,8 +138,16 @@ fn ffi_requires_opt_in_and_preserves_native_representations() {
             .unwrap()
             .success()
     );
+    let denied = Command::new(env!("CARGO_BIN_EXE_wrt"))
+        .args(["run", "--deny-ffi", "tests/fixtures/ffi.mjs"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(
+        !denied.status.success() && String::from_utf8_lossy(&denied.stderr).contains("--deny-ffi")
+    );
     let out = Command::new(env!("CARGO_BIN_EXE_wrt"))
-        .args(["run", "--allow-ffi", "tests/fixtures/ffi.mjs"])
+        .args(["run", "tests/fixtures/ffi.mjs"])
         .arg(path)
         .output()
         .unwrap();
@@ -178,12 +182,10 @@ fn package_exports_are_preserved_with_and_without_ffi() {
     ",
     )
     .unwrap();
-    for allow_ffi in [false, true] {
+    for flag in [None, Some("--allow-ffi"), Some("--deny-ffi")] {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_wrt"));
         cmd.arg("run");
-        if allow_ffi {
-            cmd.arg("--allow-ffi");
-        }
+        cmd.args(flag);
         let out = cmd.arg(&entry).output().unwrap();
         assert!(
             out.status.success(),
