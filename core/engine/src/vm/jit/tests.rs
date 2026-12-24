@@ -2613,3 +2613,72 @@ fn path_jit_reloads_the_current_closure_at_the_call_site() {
     }
     assert!(paths(&caller).inlined_calls > 240, "{:?}", paths(&caller));
 }
+
+#[test]
+fn path_jit_reads_polymorphic_fields_without_replaying_getters() {
+    let ctx = &mut Context::default();
+    let f = function(ctx, "(function(o){return o.x*3+o.y*5;})");
+    let a = ctx
+        .eval(Source::from_bytes("globalThis.obj={x:2,y:3};obj"))
+        .unwrap();
+    let b = ctx.eval(Source::from_bytes("({y:4,x:7})")).unwrap();
+    for i in 0..500 {
+        let (o, expected) = if i % 2 == 0 { (&a, 21.) } else { (&b, 41.) };
+        assert_eq!(call(ctx, &f, o.clone()), expected);
+    }
+    let before = paths(&f);
+    assert!(before.property_reads > 800, "{before:?}");
+    ctx.eval(Source::from_bytes("obj.x=12")).unwrap();
+    assert_eq!(call(ctx, &f, a.clone()), 51.);
+    ctx.eval(Source::from_bytes(
+        "globalThis.reads=0; Object.defineProperty(obj,'y',{get(){reads++;return 4;}})",
+    ))
+    .unwrap();
+    assert_eq!(call(ctx, &f, a.clone()), 56.);
+    assert_eq!(
+        ctx.eval(Source::from_bytes("reads")).unwrap().as_number(),
+        Some(1.)
+    );
+    ctx.eval(Source::from_bytes(
+        "Object.defineProperty(obj,'y',{get(){reads++;throw 8;}})",
+    ))
+    .unwrap();
+    assert!(f.call(&JsValue::undefined(), &[a], ctx).is_err());
+    assert_eq!(
+        ctx.eval(Source::from_bytes("reads")).unwrap().as_number(),
+        Some(2.)
+    );
+    assert!(paths(&f).type_exits > before.type_exits);
+    assert_eq!(call(ctx, &f, b), 41.);
+}
+
+#[test]
+fn path_jit_observes_inherited_slot_changes_and_proxy_traps() {
+    let ctx = &mut Context::default();
+    let f = function(ctx, "(function(o){return o.x*3+2;})");
+    let a = ctx
+        .eval(Source::from_bytes(
+            "globalThis.parent={x:4};globalThis.child=Object.create(parent);child",
+        ))
+        .unwrap();
+    for _ in 0..200 {
+        assert_eq!(call(ctx, &f, a.clone()), 14.);
+    }
+    ctx.eval(Source::from_bytes("parent.x=5")).unwrap();
+    assert_eq!(call(ctx, &f, a.clone()), 17.);
+    ctx.eval(Source::from_bytes(
+        "globalThis.reads=0;Object.defineProperty(parent,'x',{get(){reads++;return 11;}})",
+    ))
+    .unwrap();
+    assert_eq!(call(ctx, &f, a), 35.);
+    let proxy = ctx
+        .eval(Source::from_bytes(
+            "new Proxy({x:4},{get(o,k){reads++; return 7;}})",
+        ))
+        .unwrap();
+    assert_eq!(call(ctx, &f, proxy), 23.);
+    assert_eq!(
+        ctx.eval(Source::from_bytes("reads")).unwrap().as_number(),
+        Some(2.)
+    );
+}

@@ -141,7 +141,7 @@ impl Call {
             if plan.inputs.iter().any(|&(s, _)| match s {
                 Source::Argument(i) => i as usize >= arity,
                 Source::Capture(_) => false,
-                Source::Register(_) => true,
+                _ => true,
             }) {
                 continue;
             }
@@ -207,6 +207,7 @@ impl Call {
                     Source::Argument(i) => stack[base + 2 + i as usize].as_number()?,
                     Source::Capture(i) => super::super::number::inline::capture(&fun, i)?,
                     Source::Register(r) => stack[rp + r as usize].as_number()?,
+                    _ => return None,
                 };
             }
             if let Outcome::Hit(pc) = arm.execute(&mut stack[rp..base], values) {

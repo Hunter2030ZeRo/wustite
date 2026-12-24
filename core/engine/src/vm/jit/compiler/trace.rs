@@ -26,6 +26,8 @@ enum Source {
     Register(u32),
     Argument(u32),
     Capture(u32),
+    Field { base: u32, ic: u32 },
+    Unused,
 }
 
 #[derive(Clone, Default)]
@@ -34,6 +36,7 @@ struct Plan {
     writes: Vec<(u32, u8)>,
     ops: Vec<Op>,
     guards: Vec<Guard>,
+    fields: u32,
 }
 
 impl Plan {
@@ -67,6 +70,67 @@ impl Plan {
         }
     }
 
+    // A Move of a receiver can be overwritten by its own property read.
+    // Resolve to an entry register, never to a register modified by arithmetic.
+    fn field(&mut self, base: u32, ic: u32) -> Option<u8> {
+        let base = if let Some(&(_, v)) = self.writes.iter().find(|&&(r, _)| r == base) {
+            let Op::Load(i) = self.ops[v as usize] else {
+                return None;
+            };
+            let Source::Register(r) = self.inputs[i].0 else {
+                return None;
+            };
+            r
+        } else {
+            base
+        };
+        self.fields += 1;
+        Some(self.input(Source::Field { base, ic }))
+    }
+
+    fn discard_dead_copies(&mut self) {
+        if self.fields == 0 {
+            return;
+        }
+        for (source, v) in &mut self.inputs {
+            if matches!(source, Source::Register(_))
+                && !self.writes.iter().any(|&(_, lane)| lane == *v)
+                && !self.guards.iter().any(|g| g.lhs == *v || g.rhs == *v)
+                && !self
+                    .ops
+                    .iter()
+                    .any(|op| matches!(*op,Op::Binary(_,a,b) if a==*v || b==*v))
+            {
+                *source = Source::Unused;
+            }
+        }
+    }
+
+    fn branch(&mut self, branch: O, lhs: u8, rhs: u8, next: u32, fallthrough: u32) -> Option<()> {
+        // Use above/above-or-equal: unordered is false
+        // for all four JS numeric relational predicates.
+        let (target, lhs, rhs, inclusive) = match branch {
+            O::JumpUnlessLess(t) => (t, rhs, lhs, false),
+            O::JumpUnlessLessEqual(t) => (t, rhs, lhs, true),
+            O::JumpUnlessGreater(t) => (t, lhs, rhs, false),
+            O::JumpUnlessGreaterEqual(t) => (t, lhs, rhs, true),
+            _ => return None,
+        };
+        if next != fallthrough && next != target {
+            return None;
+        }
+        if target != fallthrough {
+            let miss = match (inclusive, next == target) {
+                (false, false) => 0x86,
+                (true, false) => 0x82,
+                (false, true) => 0x87,
+                (true, true) => 0x83,
+            };
+            self.guards.push(Guard { lhs, rhs, miss });
+        }
+        Some(())
+    }
+
     fn lower(
         mut self,
         block: &CodeBlock,
@@ -89,7 +153,8 @@ impl Plan {
             // Leave room for two new inputs and one result. Long paths
             // continue at the first bytecode not included in this image.
             if !callee && !linked && (i == 20 || plan.ops.len() > LANES - 3) {
-                return (arithmetic > 0 && arithmetic + plan.guards.len() >= 2)
+                return (arithmetic > 0
+                    && arithmetic + plan.guards.len() + plan.fields as usize >= 2)
                     .then_some((self, i, pc));
             }
             if plan.ops.len() > usize::from(u8::MAX) - 3 {
@@ -117,6 +182,16 @@ impl Plan {
                 }
                 Action::Compute(id) => {
                     let op = map.operation_site(id)?;
+                    if let O::Named(ic) = op.kind
+                        && !callee
+                    {
+                        if next != fallthrough {
+                            return None;
+                        }
+                        let lane = plan.field(op.lhs.register, ic)?;
+                        plan.write(map.value(op.output?)?.register, lane);
+                        continue;
+                    }
                     let lhs = plan.read(op.lhs.register);
                     let rhs = plan.read(op.rhs?.register);
                     let kind = match op.kind {
@@ -125,27 +200,7 @@ impl Plan {
                         O::Mul => 0x59,
                         O::Div => 0x5e,
                         branch => {
-                            // Use above/above-or-equal: unordered is false
-                            // for all four JS numeric relational predicates.
-                            let (target, lhs, rhs, inclusive) = match branch {
-                                O::JumpUnlessLess(t) => (t, rhs, lhs, false),
-                                O::JumpUnlessLessEqual(t) => (t, rhs, lhs, true),
-                                O::JumpUnlessGreater(t) => (t, lhs, rhs, false),
-                                O::JumpUnlessGreaterEqual(t) => (t, lhs, rhs, true),
-                                _ => return None,
-                            };
-                            if next != fallthrough && next != target {
-                                return None;
-                            }
-                            if target != fallthrough {
-                                let miss = match (inclusive, next == target) {
-                                    (false, false) => 0x86,
-                                    (true, false) => 0x82,
-                                    (false, true) => 0x87,
-                                    (true, true) => 0x83,
-                                };
-                                plan.guards.push(Guard { lhs, rhs, miss });
-                            }
+                            plan.branch(branch, lhs, rhs, next, fallthrough)?;
                             continue;
                         }
                     };
@@ -163,13 +218,18 @@ impl Plan {
             plan.write(dst, lane);
         }
         (arithmetic > 0
-            && (callee || linked || arithmetic + plan.guards.len() >= 2)
+            && (callee || linked || arithmetic + plan.guards.len() + plan.fields as usize >= 2)
             && plan.inputs.len() <= LANES
             && plan.writes.len() <= LANES)
             .then_some((self, pcs.len(), end))
     }
 
     fn emit(&self, tier: usize) -> Option<Image> {
+        // Moves can alias one lane to many destinations. Bound both sides
+        // of the private scratch ABI even for a truncated recording.
+        if self.inputs.len() > LANES || self.writes.len() > LANES {
+            return None;
+        }
         let mut w = Writer::new(vec![0xf3, 0x0f, 0x1e, 0xfa]);
         let short;
         let linked;
@@ -229,13 +289,14 @@ impl Trace {
         tier: usize,
     ) -> Option<Self> {
         let block = &ctx.vm.frame().code_block;
-        let (plan, len, stop) = Plan::default().lower(block, pcs, end, false)?;
+        let (mut plan, len, stop) = Plan::default().lower(block, pcs, end, false)?;
         let continuation =
             (len < pcs.len()).then(|| pcs[len..].iter().copied().chain([end]).collect());
+        plan.discard_dead_copies();
         // Avoid installing numeric traces for string concatenations.
         for &(source, _) in &plan.inputs {
             let Source::Register(reg) = source else {
-                return None;
+                continue;
             };
             if !plan.writes.iter().any(|&(r, _)| r == reg) {
                 ctx.vm.get_register(reg as usize).as_number()?;
@@ -254,13 +315,20 @@ impl Trace {
         })
     }
 
-    pub(in crate::vm::jit) fn run(&mut self, regs: &mut [JsValue]) -> Outcome {
+    pub(in crate::vm::jit) fn fields(&self) -> u32 {
+        self.plan.fields
+    }
+
+    pub(in crate::vm::jit) fn run(&mut self, block: &CodeBlock, regs: &mut [JsValue]) -> Outcome {
         let mut values = [0.; LANES];
         for (slot, &(source, _)) in values.iter_mut().zip(&self.plan.inputs) {
-            let Source::Register(reg) = source else {
-                return Outcome::Type;
+            let value = match source {
+                Source::Register(reg) => regs[reg as usize].as_number(),
+                Source::Field { base, ic } => data_slot(block, &regs[base as usize], ic),
+                Source::Unused => continue,
+                _ => return Outcome::Type,
             };
-            let Some(x) = regs[reg as usize].as_number() else {
+            let Some(x) = value else {
                 return Outcome::Type;
             };
             *slot = x;
@@ -292,7 +360,8 @@ impl Trace {
     fn link(&mut self, block: &CodeBlock) -> Option<()> {
         let tail = self.continuation.take()?;
         let (&end, pcs) = tail.split_last()?;
-        let (plan, len, end) = self.plan.clone().lower(block, pcs, end, false)?;
+        let (mut plan, len, end) = self.plan.clone().lower(block, pcs, end, false)?;
+        plan.discard_dead_copies();
         // Never make a hot prefix depend on an untested branch in its tail.
         if plan.guards.len() != self.plan.guards.len() {
             return None;
@@ -328,5 +397,37 @@ impl Trace {
             return true;
         }
         false
+    }
+}
+
+// Use the same weak PIC as GetPropertyByName. Never retain a GC address,
+// run a getter, or perform a lookup with observable side effects here.
+fn data_slot(block: &CodeBlock, base: &JsValue, ic: u32) -> Option<f64> {
+    use crate::object::shape::slot::SlotAttributes;
+    let object = base.as_object()?;
+    if !object.is_ordinary() {
+        return None;
+    }
+    let receiver = object.try_borrow().ok()?;
+    if !receiver.shape().is_shared() {
+        return None;
+    }
+    let (shape, slot) = block.ic.get(ic as usize)?.get(receiver.shape())?;
+    if !slot.attributes.is_cacheable() || slot.attributes.is_accessor_descriptor() {
+        return None;
+    }
+    let index = slot.index as usize;
+    if slot.attributes.contains(SlotAttributes::PROTOTYPE) {
+        let prototype = shape.prototype()?;
+        if !prototype.is_ordinary() {
+            return None;
+        }
+        let owner = prototype.try_borrow().ok()?;
+        if !owner.shape().is_shared() {
+            return None;
+        }
+        owner.properties().storage.get(index)?.as_number()
+    } else {
+        receiver.properties().storage.get(index)?.as_number()
     }
 }

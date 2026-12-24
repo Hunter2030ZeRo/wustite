@@ -33,6 +33,8 @@ pub struct TraceStats {
     pub inlined_calls: u64,
     /// Guard misses that returned control to the Call handler.
     pub call_exits: u64,
+    /// Named numeric reads committed using the bytecode inline cache.
+    pub property_reads: u64,
     /// New alternative paths installed for existing sites.
     pub side_traces: u64,
     /// Entries that fell back to the VM after a branch mismatch.
@@ -105,7 +107,8 @@ impl Recorder {
     pub(in crate::vm) fn dispatch(&mut self, ctx: &mut Context, op: Opcode) -> bool {
         let start = matches!(
             op,
-            Opcode::Add
+            Opcode::GetPropertyByName
+                | Opcode::Add
                 | Opcode::Sub
                 | Opcode::Mul
                 | Opcode::Div
@@ -295,7 +298,7 @@ impl Recorder {
                 i
             };
             let trace = &mut site.paths[i];
-            match trace.run(&mut ctx.vm.stack.stack[base as usize..]) {
+            match trace.run(block, &mut ctx.vm.stack.stack[base as usize..]) {
                 Outcome::Hit(end) => {
                     site.preferred = i;
                     frame.pc = end;
@@ -331,6 +334,7 @@ impl Recorder {
 impl TraceStats {
     fn hit(&mut self, trace: &mut Trace, block: &CodeBlock) {
         self.executions[trace.tier] += 1;
+        self.property_reads += u64::from(trace.fields());
         self.instructions += trace.len as u64;
         self.linked_executions += u64::from(trace.linked);
         if trace.promote(block) {
