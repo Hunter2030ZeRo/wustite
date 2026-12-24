@@ -192,6 +192,8 @@ pub struct LoopStats {
     pub mixed_compilations: u32,
     /// Static expression sites emitted into mixed loop code.
     pub mixed_expressions: u32,
+    /// Own property accesses reusing a guarded shared shape and key.
+    pub mixed_slot_hits: u64,
     /// Adaptive Number promotions retaining Graviton for a timed comparison.
     pub number_tier_trials: u32,
     /// Slower Inferno images replaced by the saved Graviton image.

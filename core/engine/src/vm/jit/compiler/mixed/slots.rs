@@ -1,0 +1,114 @@
+//! A small polymorphic data slot cache for a native batch. A strong shape
+//! keeps its identity alive through reentrant calls. It never escapes Run.
+use crate::{
+    Context, JsString, JsValue,
+    object::shape::{
+        Shape,
+        slot::{Slot, SlotAttributes},
+    },
+    property::PropertyKey,
+};
+
+#[derive(Clone, Copy)]
+pub(super) enum Key {
+    Register(u32),
+    Named(u32),
+    Length(u32),
+}
+
+impl Key {
+    fn name(self, ctx: &Context) -> Option<JsString> {
+        match self {
+            Self::Register(r) => ctx.vm.get_register(r as usize).as_string(),
+            Self::Named(i) | Self::Length(i) => {
+                Some(ctx.vm.frame().code_block.ic.get(i as usize)?.name.clone())
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Slots {
+    entries: Vec<(Shape, JsString, Slot)>,
+    pub(super) hits: u64,
+}
+
+impl Slots {
+    fn resolve(&mut self, shape: &Shape, name: JsString) -> Option<Slot> {
+        // Unique shapes can mutate in place. Negative and inherited results
+        // may become stale without a receiver transition, so never cache them.
+        if shape.is_shared() {
+            let id = shape.to_addr_usize();
+            if let Some(i) = self
+                .entries
+                .iter()
+                .position(|(old, key, _)| old.to_addr_usize() == id && *key == name)
+            {
+                self.hits += 1;
+                self.entries.swap(0, i);
+                return Some(self.entries[0].2);
+            }
+        }
+        let slot = shape.lookup(&PropertyKey::String(name.clone()))?;
+        if slot.attributes.is_accessor_descriptor() {
+            return None;
+        }
+        if shape.is_shared() {
+            // A computed read is frequently followed by a write to the same key.
+            if self.entries.len() == 4 {
+                self.entries.pop();
+            }
+            self.entries.insert(0, (shape.clone(), name, slot));
+        }
+        Some(slot)
+    }
+
+    pub(super) fn read(
+        &mut self,
+        ctx: &Context,
+        base: u32,
+        key: Key,
+        preserves_key: bool,
+    ) -> Option<JsValue> {
+        let base = ctx.vm.get_register(base as usize);
+        if matches!(key, Key::Length(_))
+            && let Some(s) = base.as_string()
+        {
+            return Some(s.len().into());
+        }
+        let object = base.as_object()?;
+        // GetPropertyByValuePush must write back a canonical string for an index.
+        if !preserves_key
+            && object.is_array()
+            && let Key::Register(r) = key
+        {
+            let index = u32::try_from(ctx.vm.get_register(r as usize).as_i32()?).ok()?;
+            return object
+                .try_borrow()
+                .ok()?
+                .properties()
+                .get_dense_property(index);
+        }
+        if !object.is_ordinary() {
+            return None;
+        }
+        let obj = object.try_borrow().ok()?;
+        let slot = self.resolve(obj.shape(), key.name(ctx)?)?;
+        obj.properties().storage.get(slot.index as usize).cloned()
+    }
+
+    pub(super) fn write(&mut self, ctx: &Context, base: u32, key: Key, src: u32) -> Option<()> {
+        let object = ctx.vm.get_register(base as usize).as_object()?;
+        if !object.is_ordinary() {
+            return None;
+        }
+        let mut obj = object.try_borrow_mut().ok()?;
+        let slot = self.resolve(obj.shape(), key.name(ctx)?)?;
+        if !slot.attributes.contains(SlotAttributes::WRITABLE) {
+            return None;
+        }
+        *obj.properties_mut().storage.get_mut(slot.index as usize)? =
+            ctx.vm.get_register(src as usize).clone();
+        Some(())
+    }
+}

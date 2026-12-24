@@ -1,8 +1,11 @@
 //! Counted loops with observable effects. Native code owns the induction
 //! variable, forward edges and poll. Helpers operate on the live VM, so a
 //! side exit must resume at the exact current PC, never replay a store/call.
+mod slots;
+use slots::{Key, Slots};
 mod values;
 use super::x64::{Page, Writer};
+use crate::vm::{Instruction, LoopStats};
 use crate::{
     Context,
     vm::{
@@ -14,7 +17,6 @@ use crate::{
         opcode::OPCODE_HANDLERS,
     },
 };
-use crate::{object::shape::slot::SlotAttributes, property::PropertyKey, vm::Instruction};
 use std::{
     any::Any,
     ops::ControlFlow,
@@ -31,12 +33,12 @@ enum Effect {
         preserves_key: bool,
         dst: u32,
         base: u32,
-        key: u32,
+        key: Key,
         fallback: Handler,
     },
     Write {
         base: u32,
-        key: u32,
+        key: Key,
         src: u32,
         fallback: Handler,
     },
@@ -71,13 +73,22 @@ impl Effect {
                     _ => Effect::Vm(fallback),
                 }
             }
-            Action::Compute(id) if map.operation_site(id)?.kind == O::Element => {
+            Action::Compute(id)
+                if matches!(
+                    map.operation_site(id)?.kind,
+                    O::Element | O::Named(_) | O::Length(_)
+                ) =>
+            {
                 let op = map.operation_site(id)?;
                 Effect::Read {
                     preserves_key: false,
                     dst: map.value(op.output?)?.register,
                     base: op.lhs.register,
-                    key: op.rhs?.register,
+                    key: match op.kind {
+                        O::Named(i) => Key::Named(i),
+                        O::Length(i) => Key::Length(i),
+                        _ => Key::Register(op.rhs?.register),
+                    },
                     fallback,
                 }
             }
@@ -96,9 +107,19 @@ impl Effect {
                     Effect::Vm(fallback)
                 }
             }
+            Action::StoreNamed {
+                object,
+                name,
+                value,
+            } => Effect::Write {
+                base: object,
+                key: Key::Named(name),
+                src: value,
+                fallback,
+            },
             Action::StoreElement { object, key, value } => Effect::Write {
                 base: object,
-                key,
+                key: Key::Register(key),
                 src: value,
                 fallback,
             },
@@ -120,7 +141,7 @@ impl Effect {
                         preserves_key: true,
                         dst: dst.into(),
                         base: object.into(),
-                        key: key.into(),
+                        key: Key::Register(key.into()),
                         fallback,
                     }
                 } else {
@@ -280,59 +301,12 @@ impl Plan {
     }
 }
 
-// Guard the live descriptor on each access. A computed key can change
-// between iterations, and the preceding operation may have run JS. Keep
-// coercion, misses, exotic receivers and accessors on the original handler.
-fn read(ctx: &mut Context, dst: u32, base: u32, key: u32, preserves_key: bool) -> Option<()> {
-    let object = ctx.vm.get_register(base as usize).as_object()?;
-    let key = ctx.vm.get_register(key as usize);
-    // GetPropertyByValuePush writes back a canonical string for an index.
-    let result = if !preserves_key && object.is_array() {
-        let index = u32::try_from(key.as_i32()?).ok()?;
-        object
-            .try_borrow()
-            .ok()?
-            .properties()
-            .get_dense_property(index)?
-    } else if object.is_ordinary() {
-        // An own named data slot already has a canonical string key. The
-        // compound-assignment opcode therefore need not convert it again.
-        let name = PropertyKey::String(key.as_string()?);
-        let obj = object.try_borrow().ok()?;
-        let slot = obj.shape().lookup(&name)?;
-        if slot.attributes.is_accessor_descriptor() {
-            return None;
-        }
-        obj.properties().storage.get(slot.index as usize)?.clone()
-    } else {
-        return None;
-    };
-    ctx.vm.set_register(dst as usize, result);
-    Some(())
-}
-
-fn write(ctx: &Context, base: u32, key: u32, src: u32) -> Option<()> {
-    let object = ctx.vm.get_register(base as usize).as_object()?;
-    if !object.is_ordinary() {
-        return None;
-    }
-    let name = PropertyKey::String(ctx.vm.get_register(key as usize).as_string()?);
-    let mut obj = object.try_borrow_mut().ok()?;
-    let slot = obj.shape().lookup(&name)?;
-    if slot.attributes.is_accessor_descriptor()
-        || !slot.attributes.contains(SlotAttributes::WRITABLE)
-    {
-        return None;
-    }
-    *obj.properties_mut().storage.get_mut(slot.index as usize)? =
-        ctx.vm.get_register(src as usize).clone();
-    Some(())
-}
-
 #[repr(C)]
 struct Run<'a> {
     // Native stores use offsets from RDI. Keep the scratch array first.
     values: [f64; values::CAPACITY],
+    slots: Slots,
+    stats: &'a mut LoopStats,
     ctx: &'a mut Context,
     plan: &'a Plan,
     bound: i32,
@@ -370,8 +344,11 @@ impl Run<'_> {
                     key,
                     preserves_key,
                     ..
-                } if read(ctx, dst, base, key, preserves_key).is_some() => {}
-                Effect::Write { base, key, src, .. } if write(ctx, base, key, src).is_some() => {}
+                } if let Some(value) = self.slots.read(ctx, base, key, preserves_key) => {
+                    ctx.vm.set_register(dst as usize, value);
+                }
+                Effect::Write { base, key, src, .. }
+                    if self.slots.write(ctx, base, key, src).is_some() => {}
                 Effect::Read {
                     fallback: handler, ..
                 }
@@ -524,6 +501,7 @@ impl Code {
         &self,
         plan: &Plan,
         ctx: &mut Context,
+        stats: &mut LoopStats,
     ) -> (u32, bool, ControlFlow<CompletionRecord>) {
         let Some((i, bound)) = plan.inputs(ctx) else {
             return (0, true, ControlFlow::Continue(()));
@@ -550,6 +528,8 @@ impl Code {
         }
         let mut run = Run {
             values: [0.; values::CAPACITY],
+            slots: Slots::default(),
+            stats,
             ctx,
             plan,
             bound,
@@ -568,6 +548,7 @@ impl Code {
         if let Some(panic) = run.panic {
             resume_unwind(panic);
         }
+        run.stats.mixed_slot_hits += run.slots.hits;
         ((budget - remaining) as u32, run.stopped, run.completion)
     }
 }

@@ -68,7 +68,7 @@ impl Active {
         {
             *code = next;
         }
-        let (n, stopped, completion) = code.run(&self.plan, ctx);
+        let (n, stopped, completion) = code.run(&self.plan, ctx, &mut stats);
         stats.iterations[code.tier] += u64::from(n);
         stats.mixed_iterations += u64::from(n);
         if stopped {

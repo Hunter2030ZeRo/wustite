@@ -2139,3 +2139,24 @@ fn mixed_index_expressions_match_vm_and_guard_mutations() {
         assert_eq!(s.side_exits > 0, exits, "{body} {s:?}");
     }
 }
+
+#[test]
+fn mixed_slots_follow_shapes_keys_and_mutations() {
+    let ctx = &mut Context::default();
+    let src = "(function(n){
+      const desc={get(){return 9},configurable:true};
+      const rows=[{x:1,y:2},{y:3,x:4},{a:5,x:6,y:7}];
+      let s=0;
+      for(let i=0;i<n;i++){
+        let o=rows[i%3], k=(i&1)?'x':'y';
+        o[k]+=1; o.x+=o[k]; s+=o.x+o.y;
+        if(i===121) Object.defineProperty(o,'x',desc);
+      }return s})";
+    let f = function(ctx, src);
+    ctx.runtime_limits_mut().set_loop_iteration_limit(1000);
+    let expected = call(ctx, &f, 450);
+    ctx.runtime_limits_mut().set_loop_iteration_limit(u64::MAX);
+    assert_eq!(call(ctx, &f, 450), expected);
+    let s = stats(&f);
+    assert!(s.mixed_slot_hits > 300, "{s:?}");
+}
