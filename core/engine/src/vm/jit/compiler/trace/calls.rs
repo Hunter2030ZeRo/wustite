@@ -1,7 +1,7 @@
 //! A hot ordinary `Call` followed by `PopIntoRegister`. Compile a pure return
 //! path together with its caller's arithmetic. A miss leaves the entire
 //! calling convention on the stack for the ordinary Call handler.
-use super::{Action, CodeBlock, Context, Decoded, LANES, O, Outcome, Plan, Source, Trace};
+use super::{Action, CodeBlock, Context, Decoded, LANES, O, Outcome, Plan, Source, Trace, nested};
 use crate::{
     builtins::function::OrdinaryFunction,
     vm::{
@@ -16,6 +16,7 @@ pub(in crate::vm::jit) struct Call {
     arity: usize,
     arms: Vec<Trace>,
     preferred: usize,
+    nested: Option<Box<nested::Nested>>,
 }
 
 // Only the standard return sequence is safe to erase. Reject loops,
@@ -93,7 +94,30 @@ fn continuation(caller: &CodeBlock, mut pc: usize) -> (Vec<u32>, u32) {
     (pcs, end)
 }
 
+fn ordinary_path(
+    code: &CodeBlock,
+    map: Input<'_>,
+    taken: bool,
+    arity: usize,
+) -> Option<(Plan, u8, usize)> {
+    let (pcs, ret, src) = return_path(map, taken)?;
+    let (plan, _, _) = Plan::default().lower(code, &pcs, ret, true)?;
+    if plan.inputs.iter().any(|&(s, _)| match s {
+        Source::Argument(i) => i as usize >= arity,
+        Source::Capture(_) => false,
+        _ => true,
+    }) {
+        return None;
+    }
+    let &(_, result) = plan.writes.iter().find(|&&(r, _)| r == src)?;
+    Some((plan, result, pcs.len() + 5))
+}
+
 impl Call {
+    pub(in crate::vm::jit) fn nested_calls(&self) -> u64 {
+        self.nested.as_ref().map_or(0, |n| u64::from(n.calls))
+    }
+
     pub(in crate::vm::jit) fn compile(ctx: &Context, tier: usize) -> Option<Self> {
         #[cfg(feature = "jit-number-bench")]
         if std::env::var_os("WUSTITE_NO_INLINE").is_some() {
@@ -131,21 +155,33 @@ impl Call {
         let decoded = Decoded::leaf(code)?;
         let (post, end) = continuation(caller, next);
         let mut arms = Vec::new();
+        let mut nested = None;
         for taken in [false, true] {
-            let Some((pcs, ret, src)) = return_path(decoded.view(), taken) else {
-                continue;
-            };
-            let Some((mut plan, _, _)) = Plan::default().lower(code, &pcs, ret, true) else {
-                continue;
-            };
-            if plan.inputs.iter().any(|&(s, _)| match s {
-                Source::Argument(i) => i as usize >= arity,
-                Source::Capture(_) => false,
-                _ => true,
-            }) {
-                continue;
-            }
-            let Some(&(_, result)) = plan.writes.iter().find(|&&(r, _)| r == src) else {
+            let (mut plan, result, body_len) = if let Some(body) =
+                ordinary_path(code, decoded.view(), taken, arity)
+            {
+                body
+            } else if !taken
+                && decoded.view().instructions.iter().any(|f| {
+                    matches!(
+                        f.action,
+                        Action::CallZero | Action::CallOne | Action::CallTwo | Action::CallThree
+                    )
+                })
+            {
+                let stack = &ctx.vm.stack.stack;
+                let (plan, result, len, guard) =
+                    nested::compile(&fun, &stack[stack.len() - arity..], decoded.view())?;
+                if plan
+                    .inputs
+                    .iter()
+                    .any(|&(s, _)| matches!(s,Source::Argument(i) if i as usize>=arity))
+                {
+                    return None;
+                }
+                nested = Some(Box::new(guard));
+                (plan, result, len)
+            } else {
                 continue;
             };
             plan.writes.clear();
@@ -160,8 +196,7 @@ impl Call {
                 plan,
                 page,
                 end,
-                // Call, the five return opcodes, PopIntoRegister and the caller suffix.
-                len: pcs.len() + 7 + len,
+                len: body_len + 2 + len,
                 tier,
                 hits: 0,
                 continuation: None,
@@ -177,6 +212,7 @@ impl Call {
             arity,
             arms,
             preferred: 0,
+            nested,
         })
     }
 
@@ -185,7 +221,11 @@ impl Call {
     }
 
     pub(in crate::vm::jit) fn run(&mut self, ctx: &mut Context) -> Option<&mut Trace> {
-        ctx.check_runtime_limits().ok()?;
+        if let Some(guard) = &self.nested {
+            ctx.check_projected_call_limits(1, guard.extra_slots).ok()?;
+        } else {
+            ctx.check_runtime_limits().ok()?;
+        }
         let frame = ctx.vm.frame();
         let rp = frame.rp as usize;
         let stack = &mut ctx.vm.stack.stack;
@@ -199,6 +239,17 @@ impl Call {
         if fun.codeblock().traceable() {
             return None;
         }
+        let inner_target;
+        let inner = if let Some(guard) = &self.nested {
+            inner_target = guard.target(&fun, &stack[base + 2..])?;
+            let inner = inner_target.downcast_ref::<OrdinaryFunction>()?;
+            if !guard.matches(&inner) {
+                return None;
+            }
+            Some(inner)
+        } else {
+            None
+        };
         for offset in 0..self.arms.len() {
             let i = self.preferred ^ offset;
             let arm = &mut self.arms[i];
@@ -207,8 +258,12 @@ impl Call {
                 *v = match source {
                     Source::Argument(i) => stack[base + 2 + i as usize].as_number()?,
                     Source::Capture(i) => super::super::number::inline::capture(&fun, i)?,
+                    Source::InnerCapture(i) => {
+                        super::super::number::inline::capture(inner.as_deref()?, i)?
+                    }
+                    Source::Unused => continue,
                     Source::Register(r) => stack[rp + r as usize].as_number()?,
-                    _ => return None,
+                    Source::Field { .. } => return None,
                 };
             }
             if let Outcome::Hit(pc) = arm.execute(&mut stack[rp..base], &mut values) {

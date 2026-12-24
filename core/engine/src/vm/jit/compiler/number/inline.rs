@@ -186,6 +186,13 @@ impl Guard {
 }
 
 pub(in crate::vm::jit::compiler) fn capture(fun: &OrdinaryFunction, index: u32) -> Option<f64> {
+    capture_value(fun, index)?.as_number()
+}
+
+pub(in crate::vm::jit::compiler) fn capture_value(
+    fun: &OrdinaryFunction,
+    index: u32,
+) -> Option<JsValue> {
     let binding = fun.codeblock().bindings.get(index as usize)?;
     let envs = &fun.environments;
     let global = fun.realm().environment();
@@ -201,7 +208,7 @@ pub(in crate::vm::jit::compiler) fn capture(fun: &OrdinaryFunction, index: u32) 
     if env.with() || env.poisoned() {
         return None;
     }
-    env.get(binding.binding_index())?.as_number()
+    env.get(binding.binding_index())
 }
 
 pub(super) struct Expansion<'a> {

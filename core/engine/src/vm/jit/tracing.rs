@@ -31,6 +31,8 @@ pub struct TraceStats {
     pub linked_executions: u64,
     /// Guarded ordinary calls completed without creating a callee frame.
     pub inlined_calls: u64,
+    /// Additional numeric calls folded into a wrapper.
+    pub nested_calls: u64,
     /// Guard misses that returned control to the Call handler.
     pub call_exits: u64,
     /// Named numeric reads committed using the bytecode inline cache.
@@ -284,11 +286,14 @@ impl Recorder {
             stats.compilations[tier] += call.count() as u64;
             site.code = Some(call);
         }
-        let Some(trace) = site.code.as_mut().and_then(|call| call.run(ctx)) else {
+        let call = site.code.as_mut().expect("compiled call");
+        let nested_calls = call.nested_calls();
+        let Some(trace) = call.run(ctx) else {
             stats.call_exits += 1;
             return false;
         };
         stats.inlined_calls += 1;
+        stats.nested_calls += nested_calls;
         stats.hit(trace, &block);
         true
     }

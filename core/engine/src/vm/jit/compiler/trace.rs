@@ -20,12 +20,14 @@ struct Guard {
 }
 
 pub(in crate::vm::jit) mod calls;
+mod nested;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Source {
     Register(u32),
     Argument(u32),
     Capture(u32),
+    InnerCapture(u32),
     Field {
         base: u32,
         ic: u32,

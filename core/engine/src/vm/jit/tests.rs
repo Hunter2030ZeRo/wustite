@@ -2719,3 +2719,70 @@ fn path_jit_groups_only_identical_receivers_and_reloads_live_fields() {
         Some(1.)
     );
 }
+
+#[test]
+fn path_jit_inlines_nested_numeric_callbacks_and_guards_replacement() {
+    let ctx = &mut Context::default();
+    let caller = function(ctx, "(function(w,f,x){return w(f,x)+3;})");
+    let wrapper = function(ctx, "(function(f,x){return f(x+1)*2+f(x-1);})");
+    let make = function(ctx, "(function(k){return x=>x*k+1;})");
+    let a = make.call(&JsValue::undefined(), &[2.into()], ctx).unwrap();
+    let b = make.call(&JsValue::undefined(), &[5.into()], ctx).unwrap();
+    let invoke = |ctx: &mut Context, f: JsValue, x: JsValue| {
+        caller.call(&JsValue::undefined(), &[wrapper.clone().into(), f, x], ctx)
+    };
+    for i in 0..200 {
+        let (f, k) = if i % 2 == 0 { (&a, 2) } else { (&b, 5) };
+        assert_eq!(
+            invoke(ctx, f.clone(), i.into()).unwrap().as_number(),
+            Some(f64::from((3 * i + 1) * k + 6))
+        );
+    }
+    let s = paths(&caller);
+    assert!(s.nested_calls > 300, "{s:?}");
+    let other = ctx
+        .eval(Source::from_bytes(
+            "globalThis.count=0;(function(x){count++;return x;})",
+        ))
+        .unwrap();
+    assert_eq!(invoke(ctx, other, 4.into()).unwrap().as_number(), Some(16.));
+    assert_eq!(
+        ctx.eval(Source::from_bytes("count")).unwrap().as_number(),
+        Some(2.)
+    );
+    let throwing = ctx
+        .eval(Source::from_bytes("({valueOf(){count++;throw 7;}})"))
+        .unwrap();
+    assert!(invoke(ctx, a.clone(), throwing).is_err());
+    assert_eq!(
+        ctx.eval(Source::from_bytes("count")).unwrap().as_number(),
+        Some(3.)
+    );
+    assert_eq!(paths(&caller).nested_calls, s.nested_calls);
+    ctx.runtime_limits_mut().set_recursion_limit(2);
+    assert!(invoke(ctx, a, 1.into()).is_err());
+}
+
+#[test]
+fn path_jit_nested_binding_is_rechecked_after_reassignment() {
+    let ctx = &mut Context::default();
+    let f = function(
+        ctx,
+        "(function(){let inner=x=>x*3+7;globalThis.swap=()=>{inner=x=>x-2;};return function(x){return inner(x+1)*2-3;}})()",
+    );
+    let caller = function(ctx, "(function(w,x){return w(x);})");
+    let invoke = |ctx: &mut Context| {
+        caller
+            .call(&JsValue::undefined(), &[f.clone().into(), 5.into()], ctx)
+            .unwrap()
+            .as_number()
+    };
+    for _ in 0..160 {
+        assert_eq!(invoke(ctx), Some(47.));
+    }
+    let before = paths(&caller);
+    assert!(before.nested_calls > 100, "{before:?}");
+    ctx.eval(Source::from_bytes("swap()")).unwrap();
+    assert_eq!(invoke(ctx), Some(5.));
+    assert!(paths(&caller).call_exits > before.call_exits);
+}
