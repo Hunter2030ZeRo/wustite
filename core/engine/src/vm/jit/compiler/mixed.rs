@@ -1,6 +1,8 @@
 //! Counted loops with observable effects. Native code owns the induction
 //! variable, forward edges and poll. Helpers operate on the live VM, so a
 //! side exit must resume at the exact current PC, never replay a store/call.
+mod intrinsics;
+mod json;
 mod slots;
 use slots::{Key, Slots};
 mod values;
@@ -46,6 +48,10 @@ enum Effect {
         dst: u32,
         rhs: u32,
         lane: u8,
+        fallback: Handler,
+    },
+    Call {
+        arity: usize,
         fallback: Handler,
     },
     Vm(Handler),
@@ -148,6 +154,9 @@ impl Effect {
                     Effect::Vm(fallback)
                 }
             }
+            Action::CallOne => Effect::Call { arity: 1, fallback },
+            Action::CallTwo => Effect::Call { arity: 2, fallback },
+            Action::CallThree => Effect::Call { arity: 3, fallback },
             Action::Opaque | Action::Call => match Opcode::decode(opcode) {
                 Opcode::StoreEmptyObject
                 | Opcode::StoreNewArray
@@ -328,6 +337,8 @@ impl Run<'_> {
         let mut edge = 1;
         for step in &block.steps {
             match step.effect {
+                Effect::Call { arity, .. }
+                    if intrinsics::apply(ctx, arity, self.stats).is_some() => {}
                 Effect::Native { dst, rhs, lane, .. }
                     if ctx.vm.get_register(self.plan.counter).as_i32() == Some(index)
                         && ctx.vm.get_register(rhs as usize).as_i32()
@@ -356,6 +367,9 @@ impl Run<'_> {
                     fallback: handler, ..
                 }
                 | Effect::Native {
+                    fallback: handler, ..
+                }
+                | Effect::Call {
                     fallback: handler, ..
                 }
                 | Effect::Vm(handler) => {

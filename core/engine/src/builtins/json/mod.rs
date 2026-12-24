@@ -205,8 +205,30 @@ impl IntrinsicObject for Json {
         let attribute = Attribute::READONLY | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE;
 
         BuiltInBuilder::with_intrinsic::<Self>(realm)
-            .static_method(Self::parse, js_string!("parse"), 2)
-            .static_method(Self::stringify, js_string!("stringify"), 3)
+            .static_property(
+                js_string!("parse"),
+                BuiltInBuilder::callable_with_object(
+                    realm,
+                    realm.intrinsics().objects().json_parse().into(),
+                    Self::parse,
+                )
+                .name(js_string!("parse"))
+                .length(2)
+                .build(),
+                Attribute::WRITABLE | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
+            )
+            .static_property(
+                js_string!("stringify"),
+                BuiltInBuilder::callable_with_object(
+                    realm,
+                    realm.intrinsics().objects().json_stringify().into(),
+                    Self::stringify,
+                )
+                .name(js_string!("stringify"))
+                .length(3)
+                .build(),
+                Attribute::WRITABLE | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
+            )
             .static_method(Self::raw_json, js_string!("rawJSON"), 1)
             .static_method(Self::is_raw_json, js_string!("isRawJSON"), 1)
             .static_property(to_string_tag, Self::NAME, attribute)
@@ -890,7 +912,7 @@ impl Json {
     ///  - [ECMAScript reference][spec]
     ///
     /// [spec]: https://tc39.es/ecma262/#sec-quotejsonstring
-    fn quote_json_string(value: &JsString) -> JsString {
+    pub(crate) fn quote_json_string(value: &JsString) -> JsString {
         let mut buf = [0; 2];
         // 1. Let product be the String value consisting solely of the code unit 0x0022 (QUOTATION MARK).
         let mut product = Vec::with_capacity(value.len() + 2);

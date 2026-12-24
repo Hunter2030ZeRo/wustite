@@ -194,6 +194,10 @@ pub struct LoopStats {
     pub mixed_expressions: u32,
     /// Own property accesses reusing a guarded shared shape and key.
     pub mixed_slot_hits: u64,
+    /// Completed plain JSON deserializations.
+    pub mixed_json_parses: u64,
+    /// Completed plain JSON serializations.
+    pub mixed_json_strings: u64,
     /// Adaptive Number promotions retaining Graviton for a timed comparison.
     pub number_tier_trials: u32,
     /// Slower Inferno images replaced by the saved Graviton image.

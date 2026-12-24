@@ -1088,6 +1088,8 @@ pub struct IntrinsicObjects {
     /// [`%Math%`](https://tc39.es/ecma262/#sec-math)
     math: JsObject,
     // Keep the original functions alive even after JS replaces Math methods.
+    json_parse: JsFunction,
+    json_stringify: JsFunction,
     string_char_at: JsFunction,
     string_char_code_at: JsFunction,
     string_substring: JsFunction,
@@ -1190,6 +1192,8 @@ impl IntrinsicObjects {
         Some(Self {
             reflect: JsObject::with_null_proto(),
             math: JsObject::with_null_proto(),
+            json_parse: JsFunction::empty_intrinsic_function(false),
+            json_stringify: JsFunction::empty_intrinsic_function(false),
             string_char_at: JsFunction::empty_intrinsic_function(false),
             string_char_code_at: JsFunction::empty_intrinsic_function(false),
             string_substring: JsFunction::empty_intrinsic_function(false),
@@ -1245,6 +1249,14 @@ impl IntrinsicObjects {
     #[must_use]
     pub fn throw_type_error(&self) -> JsFunction {
         self.throw_type_error.clone()
+    }
+
+    pub(crate) fn json_parse(&self) -> JsFunction {
+        self.json_parse.clone()
+    }
+
+    pub(crate) fn json_stringify(&self) -> JsFunction {
+        self.json_stringify.clone()
     }
 
     pub(crate) fn string_char_at(&self) -> JsFunction {

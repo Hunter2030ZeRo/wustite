@@ -2160,3 +2160,59 @@ fn mixed_slots_follow_shapes_keys_and_mutations() {
     let s = stats(&f);
     assert!(s.mixed_slot_hits > 300, "{s:?}");
 }
+
+#[test]
+fn mixed_json_matches_vm_with_nested_data_and_observable_fallbacks() {
+    for (setup, body, fast) in [
+        (
+            r#"const text='{"z":0,"a":[true,false,null,{"p":"😃"}],"z":2,"__proto__":9}';"#,
+            "let o=JSON.parse(text);o.z+=i;s+=JSON.stringify(o).length+o.__proto__;",
+            true,
+        ),
+        (
+            "let hits=0; const o={get x(){return ++hits},y:[1,2]};",
+            "s+=JSON.stringify(o).length+hits;",
+            false,
+        ),
+        (
+            "let hits=0;const proto={toJSON(){return ++hits}},o=Object.create(proto);",
+            "s+=JSON.stringify(o).length+hits;",
+            false,
+        ),
+        (
+            "const rev=(k,v)=>v,rep=(k,v)=>v;",
+            "s+=JSON.stringify(JSON.parse('[1.125,-0]',rev),rep).length;",
+            false,
+        ),
+        (
+            "const fake=()=>({x:27});",
+            "if(i===151) JSON.parse=fake;s+=JSON.parse('{\"x\":1}').x;",
+            false,
+        ),
+    ] {
+        let src = format!("(function(n){{{setup}let s=0;for(let i=0;i<n;i++){{{body}}}return s}})");
+        let vm = &mut Context::default();
+        vm.runtime_limits_mut().set_loop_iteration_limit(1000);
+        let reference = function(vm, &src);
+        let expected = call(vm, &reference, 200);
+        let ctx = &mut Context::default();
+        let f = function(ctx, &src);
+        assert_eq!(call(ctx, &f, 200), expected, "{src}");
+        let s = stats(&f);
+        assert!(s.mixed_iterations > 100, "{src} {s:?}");
+        if fast {
+            assert!(
+                s.mixed_json_parses > 100 && s.mixed_json_strings > 100,
+                "{s:?}"
+            );
+        } else {
+            assert_eq!(s.mixed_json_strings, 0);
+            if setup.contains("fake") {
+                assert!(
+                    s.mixed_json_parses > 100 && s.mixed_json_parses < 151 && s.side_exits > 0,
+                    "{s:?}"
+                );
+            }
+        }
+    }
+}
