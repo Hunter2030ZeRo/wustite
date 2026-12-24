@@ -247,6 +247,49 @@ fn counted(plan: &Plan) -> Option<Image> {
     Some(w.trapping_image(traps))
 }
 
+// Number identical expressions within a block. The guard at each consumer
+// remains independent, even when two results share one physical register.
+pub(super) fn mixed_values(w: &mut Writer, values: &[super::mixed::Expression]) -> Option<()> {
+    use super::mixed::Source;
+    use super::number::O;
+    if values.iter().any(|v| v.scalar().is_some()) {
+        w.xmm(0xf2, 0x2a, 4, 12);
+    }
+    if values
+        .iter()
+        .any(|v| v.scalar().is_some() && v.rhs == Source::Bound)
+    {
+        w.xmm(0xf2, 0x2a, 5, 13);
+    }
+    for (i, &v) in values.iter().enumerate() {
+        let d = i as u8;
+        if let Some(prev) = values[..i].iter().position(|&x| x == v) {
+            w.scalar(0x11, prev as u8, i * 8);
+            continue;
+        }
+        if matches!(
+            (v.kind, v.rhs),
+            (O::Sub | O::BitXor, Source::Index) | (O::BitAnd, Source::Literal(0))
+        ) {
+            w.xmm(0x66, 0x57, d, d);
+        } else if let Some(op) = v.scalar() {
+            let rhs = match v.rhs {
+                Source::Index => 4,
+                Source::Bound => 5,
+                Source::Literal(n) => {
+                    w.literal(6, f64::from(n).to_bits());
+                    6
+                }
+            };
+            w.scalar_binary(op, d, 4, rhs);
+        } else {
+            v.emit_word(w, d)?;
+        }
+        w.scalar(0x11, d, i * 8);
+    }
+    Some(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

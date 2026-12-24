@@ -190,6 +190,8 @@ pub struct LoopStats {
     pub mixed_iterations: u64,
     /// Installed helper-backed loop plans.
     pub mixed_compilations: u32,
+    /// Static expression sites emitted into mixed loop code.
+    pub mixed_expressions: u32,
     /// Adaptive Number promotions retaining Graviton for a timed comparison.
     pub number_tier_trials: u32,
     /// Slower Inferno images replaced by the saved Graviton image.

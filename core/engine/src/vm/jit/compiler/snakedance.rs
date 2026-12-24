@@ -206,6 +206,33 @@ impl Writer {
     }
 }
 
+// Mixed loops use R12D/R13D for the index and bound. Select each
+// expression independently to minimize first-tier setup.
+pub(super) fn mixed_values(w: &mut Writer, values: &[super::mixed::Expression]) -> Option<()> {
+    use super::mixed::Source;
+    for (i, &value) in values.iter().enumerate() {
+        if let Some(op) = value.scalar() {
+            w.xmm(0xf2, 0x2a, 0, 12);
+            let rhs = match value.rhs {
+                Source::Index => 0,
+                Source::Bound => {
+                    w.xmm(0xf2, 0x2a, 1, 13);
+                    1
+                }
+                Source::Literal(n) => {
+                    w.literal(1, f64::from(n).to_bits());
+                    1
+                }
+            };
+            w.xmm(0xf2, op, 0, rhs);
+        } else {
+            value.emit_word(w, 0)?;
+        }
+        w.scalar(0x11, 0, i * 8);
+    }
+    Some(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

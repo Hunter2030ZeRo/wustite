@@ -2108,3 +2108,34 @@ fn mixed_computed_slots_observe_key_conversions_and_descriptor_changes() {
     );
     assert!(stats(&f).mixed_iterations > 150, "{:?}", stats(&f));
 }
+
+#[test]
+fn mixed_index_expressions_match_vm_and_guard_mutations() {
+    for (body, sites, exits) in [
+        ("let a=[i&7,i>>>0,i+n,i+n];s+=a[0]+a[1]+a[2]+a[3]", 4, false),
+        (
+            "let a=[i>>n,i<<i,i^i,i|32];s+=a[0]+a[1]+a[2]+a[3]",
+            4,
+            false,
+        ),
+        ("let a=[i*n,i/3,i-i,i&0];s+=a[0]+a[1]+a[2]+a[3]", 4, false),
+        (
+            "let a=[i*2147483647,i+5,i-12,i>>>n,i&3];s+=a[0]+a[1]+a[2]+a[3]+a[4]",
+            4,
+            false,
+        ),
+        ("i+=1;let a=[i&7,i*n];s+=a[0]+a[1]", 2, true),
+        ("n-=1;let a=[i+n];s+=a[0]", 1, true),
+    ] {
+        let src = format!("(function(n){{let s=0;for(let i=-31;i<n;i++){{{body}}}return s}})");
+        let ctx = &mut Context::default();
+        let f = function(ctx, &src);
+        ctx.runtime_limits_mut().set_loop_iteration_limit(4096);
+        let expected = call(ctx, &f, 321);
+        ctx.runtime_limits_mut().set_loop_iteration_limit(u64::MAX);
+        assert_eq!(call(ctx, &f, 321), expected, "{body}");
+        let s = stats(&f);
+        assert_eq!(s.mixed_expressions, sites, "{body} {s:?}");
+        assert_eq!(s.side_exits > 0, exits, "{body} {s:?}");
+    }
+}

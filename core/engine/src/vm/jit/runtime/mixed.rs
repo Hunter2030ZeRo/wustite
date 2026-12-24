@@ -33,6 +33,7 @@ impl Active {
         let code = Code::compile(&plan, tier)?;
         let mut stats = LoopStats {
             mixed_compilations: 1,
+            mixed_expressions: plan.expression_count(),
             ..Default::default()
         };
         timing::finish(start, &mut stats, tier);

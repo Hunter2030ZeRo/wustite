@@ -123,6 +123,13 @@ fn print_stats(
             counters.profiled_hot,
             counters.admitted_at
         )?;
+        if counters.mixed_compilations != 0 {
+            writeln!(
+                out,
+                "mixed_iterations={} mixed_expressions={} side_exits={}",
+                counters.mixed_iterations, counters.mixed_expressions, counters.side_exits
+            )?;
+        }
     }
     Ok(())
 }

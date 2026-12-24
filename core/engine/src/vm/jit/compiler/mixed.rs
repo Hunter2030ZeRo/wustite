@@ -1,6 +1,7 @@
 //! Counted loops with observable effects. Native code owns the induction
 //! variable, forward edges and poll. Helpers operate on the live VM, so a
 //! side exit must resume at the exact current PC, never replay a store/call.
+mod values;
 use super::x64::{Page, Writer};
 use crate::{
     Context,
@@ -19,6 +20,7 @@ use std::{
     ops::ControlFlow,
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
 };
+pub(super) use values::{Expression, Source};
 
 type Handler = fn(&mut Context, usize) -> ControlFlow<CompletionRecord>;
 
@@ -38,11 +40,24 @@ enum Effect {
         src: u32,
         fallback: Handler,
     },
+    Native {
+        dst: u32,
+        rhs: u32,
+        lane: u8,
+        fallback: Handler,
+    },
     Vm(Handler),
 }
 
 impl Effect {
-    fn lower(code: &CodeBlock, map: Input<'_>, i: usize) -> Option<Self> {
+    fn lower(
+        code: &CodeBlock,
+        map: Input<'_>,
+        i: usize,
+        counter: u32,
+        bound: u32,
+        values: &mut Vec<Expression>,
+    ) -> Option<Self> {
         let f = map.instructions[i];
         let opcode = code.bytecode.bytes[f.pc as usize];
         let fallback = OPCODE_HANDLERS[opcode as usize];
@@ -64,6 +79,21 @@ impl Effect {
                     base: op.lhs.register,
                     key: op.rhs?.register,
                     fallback,
+                }
+            }
+            Action::Compute(id) if values.len() < values::CAPACITY => {
+                let op = map.operation_site(id)?;
+                if let Some(expr) = Expression::read(map, op, counter, bound) {
+                    let lane = values.len() as u8;
+                    values.push(expr);
+                    Effect::Native {
+                        dst: map.value(op.output?)?.register,
+                        rhs: op.rhs?.register,
+                        lane,
+                        fallback,
+                    }
+                } else {
+                    Effect::Vm(fallback)
                 }
             }
             Action::StoreElement { object, key, value } => Effect::Write {
@@ -123,6 +153,7 @@ struct Step {
 }
 
 struct Block {
+    values: Vec<Expression>,
     steps: Box<[Step]>,
     // Bytecode PC and native block index. The end label is the backedge.
     taken: Option<(u32, usize)>,
@@ -209,10 +240,11 @@ impl Plan {
                 Some((pc, t)) => Some((pc, leaders.binary_search(&t).ok()?)),
                 None => None,
             };
+            let mut values = Vec::new();
             let mut steps = Vec::with_capacity(end - start);
             for i in start..end {
                 let f = facts[i];
-                let effect = Effect::lower(code, map, i)?;
+                let effect = Effect::lower(code, map, i, counter, bound, &mut values)?;
                 steps.push(Step {
                     pc: f.pc,
                     next: facts[i + 1].pc,
@@ -220,6 +252,7 @@ impl Plan {
                 });
             }
             blocks.push(Block {
+                values,
                 steps: steps.into_boxed_slice(),
                 taken,
             });
@@ -233,6 +266,10 @@ impl Plan {
             inclusive,
             blocks,
         })
+    }
+
+    pub(in crate::vm::jit) fn expression_count(&self) -> u32 {
+        self.blocks.iter().map(|b| b.values.len() as u32).sum()
     }
 
     fn inputs(&self, ctx: &Context) -> Option<(i32, i32)> {
@@ -292,7 +329,10 @@ fn write(ctx: &Context, base: u32, key: u32, src: u32) -> Option<()> {
     Some(())
 }
 
+#[repr(C)]
 struct Run<'a> {
+    // Native stores use offsets from RDI. Keep the scratch array first.
+    values: [f64; values::CAPACITY],
     ctx: &'a mut Context,
     plan: &'a Plan,
     bound: i32,
@@ -314,6 +354,14 @@ impl Run<'_> {
         let mut edge = 1;
         for step in &block.steps {
             match step.effect {
+                Effect::Native { dst, rhs, lane, .. }
+                    if ctx.vm.get_register(self.plan.counter).as_i32() == Some(index)
+                        && ctx.vm.get_register(rhs as usize).as_i32()
+                            == Some(block.values[lane as usize].rhs.resolve(index, self.bound)) =>
+                {
+                    ctx.vm
+                        .set_register(dst as usize, self.values[lane as usize].into());
+                }
                 Effect::Copy(d, s) => ctx.vm.set_register(d, ctx.vm.get_register(s).clone()),
                 Effect::Integer(d, x) => ctx.vm.set_register(d, x.into()),
                 Effect::Read {
@@ -328,6 +376,9 @@ impl Run<'_> {
                     fallback: handler, ..
                 }
                 | Effect::Write {
+                    fallback: handler, ..
+                }
+                | Effect::Native {
                     fallback: handler, ..
                 }
                 | Effect::Vm(handler) => {
@@ -436,6 +487,14 @@ impl Code {
             labels.push(w.0.len());
             w.0.extend([0x48, 0x89, 0xdf, 0xbe]); // rdi=rbx, esi=id
             w.0.extend((id as u32).to_le_bytes());
+            match tier {
+                0 => super::snakedance::mixed_values(&mut w, &block.values)?,
+                #[cfg(feature = "jit-graviton")]
+                1 => super::graviton::mixed_values(&mut w, &block.values)?,
+                #[cfg(feature = "jit-inferno")]
+                2 => super::inferno::mixed_values(&mut w, &block.values)?,
+                _ => return None,
+            }
             w.mov(2, 12);
             w.0.extend([0x41, 0xff, 0xd7, 0x85, 0xc0]); // call r15; test eax,eax
             exits.push(w.jcc(0x84));
@@ -490,6 +549,7 @@ impl Code {
             return (0, false, ControlFlow::Continue(()));
         }
         let mut run = Run {
+            values: [0.; values::CAPACITY],
             ctx,
             plan,
             bound,
@@ -498,7 +558,8 @@ impl Code {
             panic: None,
         };
         // SAFETY: compile constructs the sole entry above. The page is held
-        // across the call. Only execute accesses the borrowed Rust state.
+        // across the call. Generated stores target only the leading scratch
+        // array (at most CAPACITY lanes). Only execute accesses the VM.
         let remaining = unsafe {
             std::mem::transmute::<*const u8, Entry>(self.page.as_ptr())(
                 &mut run, i, bound, budget, execute,

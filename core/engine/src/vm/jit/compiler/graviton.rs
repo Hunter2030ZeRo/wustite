@@ -220,6 +220,40 @@ pub(super) fn compile(plan: &Plan) -> Option<Image> {
     Some(w.trapping_image(traps))
 }
 
+// Keep both converted loop inputs live across all scalar expressions in
+// this block. A helper clobbers the XMM bank before the next block.
+pub(super) fn mixed_values(w: &mut Writer, values: &[super::mixed::Expression]) -> Option<()> {
+    use super::mixed::Source;
+    let (mut index, mut bound) = (false, false);
+    for (i, &value) in values.iter().enumerate() {
+        if let Some(op) = value.scalar() {
+            if !index {
+                w.xmm(0xf2, 0x2a, 4, 12);
+                index = true;
+            }
+            let rhs = match value.rhs {
+                Source::Index => 4,
+                Source::Bound => {
+                    if !bound {
+                        w.xmm(0xf2, 0x2a, 5, 13);
+                        bound = true;
+                    }
+                    5
+                }
+                Source::Literal(n) => {
+                    w.literal(6, f64::from(n).to_bits());
+                    6
+                }
+            };
+            w.scalar_binary(op, 0, 4, rhs);
+        } else {
+            value.emit_word(w, 0)?;
+        }
+        w.scalar(0x11, 0, i * 8);
+    }
+    Some(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
