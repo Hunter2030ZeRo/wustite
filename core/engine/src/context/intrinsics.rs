@@ -1090,6 +1090,13 @@ pub struct IntrinsicObjects {
     // Keep the original functions alive even after JS replaces Math methods.
     json_parse: JsFunction,
     json_stringify: JsFunction,
+    regexp_test: JsFunction,
+    regexp_exec: JsFunction,
+    string_slice: JsFunction,
+    string_index_of: JsFunction,
+    string_includes: JsFunction,
+    string_starts_with: JsFunction,
+    string_ends_with: JsFunction,
     string_char_at: JsFunction,
     string_char_code_at: JsFunction,
     string_substring: JsFunction,
@@ -1194,6 +1201,13 @@ impl IntrinsicObjects {
             math: JsObject::with_null_proto(),
             json_parse: JsFunction::empty_intrinsic_function(false),
             json_stringify: JsFunction::empty_intrinsic_function(false),
+            regexp_test: JsFunction::empty_intrinsic_function(false),
+            regexp_exec: JsFunction::empty_intrinsic_function(false),
+            string_slice: JsFunction::empty_intrinsic_function(false),
+            string_index_of: JsFunction::empty_intrinsic_function(false),
+            string_includes: JsFunction::empty_intrinsic_function(false),
+            string_starts_with: JsFunction::empty_intrinsic_function(false),
+            string_ends_with: JsFunction::empty_intrinsic_function(false),
             string_char_at: JsFunction::empty_intrinsic_function(false),
             string_char_code_at: JsFunction::empty_intrinsic_function(false),
             string_substring: JsFunction::empty_intrinsic_function(false),
@@ -1257,6 +1271,34 @@ impl IntrinsicObjects {
 
     pub(crate) fn json_stringify(&self) -> JsFunction {
         self.json_stringify.clone()
+    }
+
+    pub(crate) fn regexp_test(&self) -> JsFunction {
+        self.regexp_test.clone()
+    }
+
+    pub(crate) fn regexp_exec(&self) -> JsFunction {
+        self.regexp_exec.clone()
+    }
+
+    pub(crate) fn string_slice(&self) -> JsFunction {
+        self.string_slice.clone()
+    }
+
+    pub(crate) fn string_index_of(&self) -> JsFunction {
+        self.string_index_of.clone()
+    }
+
+    pub(crate) fn string_includes(&self) -> JsFunction {
+        self.string_includes.clone()
+    }
+
+    pub(crate) fn string_starts_with(&self) -> JsFunction {
+        self.string_starts_with.clone()
+    }
+
+    pub(crate) fn string_ends_with(&self) -> JsFunction {
+        self.string_ends_with.clone()
     }
 
     pub(crate) fn string_char_at(&self) -> JsFunction {

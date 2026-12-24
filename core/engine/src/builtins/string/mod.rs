@@ -134,11 +134,66 @@ impl IntrinsicObject for String {
                 Attribute::WRITABLE | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
             )
             .method(Self::repeat, js_string!("repeat"), 1)
-            .method(Self::slice, js_string!("slice"), 2)
-            .method(Self::starts_with, js_string!("startsWith"), 1)
-            .method(Self::ends_with, js_string!("endsWith"), 1)
-            .method(Self::includes, js_string!("includes"), 1)
-            .method(Self::index_of, js_string!("indexOf"), 1)
+            .property(
+                js_string!("slice"),
+                BuiltInBuilder::callable_with_object(
+                    realm,
+                    realm.intrinsics().objects().string_slice().into(),
+                    Self::slice,
+                )
+                .name(js_string!("slice"))
+                .length(2)
+                .build(),
+                Attribute::WRITABLE | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
+            )
+            .property(
+                js_string!("startsWith"),
+                BuiltInBuilder::callable_with_object(
+                    realm,
+                    realm.intrinsics().objects().string_starts_with().into(),
+                    Self::starts_with,
+                )
+                .name(js_string!("startsWith"))
+                .length(1)
+                .build(),
+                Attribute::WRITABLE | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
+            )
+            .property(
+                js_string!("endsWith"),
+                BuiltInBuilder::callable_with_object(
+                    realm,
+                    realm.intrinsics().objects().string_ends_with().into(),
+                    Self::ends_with,
+                )
+                .name(js_string!("endsWith"))
+                .length(1)
+                .build(),
+                Attribute::WRITABLE | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
+            )
+            .property(
+                js_string!("includes"),
+                BuiltInBuilder::callable_with_object(
+                    realm,
+                    realm.intrinsics().objects().string_includes().into(),
+                    Self::includes,
+                )
+                .name(js_string!("includes"))
+                .length(1)
+                .build(),
+                Attribute::WRITABLE | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
+            )
+            .property(
+                js_string!("indexOf"),
+                BuiltInBuilder::callable_with_object(
+                    realm,
+                    realm.intrinsics().objects().string_index_of().into(),
+                    Self::index_of,
+                )
+                .name(js_string!("indexOf"))
+                .length(1)
+                .build(),
+                Attribute::WRITABLE | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
+            )
             .method(Self::is_well_formed, js_string!("isWellFormed"), 0)
             .method(Self::last_index_of, js_string!("lastIndexOf"), 1)
             .method(Self::locale_compare, js_string!("localeCompare"), 1)

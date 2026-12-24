@@ -1,6 +1,6 @@
 //! Use the actual function popped by Call, never the spelling of a JS name.
 //! Guards leave the original stack intact until the entire operation succeeds.
-use super::json;
+use super::{json, text};
 use crate::{Context, JsObject, vm::LoopStats};
 
 pub(super) fn apply(ctx: &mut Context, arity: usize, stats: &mut LoopStats) -> Option<()> {
@@ -18,6 +18,16 @@ pub(super) fn apply(ctx: &mut Context, arity: usize, stats: &mut LoopStats) -> O
         let arg = stack[base + 2].clone();
         let value = json::stringify(&arg, ctx)?;
         stats.mixed_json_strings += 1;
+        value
+    } else if let Some(s) = stack[base].as_string() {
+        let value = text::string(ctx, &callee, &s, &stack[base + 2..])?;
+        stats.mixed_string_calls += 1;
+        value
+    } else if arity == 1 && stack[base].is_object() {
+        let receiver = stack[base].as_object()?;
+        let input = stack[base + 2].as_string()?;
+        let value = text::regexp(ctx, &callee, receiver, &input)?;
+        stats.mixed_regexp_calls += 1;
         value
     } else {
         return None;

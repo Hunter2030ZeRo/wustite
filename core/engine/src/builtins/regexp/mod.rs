@@ -48,6 +48,25 @@ pub struct RegExp {
 }
 
 impl RegExp {
+    // Both builtin exec and the guarded, stateless test intrinsic must use
+    // the same UTF-16 code unit and Unicode matching rules.
+    pub(crate) fn find_match(&self, input: &JsString, last_index: usize) -> Option<regress::Match> {
+        let flags = &self.original_flags;
+        let full_unicode = flags.contains(b'u') || flags.contains(b'v');
+        let matcher = &self.matcher;
+        match (full_unicode, input.as_str().variant()) {
+            (true | false, JsStrVariant::Latin1(_)) => {
+                // TODO: Currently regress does not support latin1 encoding.
+                let input = input.to_vec();
+
+                // NOTE: We can use the faster ucs2 variant since there will never be two byte unicode.
+                matcher.find_from_ucs2(&input, last_index).next()
+            }
+            (true, JsStrVariant::Utf16(input)) => matcher.find_from_utf16(input, last_index).next(),
+            (false, JsStrVariant::Utf16(input)) => matcher.find_from_ucs2(input, last_index).next(),
+        }
+    }
+
     /// Returns the original source string of the regex (e.g. `"regex-test"`).
     pub(crate) fn original_source(&self) -> &JsString {
         &self.original_source
@@ -106,8 +125,30 @@ impl IntrinsicObject for RegExp {
                 Attribute::CONFIGURABLE,
             )
             .property(js_string!("lastIndex"), 0, Attribute::all())
-            .method(Self::test, js_string!("test"), 1)
-            .method(Self::exec, js_string!("exec"), 1)
+            .property(
+                js_string!("test"),
+                BuiltInBuilder::callable_with_object(
+                    realm,
+                    realm.intrinsics().objects().regexp_test().into(),
+                    Self::test,
+                )
+                .name(js_string!("test"))
+                .length(1)
+                .build(),
+                Attribute::WRITABLE | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
+            )
+            .property(
+                js_string!("exec"),
+                BuiltInBuilder::callable_with_object(
+                    realm,
+                    realm.intrinsics().objects().regexp_exec().into(),
+                    Self::exec,
+                )
+                .name(js_string!("exec"))
+                .length(1)
+                .build(),
+                Attribute::WRITABLE | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
+            )
             .method(Self::to_string, js_string!("toString"), 0)
             .method(Self::r#match, JsSymbol::r#match(), 1)
             .method(Self::match_all, JsSymbol::match_all(), 1)
@@ -1121,12 +1162,6 @@ impl RegExp {
             last_index = 0;
         }
 
-        // 8. Let matcher be R.[[RegExpMatcher]].
-        let matcher = &rx.matcher;
-
-        // 9. If flags contains "u" or flags contains "v", let fullUnicode be true; else let fullUnicode be false.
-        let full_unicode = flags.contains(b'u') || flags.contains(b'v');
-
         // NOTE: The following steps are take care of by regress:
         //
         // SKIP: 10. Let matchSucceeded be false.
@@ -1148,21 +1183,7 @@ impl RegExp {
 
         // 13.b. Let inputIndex be the index into input of the character that was obtained from element lastIndex of S.
         // 13.c. Let r be matcher(input, inputIndex).
-        let r: Option<regress::Match> = match (full_unicode, input.as_str().variant()) {
-            (true | false, JsStrVariant::Latin1(_)) => {
-                // TODO: Currently regress does not support latin1 encoding.
-                let input = input.to_vec();
-
-                // NOTE: We can use the faster ucs2 variant since there will never be two byte unicode.
-                matcher.find_from_ucs2(&input, last_index as usize).next()
-            }
-            (true, JsStrVariant::Utf16(input)) => {
-                matcher.find_from_utf16(input, last_index as usize).next()
-            }
-            (false, JsStrVariant::Utf16(input)) => {
-                matcher.find_from_ucs2(input, last_index as usize).next()
-            }
-        };
+        let r = rx.find_match(input, last_index as usize);
 
         let Some(match_value) = r else {
             // d. If r is failure, then

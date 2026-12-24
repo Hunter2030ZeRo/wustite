@@ -4,6 +4,7 @@
 mod intrinsics;
 mod json;
 mod slots;
+mod text;
 use slots::{Key, Slots};
 mod values;
 use super::x64::{Page, Writer};

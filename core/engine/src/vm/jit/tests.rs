@@ -2216,3 +2216,56 @@ fn mixed_json_matches_vm_with_nested_data_and_observable_fallbacks() {
         }
     }
 }
+
+#[test]
+fn mixed_string_and_regexp_intrinsics_guard_live_methods() {
+    for (setup, body, kind) in [
+        (
+            "const t='a😄bc';",
+            "let v=[t.slice(-3),t.substring(3,1)];s+=v[0].length+v[1].charCodeAt(1)+t.charAt(i&7).length;",
+            1,
+        ),
+        (
+            "const t='a😄bc';",
+            "let v=t.concat('x','z');s+=v.indexOf('b')+v.includes('😄')+v.startsWith('a')+v.endsWith('z');",
+            1,
+        ),
+        (
+            "const r=/^(.)/u;",
+            "let v=r.exec('😄x');s+=v[1].length+r.test('😄x');",
+            2,
+        ),
+        ("const r=/x/g;", "s+=r.test('xx')+r.lastIndex;", 0),
+        (
+            "let hits=0;const r=/x/;r.exec=()=>{hits++;return null};",
+            "s+=r.test('xx')+hits;",
+            0,
+        ),
+        (
+            "const r=/x/;let hits=0;r.lastIndex={valueOf(){return ++hits}};",
+            "s+=r.test('xx')+hits;",
+            0,
+        ),
+        (
+            "const t='abc', custom=()=>47;",
+            "if(i===155)String.prototype.charCodeAt=custom;s+=t.charCodeAt(i&1);",
+            1,
+        ),
+    ] {
+        let src = format!("(function(n){{{setup}let s=0;for(let i=0;i<n;i++){{{body}}}return s}})");
+        let vm = &mut Context::default();
+        vm.runtime_limits_mut().set_loop_iteration_limit(1000);
+        let reference = function(vm, &src);
+        let expected = call(vm, &reference, 200);
+        let ctx = &mut Context::default();
+        let f = function(ctx, &src);
+        assert_eq!(call(ctx, &f, 200), expected, "{src}");
+        let s = stats(&f);
+        assert!(s.mixed_iterations > 100, "{src} {s:?}");
+        match kind {
+            1 => assert!(s.mixed_string_calls > 100, "{src} {s:?}"),
+            2 => assert!(s.mixed_regexp_calls > 300, "{src} {s:?}"),
+            _ => assert_eq!(s.mixed_regexp_calls, 0, "{src}"),
+        }
+    }
+}
