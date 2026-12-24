@@ -2439,7 +2439,10 @@ fn path_jit_follows_branches_outside_loops() {
         }
         let s = paths(&f);
         assert!(
-            s.executions.iter().sum::<u64>() > 250 && s.side_traces > 0 && s.branch_exits > 0,
+            s.executions.iter().sum::<u64>() > 250
+                && s.side_traces > 0
+                && s.branch_exits > 0
+                && s.paired_executions > 200,
             "{comparison} {s:?}"
         );
     }
@@ -2785,4 +2788,46 @@ fn path_jit_nested_binding_is_rechecked_after_reassignment() {
     ctx.eval(Source::from_bytes("swap()")).unwrap();
     assert_eq!(invoke(ctx), Some(5.));
     assert!(paths(&caller).call_exits > before.call_exits);
+}
+
+#[test]
+fn path_jit_keeps_distinct_arm_inputs_separate() {
+    let ctx = &mut Context::default();
+    let f = function(ctx, "(function(x,y,z){if(x<0)return y*2+1;return z*3-1;})");
+    for i in 0..300 {
+        let x = if i % 2 == 0 { -1 } else { 1 };
+        let actual = f
+            .call(&JsValue::undefined(), &[x.into(), 4.into(), 9.into()], ctx)
+            .unwrap();
+        assert_eq!(actual.as_number(), Some(if x < 0 { 9. } else { 26. }));
+    }
+    let s = paths(&f);
+    assert!(s.side_traces > 0 && s.paired_executions == 0, "{s:?}");
+}
+
+#[test]
+fn path_jit_paired_arms_keep_signed_zero_and_exit_before_coercion() {
+    let ctx = &mut Context::default();
+    let f = function(ctx, "(function(x){if(x<=0)return x*2*2;return x*3*3;})");
+    for i in 0..4500 {
+        let x = if i % 2 == 0 { -0.0f64 } else { 1. };
+        let y = call(ctx, &f, x);
+        assert_eq!(
+            y.to_bits(),
+            (if i % 2 == 0 { -0.0f64 } else { 9. }).to_bits()
+        );
+    }
+    let s = paths(&f);
+    assert!(s.paired_executions > 4200, "{s:?}");
+    let obj = ctx
+        .eval(Source::from_bytes(
+            "globalThis.reads=0;({valueOf(){reads++;return -2;}})",
+        ))
+        .unwrap();
+    assert_eq!(call(ctx, &f, obj), -8.);
+    assert_eq!(
+        ctx.eval(Source::from_bytes("reads")).unwrap().as_number(),
+        Some(2.)
+    );
+    assert!(paths(&f).type_exits > s.type_exits);
 }

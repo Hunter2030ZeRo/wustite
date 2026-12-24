@@ -200,6 +200,7 @@ impl Call {
                 tier,
                 hits: 0,
                 continuation: None,
+                alternate: None,
                 linked: len != 0,
                 receiver_checks: 0,
             });

@@ -234,6 +234,54 @@ impl Plan {
             .then_some((self, pcs.len(), end))
     }
 
+    // Two opposite arms can share an entry only with identical inputs,
+    // comparison operands and VM destinations. A native return code then
+    // selects the continuation PC, with no second probe or value conversion.
+    fn paired(&self, other: &Self, tier: usize) -> Option<Image> {
+        let ([a], [b]) = (self.guards.as_slice(), other.guards.as_slice()) else {
+            return None;
+        };
+        if a.lhs != b.lhs
+            || a.rhs != b.rhs
+            || a.miss ^ 1 != b.miss
+            || a.lhs > 1
+            || a.rhs > 1
+            || self.inputs != other.inputs
+            || self.inputs.len() > LANES
+            || self.writes.len() > LANES
+            || !self
+                .inputs
+                .iter()
+                .all(|(src, _)| matches!(src, Source::Register(_)))
+            || !self
+                .writes
+                .iter()
+                .map(|p| p.0)
+                .eq(other.writes.iter().map(|p| p.0))
+        {
+            return None;
+        }
+        let mut w = Writer::new(vec![0xf3, 0x0f, 0x1e, 0xfa]);
+        w.scalar(0x10, 0, 0);
+        w.scalar(0x10, 1, 8);
+        w.xmm(0x66, 0x2e, a.lhs, a.rhs);
+        let second = w.jcc(a.miss);
+        for (tag, plan) in [(1, self), (2, other)] {
+            if plan.ops.len() > LANES || !plan.ops.starts_with(&[Op::Load(0), Op::Load(1)]) {
+                return None;
+            }
+            if tag == 2 {
+                w.bind(second, w.0.len());
+            }
+            let names = linear::emit_tail(&mut w, &plan.ops, tier, 0, 2);
+            for (i, &(_, lane)) in plan.writes.iter().enumerate() {
+                w.scalar(0x11, names[lane as usize], 8 * i);
+            }
+            w.0.extend([0xb8, tag, 0, 0, 0, 0xc3]);
+        }
+        Some(w.finish())
+    }
+
     fn emit(&self, tier: usize) -> Option<Image> {
         // Moves can alias one lane to many destinations. Bound both sides
         // of the private scratch ABI even for a truncated recording.
@@ -282,6 +330,7 @@ pub(in crate::vm::jit) struct Trace {
     pub(in crate::vm::jit) tier: usize,
     hits: u32,
     continuation: Option<Box<[u32]>>,
+    alternate: Option<Box<(Plan, u32)>>,
     pub(in crate::vm::jit) linked: bool,
     pub(in crate::vm::jit) receiver_checks: u32,
 }
@@ -319,12 +368,38 @@ impl Trace {
             page,
             end: stop,
             continuation,
+            alternate: None,
             linked: false,
             receiver_checks: 0,
             len,
             tier,
             hits: 0,
         })
+    }
+
+    pub(in crate::vm::jit) fn pair(&mut self, other: &Self) -> bool {
+        if self.alternate.is_some()
+            || self.len != other.len
+            || self.continuation.is_some()
+            || other.continuation.is_some()
+            || self.linked
+        {
+            return false;
+        }
+        let Some(page) = self
+            .plan
+            .paired(&other.plan, self.tier)
+            .and_then(|image| image.install())
+        else {
+            return false;
+        };
+        self.page = page;
+        self.alternate = Some(Box::new((other.plan.clone(), other.end)));
+        true
+    }
+
+    pub(in crate::vm::jit) fn paired(&self) -> bool {
+        self.alternate.is_some()
     }
 
     pub(in crate::vm::jit) fn fields(&self) -> u32 {
@@ -370,7 +445,11 @@ impl Trace {
             regs[reg as usize] = value.into();
         }
         self.hits = self.hits.saturating_add(1);
-        Outcome::Hit(self.end)
+        Outcome::Hit(if ok == 2 {
+            self.alternate.as_ref().expect("paired image").1
+        } else {
+            self.end
+        })
     }
 
     // The head was already executed. Keep its old continuation PC on this
@@ -406,7 +485,12 @@ impl Trace {
             _ => return false,
         };
         // Pay for an RX mapping only when eliminating redundant definitions.
-        if let Some(image) = self.plan.emit(tier)
+        let candidate = if let Some(other) = &self.alternate {
+            self.plan.paired(&other.0, tier)
+        } else {
+            self.plan.emit(tier)
+        };
+        if let Some(image) = candidate
             && image.0.len() < self.page.len()
             && let Some(page) = image.install()
         {

@@ -41,6 +41,8 @@ pub struct TraceStats {
     pub receiver_checks: u64,
     /// New alternative paths installed for existing sites.
     pub side_traces: u64,
+    /// Native entries selecting between two observed branch arms.
+    pub paired_executions: u64,
     /// Entries that fell back to the VM after a branch mismatch.
     pub branch_exits: u64,
     /// Entries that fell back to the VM after a type mismatch.
@@ -239,7 +241,13 @@ impl Recorder {
                 {
                     stats.compilations[tier] += 1;
                     stats.side_traces += u64::from(!site.paths.is_empty());
-                    site.paths.push(trace);
+                    if let [head] = site.paths.as_mut_slice()
+                        && head.pair(&trace)
+                    {
+                        stats.compilations[head.tier] += 1;
+                    } else {
+                        site.paths.push(trace);
+                    }
                 } else {
                     site.failures = site.failures.saturating_add(1);
                     if site.failures >= 2 && site.paths.is_empty() {
@@ -366,6 +374,7 @@ impl Recorder {
 impl TraceStats {
     fn hit(&mut self, trace: &mut Trace, block: &CodeBlock) {
         self.executions[trace.tier] += 1;
+        self.paired_executions += u64::from(trace.paired());
         self.receiver_checks += u64::from(trace.receiver_checks);
         self.property_reads += u64::from(trace.fields());
         self.instructions += trace.len as u64;

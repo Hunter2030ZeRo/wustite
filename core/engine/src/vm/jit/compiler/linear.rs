@@ -10,6 +10,18 @@ pub(super) enum Op {
 }
 
 pub(super) fn emit(w: &mut Writer, ops: &[Op], tier: usize, offset: usize) -> [u8; LANES] {
+    emit_tail(w, ops, tier, offset, 0)
+}
+
+// A paired branch enters either arm with the comparison operands in XMM0
+// and XMM1. The prefix still participates in tier-specific value numbering.
+pub(super) fn emit_tail(
+    w: &mut Writer,
+    ops: &[Op],
+    tier: usize,
+    offset: usize,
+    loaded: usize,
+) -> [u8; LANES] {
     let mut names = [0u8; LANES];
     let mut emitted = [None; LANES];
     for (index, op) in ops.iter().copied().enumerate() {
@@ -28,6 +40,9 @@ pub(super) fn emit(w: &mut Writer, ops: &[Op], tier: usize, offset: usize) -> [u
         let dst = index as u8;
         names[index] = dst;
         emitted[index] = Some(inst);
+        if index < loaded {
+            continue;
+        }
         match inst {
             Op::Load(i) => w.scalar(0x10, dst, offset + 8 * i),
             Op::Literal(bits) => w.literal(dst, bits),
