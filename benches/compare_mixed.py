@@ -57,7 +57,55 @@ CASES = {
 }
 
 
-def sample(binary, mode, path, n, expected, env):
+EXTENDED = {
+    "string": (32768, """(function(n) {
+        const t = "hello-😄-world";
+        let s = 0;
+        for (let i = 0; i < n; i++) {
+            const a = t.slice(i & 3, 9);
+            s += a.length + a.charCodeAt(1) + a.includes("-");
+        }
+        return s;
+    })"""),
+    "test": (32768, """(function(n) {
+        const r = /^item-[0-9]+$/, texts = ["item-12", "x"];
+        let s = 0;
+        for (let i = 0; i < n; i++) s += r.test(texts[i & 1]);
+        return s;
+    })"""),
+    "function": (100_000, """(function(n) {
+        function mix(x, y, z) { return (x * y + z) / (y + 1); }
+        const o = {x:0};
+        let s = 0;
+        for (let i = 0; i < n; i++) {
+            o.x = mix(i, 2, i + 3);
+            s += o.x;
+        }
+        return s;
+    })"""),
+    "closure": (100_000, """(function(n) {
+        function make(k) { return x => x * k + 1; }
+        const fs = [make(2), make(7)], o = {x:0};
+        let s = 0;
+        for (let i = 0; i < n; i++) {
+            o.x = fs[i & 1](i);
+            s += o.x;
+        }
+        return s;
+    })"""),
+}
+
+COUNTERS = ("slot_hits", "json_parses", "json_strings", "string_calls", "regexp_calls",
+            "inline_sites", "inline_hits")
+REQUIRED = {
+    "keys": ("slot_hits",), "compound": ("slot_hits",),
+    "json": ("json_parses", "json_strings"), "string": ("string_calls",),
+    "regex": ("regexp_calls",), "test": ("regexp_calls",),
+    "function": ("inline_hits",), "closure": ("inline_hits",),
+}
+
+
+def sample(binary, mode, path, n, expected, env, extended):
     if mode in TIERS:
         env = dict(env, WUSTITE_NUMBER_BACKEND=mode)
     output = subprocess.check_output(
@@ -73,7 +121,12 @@ def sample(binary, mode, path, n, expected, env):
         raise ValueError(f"{mode} mixed coverage dropped: {output}")
     if mode in TIERS and hits[TIERS.index(mode)] != mixed:
         raise ValueError(f"incorrect tier for {mode}: {output}")
-    return [int(fields["call_ns"]), *hits, mixed, sites, int(fields.get("side_exits", 0))]
+    row = [int(fields["call_ns"]), *hits, mixed, sites, int(fields.get("side_exits", 0))]
+    if extended:
+        if mode != "previous" and any(int(fields[key]) < mixed for key in REQUIRED[path.stem]):
+            raise ValueError(f"{mode} missed fast path: {output}")
+        row.extend(int(fields.get(key, 0)) for key in COUNTERS)
+    return row
 
 
 def main():
@@ -81,6 +134,8 @@ def main():
     for name in ("previous", "adaptive", "pinned"):
         parser.add_argument(name, type=Path)
     parser.add_argument("--rounds", type=int, default=10)
+    parser.add_argument("--extended", action="store_true",
+                        help="check slot, intrinsic and inline hits in the extended suite")
     args = parser.parse_args()
     if args.rounds < 1:
         parser.error("--rounds must be positive")
@@ -89,10 +144,12 @@ def main():
         env.pop(key, None)
     modes = ["previous", "adaptive", *TIERS]
     writer = csv.writer(sys.stdout, lineterminator="\n")
+    extra = COUNTERS if args.extended else ()
     writer.writerow(["case", "n", "round", "mode", "result", "call_ns", *TIERS,
-                     "mixed_iterations", "mixed_expressions", "side_exits"])
+                     "mixed_iterations", "mixed_expressions", "side_exits", *extra])
     with tempfile.TemporaryDirectory() as tmp:
-        for case, (n, source) in CASES.items():
+        cases = CASES | EXTENDED if args.extended else CASES
+        for case, (n, source) in cases.items():
             path = Path(tmp) / f"{case}.js"
             path.write_text(source)
             expected = subprocess.check_output(
@@ -103,7 +160,7 @@ def main():
                 offset = r % len(modes)
                 for mode in modes[offset:] + modes[:offset]:
                     binary = args.pinned if mode in TIERS else getattr(args, mode)
-                    row = sample(binary.resolve(), mode, path, n, expected, env)
+                    row = sample(binary.resolve(), mode, path, n, expected, env, args.extended)
                     writer.writerow([case, n, r, mode, expected, *row])
                     times[mode].append(row[0])
             print(case, " ".join(f"{mode}={statistics.median(t)/1e6:.3f}ms"

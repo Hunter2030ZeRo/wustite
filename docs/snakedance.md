@@ -81,8 +81,58 @@ the live PC. An earlier call or write must never be replayed.
 the per-tier counts. It does not measure the fraction of instructions
 executed in machine code. `mixed_expressions` counts static emitted sites
 and `mixed_compilations` counts installed plans. The `inferno_aot` example
-prints an extra counter line for these plans in JIT mode.
+prints the mixed counters after the tier counts in JIT mode.
 See the [mixed loop measurements](jit-mixed.md) for checks and timings.
+
+### Property access and calls in mixed blocks
+
+Each native batch keeps a four-entry cache of immutable shared shapes,
+string keys and own data slots. The cache holds its shapes and keys alive
+while VM operations run. An identity miss still resolves the key by value.
+Unique shapes, inherited properties, key coercion and accessors cannot
+supply cached slots. Each store checks writability. An addition can use
+the two current Number operands directly. Other operands keep JavaScript
+coercion and concatenation order.
+
+The call guard uses the actual function object on the operand stack and
+the current realm's original intrinsic. Reassigned names and shadowed
+methods keep their ordinary behavior. These specializations run as Rust
+helpers called by the mixed loop.
+
+- A single string argument to `JSON.parse` can be deserialized directly
+  into engine arrays and objects in input order. Fractions, wide numbers,
+  unpaired surrogate escapes, syntax errors and revivers use the full parser.
+- Single-argument `JSON.stringify` can serialize primitive data, ordinary
+  records with named fields and dense arrays into one UTF-16 buffer.
+  A possible `toJSON`, getter, proxy, cycle, sparse array, replacer or
+  spacing argument uses the original operation. Speculation never calls JS.
+- Primitive strings support `charAt`, `charCodeAt`, `slice`, `substring`,
+  `concat`, `indexOf`, `includes`, `startsWith` and `endsWith`. Index guards
+  accept signed 32-bit integers. Offsets and lengths are UTF-16 code units.
+- Stateless regular expressions with numeric `lastIndex` can run `exec`
+  through the builtin matcher and capture builder. With an unmodified
+  prototype `exec`, `test` can skip building the match array. Global and
+  sticky expressions use normal dispatch for their state changes.
+
+### Inline numeric functions in mixed blocks
+
+The first ordinary call runs in the VM. If its structure map describes
+a straight-line numeric return expression, the runtime can rebuild the
+caller after the current native frame has returned. On subsequent calls
+it verifies code identity, runtime limits and numeric inputs, including
+the actual closure's current bindings. Arguments have already run once.
+The block emits scalar instructions in place for the callee and resumes
+after that call with the result. An unsupported or changed callee uses
+normal call dispatch. Reentrant use of the same loop stays in the VM.
+
+A plan can inline four sites with zero to three arguments each. Each leaf
+has at most eight inputs and fourteen numeric definitions, including
+constants and `+`, `-`, `*` and `/` expressions. Graviton shares repeated
+loads and constants, and Inferno also reuses identical arithmetic.
+`inlined_calls` counts installed sites. `mixed_inline_hits` counts completed
+inline calls. The other dynamic counters are `mixed_slot_hits`,
+`mixed_json_parses`, `mixed_json_strings`, `mixed_string_calls` and
+`mixed_regexp_calls`.
 
 ## JavaScript Number regions
 

@@ -68,3 +68,51 @@ build_example inferno-aot,jit-number-bench pinned
 taskset -c 2 python3 benches/compare_mixed.py \
     "$out/baseline" "$out/adaptive" "$out/pinned" > "$out/observations.csv"
 ```
+
+## Property cache, intrinsics and inline calls
+
+The [extended measurements](measurements/jit-intrinsics-cpu2.csv) use
+`f0cbbd47` for the previous adaptive build and `a5392e99` for the new
+builds. The previous build already compiled mixed loop control. The same
+CPU, toolchain, release settings and ten-round rotation described above
+were used. Times include JIT compilation and the first call to a leaf.
+Each row reports medians in milliseconds, with higher speedup ratios
+favoring the new adaptive build.
+
+| Workload | Iterations | Previous | Adaptive | SnakeDance | Graviton | Inferno | Previous / adaptive |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 128 computed keys | 100000 | 27.786 | 26.405 | 27.952 | 27.885 | 27.959 | 1.05× |
+| Compound assignment | 100000 | 26.741 | 22.571 | 23.152 | 23.049 | 23.058 | 1.18× |
+| JSON round trip | 4096 | 108.298 | 17.515 | 17.307 | 17.249 | 17.049 | 6.18× |
+| RegExp exec with captures | 16384 | 68.621 | 65.628 | 66.931 | 67.246 | 67.113 | 1.05× |
+| String slice, charCodeAt, includes | 32768 | 73.286 | 35.408 | 27.518 | 32.388 | 31.298 | 2.07× |
+| RegExp test | 32768 | 79.244 | 21.174 | 21.655 | 21.232 | 21.142 | 3.74× |
+| Three-argument function | 100000 | 53.743 | 21.706 | 22.303 | 22.264 | 22.220 | 2.48× |
+| Alternating closures | 100000 | 51.920 | 25.078 | 25.419 | 25.245 | 25.352 | 2.07× |
+
+All 400 results matched Node. Each adaptive run stayed on SnakeDance.
+The pinned columns verify code execution on each backend independently.
+Counts for new counters absent in the previous build are recorded as zero.
+Each new JSON run completed 4,090 paired parse and stringify operations
+via the guarded helpers. The regular expression test can skip making a
+match array. The exec workload still builds the match and its captures.
+Each new function and closure sample recorded one learning exit followed
+by 99,992 completed inline calls. Each closure uses the same code with
+a different environment.
+
+The property ratios include changes to number addition and short-circuit
+branches. They do not isolate the cache's benefit. The 128-key case
+showed little change in the pinned configurations. String timings varied
+substantially, ranging from 50.26 to 121.80 ms for the previous build and
+26.32 to 60.29 ms for adaptive. These samples do not establish a ranking
+between tiers. The adaptive example grew from 13,782,032 to 13,795,384
+bytes (+0.10%). This is the size of the JIT benchmark executable.
+
+For reproduction, use the commands above with `git archive f0cbbd47`
+and the new source at `a5392e99`. Run the current driver with `--extended`
+after building the three executables.
+
+```sh
+taskset -c 2 python3 benches/compare_mixed.py --extended \
+    "$out/baseline" "$out/adaptive" "$out/pinned" > "$out/extended.csv"
+```
