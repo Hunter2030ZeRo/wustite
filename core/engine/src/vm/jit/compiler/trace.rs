@@ -333,10 +333,10 @@ impl Trace {
             };
             *slot = x;
         }
-        self.execute(regs, values)
+        self.execute(regs, &mut values)
     }
 
-    fn execute(&mut self, regs: &mut [JsValue], mut values: [f64; LANES]) -> Outcome {
+    fn execute(&mut self, regs: &mut [JsValue], values: &mut [f64; LANES]) -> Outcome {
         // SAFETY: the live RX page takes this private LANES-element f64
         // array via SysV RDI. Input and output counts are both bounded
         // by LANES. No VM pointers escape into generated code.
@@ -348,7 +348,7 @@ impl Trace {
         if ok == 0 {
             return Outcome::Branch;
         }
-        for (&(reg, _), value) in self.plan.writes.iter().zip(values) {
+        for (&(reg, _), &value) in self.plan.writes.iter().zip(values.iter()) {
             regs[reg as usize] = value.into();
         }
         self.hits = self.hits.saturating_add(1);

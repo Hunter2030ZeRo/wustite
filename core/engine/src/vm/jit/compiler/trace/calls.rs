@@ -210,7 +210,7 @@ impl Call {
                     _ => return None,
                 };
             }
-            if let Outcome::Hit(pc) = arm.execute(&mut stack[rp..base], values) {
+            if let Outcome::Hit(pc) = arm.execute(&mut stack[rp..base], &mut values) {
                 stack.truncate(base);
                 ctx.vm.take_return_value();
                 ctx.vm.frame_mut().pc = pc;

@@ -102,22 +102,59 @@ pub(in crate::vm) struct Recorder {
     used: usize,
 }
 
+// Keep the per-instruction test in VM dispatch to one byte table lookup.
+// Calls are separate entry points and always close an active numeric path.
+#[derive(Clone, Copy, PartialEq)]
+enum Role {
+    Stop,
+    Inside,
+    Start,
+    Call,
+}
+const ROLES: [Role; 256] = {
+    let mut table = [Role::Stop; 256];
+    table[Opcode::Call as usize] = Role::Call;
+    let starts = [
+        Opcode::GetPropertyByName,
+        Opcode::Add,
+        Opcode::Sub,
+        Opcode::Mul,
+        Opcode::Div,
+        Opcode::JumpIfNotLessThan,
+        Opcode::JumpIfNotGreaterThan,
+        Opcode::JumpIfNotLessThanOrEqual,
+        Opcode::JumpIfNotGreaterThanOrEqual,
+    ];
+    let inside = [
+        Opcode::Move,
+        Opcode::StoreZero,
+        Opcode::StoreOne,
+        Opcode::StoreInt8,
+        Opcode::StoreInt16,
+        Opcode::StoreInt32,
+        Opcode::StoreFloat,
+        Opcode::StoreDouble,
+    ];
+    let mut i = 0;
+    while i < starts.len() {
+        table[starts[i] as usize] = Role::Start;
+        i += 1;
+    }
+    i = 0;
+    while i < inside.len() {
+        table[inside[i] as usize] = Role::Inside;
+        i += 1;
+    }
+    table
+};
+
 impl Recorder {
     #[inline]
     pub(in crate::vm) fn dispatch(&mut self, ctx: &mut Context, op: Opcode) -> bool {
-        let start = matches!(
-            op,
-            Opcode::GetPropertyByName
-                | Opcode::Add
-                | Opcode::Sub
-                | Opcode::Mul
-                | Opcode::Div
-                | Opcode::JumpIfNotLessThan
-                | Opcode::JumpIfNotGreaterThan
-                | Opcode::JumpIfNotLessThanOrEqual
-                | Opcode::JumpIfNotGreaterThanOrEqual
-        );
-        if cfg!(feature = "fuzz") || (!start && self.pcs.is_empty() && op != Opcode::Call) {
+        let role = ROLES[op as usize];
+        if cfg!(feature = "fuzz")
+            || (matches!(role, Role::Stop | Role::Inside) && self.pcs.is_empty())
+        {
             return false;
         }
         let frame = ctx.vm.frame();
@@ -132,10 +169,11 @@ impl Recorder {
         {
             return false;
         }
-        self.dispatch_candidate(ctx, op, start)
+        self.dispatch_candidate(ctx, role)
     }
 
-    fn dispatch_candidate(&mut self, ctx: &mut Context, op: Opcode, start: bool) -> bool {
+    fn dispatch_candidate(&mut self, ctx: &mut Context, role: Role) -> bool {
+        let start = role == Role::Start;
         if ctx.vm.runtime_limits.loop_iteration_limit() != u64::MAX {
             self.pcs.clear();
             return false;
@@ -154,20 +192,7 @@ impl Recorder {
         if let Some(&prev) = self.pcs.last() {
             if frame.code_block.debug_id != self.code || frame.rp != self.base || frame.pc <= prev {
                 self.pcs.clear();
-            } else if self.pcs.len() < MAX_LENGTH
-                && (start
-                    || matches!(
-                        op,
-                        Opcode::Move
-                            | Opcode::StoreZero
-                            | Opcode::StoreOne
-                            | Opcode::StoreInt8
-                            | Opcode::StoreInt16
-                            | Opcode::StoreInt32
-                            | Opcode::StoreFloat
-                            | Opcode::StoreDouble
-                    ))
-            {
+            } else if self.pcs.len() < MAX_LENGTH && matches!(role, Role::Inside | Role::Start) {
                 self.pcs.push(frame.pc);
                 if start {
                     self.used = self.pcs.len();
@@ -177,7 +202,7 @@ impl Recorder {
                 self.finish(ctx);
             }
         }
-        if op == Opcode::Call {
+        if role == Role::Call {
             return Self::call(ctx);
         }
         if !start {
