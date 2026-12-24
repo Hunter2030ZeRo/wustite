@@ -63,25 +63,61 @@ PATHS = {
 }
 
 
+SPECIALIZED = {
+    "fields": """(function(n) {
+        let o = {x:2,y:3}, p = {y:4,x:7}, s = 0, i = 0;
+        do {
+            let v = (i & 1) ? p : o;
+            s += v.x * 3 + v.y * 5;
+            i++;
+        } while (i < n);
+        return s;
+    })""",
+}
+
+
+MINIMUM = {"dense": ("linked", 99000), "short": ("linked", 99000),
+           "callee": ("trace_calls", 99000), "fields": ("trace_fields", 198000)}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("before", "composed", "adaptive", "pinned"):
         parser.add_argument(name, type=Path)
+    parser.add_argument("--calls", type=Path,
+                        help="compare linked, cross-call and field builds, using the second positional binary for links")
+    parser.add_argument("--fields", type=Path,
+                        help="include the field build before dispatch tuning (requires --calls)")
     parser.add_argument("--rounds", type=int, default=12)
     args = parser.parse_args()
     if args.rounds < 1:
         parser.error("expected positive rounds")
-    if filecmp.cmp(args.adaptive, args.pinned, shallow=False):
-        parser.error("adaptive and pinned binaries must be different")
+    if args.fields and not args.calls:
+        parser.error("--fields requires --calls")
     env = os.environ.copy()
     for key in ("WUSTITE_NUMBER_BACKEND", "NODE_OPTIONS", "WUSTITE_NO_INLINE"):
         env.pop(key, None)
-    modes = ["before", "composed", "adaptive", *TIERS]
+    cases = CONTROLS | PATHS
+    extra = []
+    intermediate = ["composed"]
+    if args.calls:
+        args.linked = args.composed
+        intermediate = ["linked", "calls"]
+        if args.fields:
+            intermediate.append("fields")
+        cases.update(SPECIALIZED)
+        extra = ["linked", "trace_calls", "call_exits", "trace_fields"]
+    modes = ["before", *intermediate, "adaptive", *TIERS]
+    binaries = [args.before, *(getattr(args, mode) for mode in intermediate), args.adaptive, args.pinned]
+    for i, binary in enumerate(binaries):
+        for previous in binaries[:i]:
+            if filecmp.cmp(previous, binary, shallow=False):
+                parser.error(f"identical input builds: {previous} and {binary}")
     writer = csv.writer(sys.stdout, lineterminator="\n")
     writer.writerow(["case", "round", "mode", "result", "call_ns", "number", "mixed",
-                     "trace_instructions", "side_traces", "branch_exits", "type_exits", *TIERS])
+                     "trace_instructions", "side_traces", "branch_exits", "type_exits", *extra, *TIERS])
     with tempfile.TemporaryDirectory() as tmp:
-        for name, src in (CONTROLS | PATHS).items():
+        for name, src in cases.items():
             path = Path(tmp) / f"{name}.js"
             path.write_text(src)
             expected = subprocess.check_output(
@@ -105,13 +141,18 @@ def main():
                             raise ValueError(f"{name}/{mode} missing path coverage: {out}")
                         if name == "branch" and not int(fields["side_traces"]):
                             raise ValueError(f"missing branch alternative: {out}")
+                    if args.calls and name in MINIMUM and mode in ("adaptive", *TIERS):
+                        key, limit = MINIMUM[name]
+                        wrong_tier = mode in TIERS and hits[TIERS.index(mode)] != sum(hits)
+                        if int(fields.get(key, 0)) < limit or wrong_tier:
+                            raise ValueError(f"{name}/{mode} missing {key}: {out}")
                     if name == "call-store" and mode != "before" and int(fields["number_iterations"]) < 99000:
                         raise ValueError(f"lost composed lowering: {out}")
                     elapsed = int(fields["call_ns"])
                     times[mode].append(elapsed)
                     counts = [fields.get(key, '') for key in (
                         "number_iterations", "mixed_iterations", "trace_instructions",
-                        "side_traces", "branch_exits", "type_exits")]
+                        "side_traces", "branch_exits", "type_exits", *extra)]
                     writer.writerow([name, r, mode, expected, elapsed, *counts, *hits])
             print(name, *(f"{m}={statistics.median(t)/1e6:.3f}" for m, t in times.items()),
                   file=sys.stderr)

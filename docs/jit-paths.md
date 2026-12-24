@@ -1,5 +1,7 @@
 # Composed loops and synchronous path tracing
 
+This page describes the initial path compiler. See [linked traces](jit-linked-traces.md) for the current coverage, boundaries and measurements.
+
 ## Where the combined loop lost time
 
 The four controls in [compare_paths.py](../benches/compare_paths.py) evaluate
