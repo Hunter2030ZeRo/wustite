@@ -1,4 +1,7 @@
 mod admission;
+mod mixed;
+use crate::vm::CompletionRecord;
+use std::ops::ControlFlow;
 #[cfg(feature = "inferno-aot")]
 pub(super) mod aot;
 mod payback;
@@ -43,6 +46,7 @@ struct State {
     inner: RefCell<Option<Box<Active>>>,
     number: RefCell<Option<Box<NumberCode>>>,
     checked_number: Cell<bool>,
+    mixed: OnceCell<Box<mixed::Active>>,
     retry_after: Cell<u32>,
     probe: admission::Probe,
     region: OnceCell<Box<Decoded>>,
@@ -181,6 +185,11 @@ pub struct LoopStats {
     pub number_compilations: u32,
     /// Completed iterations in Number regions, also included in per-tier iterations.
     pub number_iterations: u64,
+    /// Completed native counted loops with helper-backed JS basic blocks.
+    /// Included in iterations. These are not transactional Number iterations.
+    pub mixed_iterations: u64,
+    /// Installed helper-backed loop plans.
+    pub mixed_compilations: u32,
     /// Adaptive Number promotions retaining Graviton for a timed comparison.
     pub number_tier_trials: u32,
     /// Slower Inferno images replaced by the saved Graviton image.
@@ -229,7 +238,9 @@ impl crate::vm::CodeBlock {
                 return LoopStats::default();
             };
             let state = &states[i];
-            let counters = if let Some(code) = state.number.borrow().as_ref() {
+            let counters = if let Some(mixed) = state.mixed.get() {
+                mixed.stats.get()
+            } else if let Some(code) = state.number.borrow().as_ref() {
                 code.stats
             } else {
                 state
@@ -359,24 +370,28 @@ impl Active {
 }
 
 /// Called only from synchronous dispatch, after the interpreter executed Jump.
-pub(in crate::vm) fn on_backedge(ctx: &mut Context, tail: u32, recorder: &mut Option<Recording>) {
+pub(in crate::vm) fn on_backedge(
+    ctx: &mut Context,
+    tail: u32,
+    recorder: &mut Option<Recording>,
+) -> ControlFlow<CompletionRecord> {
     let trace = recorder.take();
     if cfg!(feature = "fuzz") || ctx.vm.runtime_limits.loop_iteration_limit() != u64::MAX {
-        return;
+        return ControlFlow::Continue(());
     }
     #[cfg(feature = "trace")]
     if ctx.vm.trace || ctx.vm.frame().code_block.traceable() {
-        return;
+        return ControlFlow::Continue(());
     }
     let block = &ctx.vm.frame().code_block;
     let maps = &block.structure_map;
     let Some(id) = maps.find(tail) else {
-        return;
+        return ControlFlow::Continue(());
     };
     let (head, _, exit) = maps.bounds(id.0 as usize);
     let len = maps.len();
     if head != ctx.vm.frame().pc {
-        return;
+        return ControlFlow::Continue(());
     }
     // Decide before allocating states, sampling admission, reading a hot
     // profile or using an already warm JIT cache.
@@ -388,13 +403,13 @@ pub(in crate::vm) fn on_backedge(ctx: &mut Context, tail: u32, recorder: &mut Op
             .get()
             .is_some_and(|sites| sites[id.0 as usize].aot.get())
     {
-        return;
+        return ControlFlow::Continue(());
     }
     let states = block.jit_profile.states(len);
     let state = &states[id.0 as usize];
     let hits = state.hits.get();
     if hits == u32::MAX {
-        return;
+        return ControlFlow::Continue(());
     }
     #[cfg(feature = "jit-profile")]
     let seeded = state.profiled_hot.get() && state.admitted_at.get() == 0;
@@ -417,7 +432,7 @@ pub(in crate::vm) fn on_backedge(ctx: &mut Context, tail: u32, recorder: &mut Op
         };
         if hits < threshold.max(state.retry_after.get()) {
             state.hits.set(hits + 1);
-            return;
+            return ControlFlow::Continue(());
         }
     }
     if state.admitted_at.get() == 0 {
@@ -425,7 +440,15 @@ pub(in crate::vm) fn on_backedge(ctx: &mut Context, tail: u32, recorder: &mut Op
         state.probe.threshold.set(WARMUP);
         state.hits.set(WARMUP);
     }
+    if state.mixed.get().is_some() {
+        // A helper can grow the VM stack, invoke this function recursively or
+        // unwind the calling frame. Root the block before borrowing its cache.
+        let owner = block.clone();
+        let state = &owner.jit_profile.sites.get().expect("active profile")[id.0 as usize];
+        return state.mixed.get().expect("installed plan").run(ctx, state);
+    }
     run_ready(ctx, tail, id, exit, recorder, trace.as_ref());
+    ControlFlow::Continue(())
 }
 
 // Unsupported loops still reach on_backedge on every iteration. Keep the
@@ -616,6 +639,13 @@ fn run_ready(
         }
         let start = timing::start();
         let Some(plan) = Plan::read(source(), register_count, trace) else {
+            if trace.is_none()
+                && summary.barriers != 0
+                && let Some(active) = mixed::Active::compile(block, source())
+            {
+                state.mixed.get_or_init(|| Box::new(active));
+                return;
+            }
             state.hits.set(u32::MAX);
             return;
         };

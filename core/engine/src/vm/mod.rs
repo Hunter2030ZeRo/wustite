@@ -1032,7 +1032,7 @@ impl Context {
                             recording = None;
                         }
                         if matches!(opcode, Opcode::Jump) && context.vm.frame().pc < pc as u32 {
-                            jit::on_backedge(context, pc as u32, &mut recording);
+                            jit::on_backedge(context, pc as u32, &mut recording)?;
                         }
                     }
                     result

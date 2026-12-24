@@ -1,3 +1,4 @@
+pub(super) mod mixed;
 use super::lowering::{Frame, Plan};
 #[cfg(feature = "jit-graviton")]
 mod graviton;

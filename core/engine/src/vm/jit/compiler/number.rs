@@ -986,7 +986,7 @@ fn widen_view(bytes: &[u8], live: Kind) -> Option<Vec<f64>> {
 #[cfg(feature = "jit-graviton")]
 pub(super) mod optimize;
 
-enum Executable {
+pub(super) enum Executable {
     SnakeDance(Page),
     #[cfg(feature = "jit-graviton")]
     Graviton(Page),
@@ -1027,7 +1027,7 @@ impl Executable {
     }
 
     #[cfg(feature = "jit-number-bench")]
-    fn pinned_backend() -> &'static str {
+    pub(super) fn pinned_backend() -> &'static str {
         use std::sync::OnceLock;
         static BACKEND: OnceLock<String> = OnceLock::new();
         BACKEND

@@ -1979,3 +1979,94 @@ fn word_masks_recheck_the_live_length_and_preserve_index_semantics() {
         }
     }
 }
+
+#[test]
+fn mixed_counted_loops_match_vm_at_polls_and_forward_edges() {
+    for (src, n) in [
+        (
+            "(function(n){const keys=['a','b','c','d'];let o={},s=0;for(let i=0;i<n;i++){const k=keys[i&3];o[k]=(o[k]||0)+i;s+=o[k]}return s})",
+            65599,
+        ),
+        (
+            "(function(n){let o={a:1,b:2},s=0;for(let i=n;i>=0;i--){let k=(i&1)?'a':'b';o[k]+=i;s+=o[k]}return s})",
+            1030,
+        ),
+        (
+            "(function(n){let s=0;for(let i=0;i<=n;i++){let v=JSON.parse('{\"x\":1}');v.x+=i;s+=JSON.stringify(v).length}return s})",
+            231,
+        ),
+        (
+            "(function(n){const r=/a([0-9]+)/;let s=0;for(let i=0;i<n;i++){let m=r.exec('a58');s+=Number(m[1])+m[0].length}return s})",
+            312,
+        ),
+    ] {
+        let ctx = &mut Context::default();
+        let f = function(ctx, src);
+        ctx.runtime_limits_mut().set_loop_iteration_limit(100_000);
+        let expected = call(ctx, &f, n);
+        assert_eq!(stats(&f).mixed_compilations, 0);
+        ctx.runtime_limits_mut().set_loop_iteration_limit(u64::MAX);
+        assert_eq!(call(ctx, &f, n), expected, "{src}");
+        let s = stats(&f);
+        assert_eq!(s.mixed_compilations, 1, "{src} {s:?}");
+        assert!(s.mixed_iterations > n as u64 - 100, "{src} {s:?}");
+        assert_eq!(s.mixed_iterations, s.iterations.iter().sum::<u64>());
+        assert_eq!(s.number_iterations, 0);
+        assert_eq!(s.side_exits, 0);
+    }
+}
+
+#[test]
+fn mixed_effects_are_not_replayed_on_throw() {
+    let ctx = &mut Context::default();
+    let f = function(
+        ctx,
+        "let writes=0, reads=0, last=0;
+        const log={set x(v){writes++;last=v},get x(){reads++;if(last===180)throw 731;return last}};
+        (function(n){let s=0;for(let i=0;i<n;i++){log.x=i; s+=log.x}return s})",
+    );
+    let error = f
+        .call(&JsValue::undefined(), &[500.into()], ctx)
+        .unwrap_err();
+    assert_eq!(error.as_opaque().and_then(JsValue::as_i32), Some(731));
+    assert_eq!(
+        ctx.eval(Source::from_bytes("writes*1000+reads"))
+            .unwrap()
+            .as_i32(),
+        Some(181_181)
+    );
+    let s = stats(&f);
+    assert!(s.mixed_iterations > 100 && s.side_exits > 0, "{s:?}");
+}
+
+#[test]
+fn mixed_bound_change_and_ordinary_function_resume_at_live_pc() {
+    let ctx = &mut Context::default();
+    let f = function(
+        ctx,
+        "let invoked=0;function addOne(v){invoked++;return v+1}
+        (function(n){let s=0;for(let i=0;i<n;i++){if(i===137)n=190;s+=addOne(i)}return s})",
+    );
+    assert_eq!(call(ctx, &f, 512), 18145.);
+    assert_eq!(
+        ctx.eval(Source::from_bytes("invoked")).unwrap().as_i32(),
+        Some(190)
+    );
+    assert!(stats(&f).side_exits > 0, "{:?}", stats(&f));
+}
+
+#[cfg(feature = "inferno-aot")]
+#[test]
+fn mixed_cache_cannot_run_in_aot_only_mode() {
+    let ctx = &mut Context::default();
+    let f = function(
+        ctx,
+        "(function(n){let s=0;for(let i=0;i<n;i++)s+=JSON.stringify(i).length;return s})",
+    );
+    let expected = call(ctx, &f, 512);
+    let before = stats(&f);
+    assert!(before.mixed_iterations > 400);
+    ctx.enable_inferno_aot_only();
+    assert_eq!(call(ctx, &f, 512), expected);
+    assert_eq!(stats(&f).iterations, before.iterations);
+}
