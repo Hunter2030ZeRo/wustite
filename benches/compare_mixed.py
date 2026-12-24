@@ -1,0 +1,114 @@
+"""Measure single-call mixed loops using the inferno_aot example in JIT mode."""
+
+import argparse
+import csv
+import json
+import os
+from pathlib import Path
+import re
+import statistics
+import subprocess
+import sys
+import tempfile
+
+TIERS = ("snakedance", "graviton", "inferno")
+CASES = {
+    "keys": (100_000, """(function(n) {
+        const keys = Array.from({length:128}, (_, i) => "p" + i);
+        const o = {};
+        let s = 0;
+        for (let i = 0; i < n; i++) {
+            const k = keys[i & 127];
+            o[k] = (o[k] || 0) + i;
+            s += o[k];
+        }
+        return s;
+    })"""),
+    "compound": (100_000, """(function(n) {
+        let o = {a:1, b:2}, s = 0;
+        for (let i = 0; i < n; i++) {
+            const k = i & 1 ? 'a' : 'b';
+            o[k] += i;
+            s += o[k];
+        }
+        return s;
+    })"""),
+    "json": (4096, """(function(n) {
+        const texts = Array.from({length:256}, (_, i) =>
+            JSON.stringify({id:i, user:"user" + i, items:[i,2,3]}));
+        let s = 0;
+        for (let i = 0; i < n; i++) {
+            const v = JSON.parse(texts[i & 255]);
+            v.id += i;
+            s += JSON.stringify(v).length + v.items[0];
+        }
+        return s;
+    })"""),
+    "regex": (16384, """(function(n) {
+        const texts = Array.from({length:256}, (_, i) => "item-" + i + "@test.example");
+        const pat = /^item-([0-9]+)@([a-z]+)[.]example$/;
+        let s = 0;
+        for (let i = 0; i < n; i++) {
+            const m = pat.exec(texts[i & 255]);
+            s += Number(m[1]) + m[2].length;
+        }
+        return s;
+    })"""),
+}
+
+
+def sample(binary, mode, path, n, expected, env):
+    if mode in TIERS:
+        env = dict(env, WUSTITE_NUMBER_BACKEND=mode)
+    output = subprocess.check_output(
+        [binary, "jit", path, str(n)], env=env, text=True, timeout=60
+    )
+    fields = dict(re.findall(r"(\w+)=(\[[^\]]+\]|\S+)", output))
+    hits = json.loads(fields["iterations"])
+    mixed = int(fields.get("mixed_iterations", 0))
+    sites = int(fields.get("mixed_expressions", 0))
+    if output.count("loop=") != 1 or fields["result"] != expected:
+        raise ValueError(f"{mode} expected {expected}, got {output}")
+    if mode != "previous" and not (0.99 * n < mixed <= n and sum(hits) == mixed and sites):
+        raise ValueError(f"{mode} mixed coverage dropped: {output}")
+    if mode in TIERS and hits[TIERS.index(mode)] != mixed:
+        raise ValueError(f"incorrect tier for {mode}: {output}")
+    return [int(fields["call_ns"]), *hits, mixed, sites, int(fields.get("side_exits", 0))]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ("previous", "adaptive", "pinned"):
+        parser.add_argument(name, type=Path)
+    parser.add_argument("--rounds", type=int, default=10)
+    args = parser.parse_args()
+    if args.rounds < 1:
+        parser.error("--rounds must be positive")
+    env = os.environ.copy()
+    for key in ("WUSTITE_NUMBER_BACKEND", "NODE_OPTIONS", "WUSTITE_NO_INLINE"):
+        env.pop(key, None)
+    modes = ["previous", "adaptive", *TIERS]
+    writer = csv.writer(sys.stdout, lineterminator="\n")
+    writer.writerow(["case", "n", "round", "mode", "result", "call_ns", *TIERS,
+                     "mixed_iterations", "mixed_expressions", "side_exits"])
+    with tempfile.TemporaryDirectory() as tmp:
+        for case, (n, source) in CASES.items():
+            path = Path(tmp) / f"{case}.js"
+            path.write_text(source)
+            expected = subprocess.check_output(
+                ["node", "-e", f"console.log({source}({n}))"], env=env, text=True, timeout=60
+            ).strip()
+            times = {mode: [] for mode in modes}
+            for r in range(args.rounds):
+                offset = r % len(modes)
+                for mode in modes[offset:] + modes[:offset]:
+                    binary = args.pinned if mode in TIERS else getattr(args, mode)
+                    row = sample(binary.resolve(), mode, path, n, expected, env)
+                    writer.writerow([case, n, r, mode, expected, *row])
+                    times[mode].append(row[0])
+            print(case, " ".join(f"{mode}={statistics.median(t)/1e6:.3f}ms"
+                                 for mode, t in times.items()), file=sys.stderr)
+
+
+if __name__ == "__main__":
+    main()

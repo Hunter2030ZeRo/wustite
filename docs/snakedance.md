@@ -47,6 +47,43 @@ forward jumps and fused comparisons (`<`, `<=`, `>`, `>=`). Every referenced
 slot, including temporaries, must contain an exact i32 on entry. This
 conservative rule excludes negative zero.
 
+## Counted loops with JavaScript effects
+
+When the Number and i32 paths cannot compile an effectful loop, the JIT
+can try the same structure map with live VM registers. This path recognizes
+an increment or decrement followed by a fused comparison against another
+register, a loop counter, a body with forward branches and a single
+backedge. The counter and bound must be exact signed 32-bit integers.
+Nested backedges, suspension and unknown opaque operations prevent admission.
+This path is JIT-only. Inferno AOT-only mode skips even cached mixed plans.
+
+Native code drives the index, loop test, branch destinations and polling.
+SnakeDance checks overflow on each step. Graviton limits the batch to the
+available counter range. Inferno also limits it to the remaining trip count.
+Each basic block can precompute up to four expressions with the index on
+the left and the index, bound or a known i32 on the right. The emitters
+support `+`, `-`, `*`, `/`, `&`, `|`, `^`, `<<`, `>>` and `>>>`.
+SnakeDance emits each expression independently. Graviton reuses converted
+operands and Inferno also shares identical results. Each use checks the
+actual operands before publishing the result, since earlier JS can mutate
+either operand. A mismatch executes the original operation.
+
+A helper runs each block's observable operations in order. Computed reads
+can use dense array elements and ordinary own data properties. Computed
+writes can update existing writable own data slots on ordinary objects.
+Key coercion, proxies, accessors, inherited properties and misses use VM
+semantics. Object, array and RegExp literals, concatenation, calls and
+construction can stay in the plan through bytecode handlers. A frame
+change, throw or unexpected control transfer returns control to the VM at
+the live PC. An earlier call or write must never be replayed.
+
+`LoopStats.mixed_iterations` counts completed iterations also included in
+the per-tier counts. It does not measure the fraction of instructions
+executed in machine code. `mixed_expressions` counts static emitted sites
+and `mixed_compilations` counts installed plans. The `inferno_aot` example
+prints an extra counter line for these plans in JIT mode.
+See the [mixed loop measurements](jit-mixed.md) for checks and timings.
+
 ## JavaScript Number regions
 
 When the structure map contains operations beyond the i32 subset,
