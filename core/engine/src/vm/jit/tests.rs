@@ -2449,6 +2449,37 @@ fn path_jit_follows_branches_outside_loops() {
 }
 
 #[test]
+fn path_jit_paired_unordered_comparisons_select_the_false_arm() {
+    let ctx = &mut Context::default();
+    for comparison in ["<", "<=", ">", ">="] {
+        // A result derived from x or y could be NaN on either arm.
+        let f = function(
+            ctx,
+            &format!("(function(x,y,z){{if(x {comparison} y)return z*3+4;return z/2-7;}})"),
+        );
+        for i in 0..400 {
+            let (x, y) = match i % 4 {
+                0 => (1., 2.),
+                1 => (2., 1.),
+                2 => (f64::NAN, 2.),
+                _ => (1., f64::NAN),
+            };
+            let result = f
+                .call(&JsValue::undefined(), &[x.into(), y.into(), 6.into()], ctx)
+                .unwrap();
+            let taken = if comparison.starts_with('<') {
+                x < y
+            } else {
+                x > y
+            };
+            assert_eq!(result.as_number(), Some(if taken { 22. } else { -4. }));
+        }
+        let s = paths(&f);
+        assert!(s.paired_executions > 300, "{comparison} {s:?}");
+    }
+}
+
+#[test]
 fn path_jit_splits_at_effects_and_preserves_coercion() {
     let ctx = &mut Context::default();
     let f = function(

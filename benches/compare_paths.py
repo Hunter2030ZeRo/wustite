@@ -76,6 +76,29 @@ SPECIALIZED = {
 }
 
 
+GUARDS = {
+    "multi": SPECIALIZED["fields"].replace("v.y * 5", "v.y * 5 + v.x * 7 + v.y * 9"),
+    "alternating": PATHS["branch"].replace("x < 128", "(x & 1) < 1"),
+    "nested": """(function(n) {
+        function inner(x) { return x * 3 + 7; }
+        function outer(x) { return inner(x + 1) * 2 - 3; }
+        let i = 0, s = 0;
+        do { s += outer(i & 255); i++; } while (i < n);
+        return s;
+    })""",
+    "callback": """(function(n) {
+        function inner(x) { return x * 3 + 7; }
+        function outer(f, x) { return f(x + 1) * 2 + f(x - 1); }
+        let i = 0, s = 0;
+        do { s += outer(inner, i & 255); i++; } while (i < n);
+        return s;
+    })""",
+}
+
+GUARD_MINIMUM = {"nested": ("nested_calls", 99000), "callback": ("nested_calls", 198000),
+                 "multi": ("trace_fields", 395000), "branch": ("paired", 99000),
+                 "alternating": ("paired", 99000)}
+
 MINIMUM = {"dense": ("linked", 99000), "short": ("linked", 99000),
            "callee": ("trace_calls", 99000), "fields": ("trace_fields", 198000)}
 
@@ -88,19 +111,33 @@ def main():
                         help="compare linked, cross-call and field builds, using the second positional binary for links")
     parser.add_argument("--fields", type=Path,
                         help="include the field build before dispatch tuning (requires --calls)")
+    parser.add_argument("--guards", nargs=2, type=Path, metavar=("NESTED", "PAIRED"),
+                        help="compare receiver grouping (second binary), nested calls and paired branches")
     parser.add_argument("--rounds", type=int, default=12)
     args = parser.parse_args()
     if args.rounds < 1:
         parser.error("expected positive rounds")
     if args.fields and not args.calls:
         parser.error("--fields requires --calls")
+    if args.guards and args.calls:
+        parser.error("--guards and --calls select separate comparisons")
     env = os.environ.copy()
     for key in ("WUSTITE_NUMBER_BACKEND", "NODE_OPTIONS", "WUSTITE_NO_INLINE"):
         env.pop(key, None)
     cases = CONTROLS | PATHS
     extra = []
     intermediate = ["composed"]
+    minimum = {}
+    if args.guards:
+        args.grouped = args.composed
+        args.nested, args.paired = args.guards
+        intermediate = ["grouped", "nested", "paired"]
+        cases.update(SPECIALIZED | GUARDS)
+        extra = ["linked", "trace_calls", "call_exits", "trace_fields", "receiver_checks",
+                 "nested_calls", "paired"]
+        minimum = MINIMUM | GUARD_MINIMUM
     if args.calls:
+        minimum = MINIMUM
         args.linked = args.composed
         intermediate = ["linked", "calls"]
         if args.fields:
@@ -141,8 +178,10 @@ def main():
                             raise ValueError(f"{name}/{mode} missing path coverage: {out}")
                         if name == "branch" and not int(fields["side_traces"]):
                             raise ValueError(f"missing branch alternative: {out}")
-                    if args.calls and name in MINIMUM and mode in ("adaptive", *TIERS):
-                        key, limit = MINIMUM[name]
+                    if name in minimum and mode in ("adaptive", *TIERS):
+                        key, limit = minimum[name]
+                        if args.guards and key == "trace_fields" and not 99000 <= int(fields["receiver_checks"]) <= 110000:
+                            raise ValueError(f"{name}/{mode} wrong receiver count: {out}")
                         wrong_tier = mode in TIERS and hits[TIERS.index(mode)] != sum(hits)
                         if int(fields.get(key, 0)) < limit or wrong_tier:
                             raise ValueError(f"{name}/{mode} missing {key}: {out}")

@@ -1,5 +1,9 @@
 # Linking numeric traces on Linux x86-64
 
+For subsequent changes to property guards, nested calls and branch recording,
+see [sharing guards across numeric paths](jit-trace-guards.md). The scope
+and measurements below refer to the earlier implementation.
+
 This extends the [initial path compiler](jit-paths.md). All three JIT tiers
 use the same structure maps. Inferno-only AOT and asynchronous dispatch
 continue to bypass this recorder.
