@@ -2549,3 +2549,67 @@ fn path_jit_links_hot_continuations_without_replaying_the_prefix() {
     let s = paths(&f);
     assert!(s.linked_executions > 400, "{s:?}");
 }
+
+#[test]
+fn path_jit_guards_branched_callees_and_commits_the_call_once() {
+    let ctx = &mut Context::default();
+    let f = function(ctx, "(function(x){if(x<5)return x*3+7;return x/2-11;})");
+    let caller = function(ctx, "(function(f,x){return f(x)*2+1;})");
+    let invoke = |ctx: &mut Context, f: &JsObject, x: JsValue| {
+        caller
+            .call(&JsValue::undefined(), &[f.clone().into(), x], ctx)
+            .unwrap()
+            .as_number()
+            .unwrap()
+    };
+    for i in 0..300 {
+        let x = f64::from(i % 11);
+        assert_eq!(
+            invoke(ctx, &f, x.into()),
+            if x < 5. { x * 6. + 15. } else { x - 21. }
+        );
+    }
+    let s = paths(&caller);
+    assert!(s.inlined_calls > 240 && s.linked_executions > 240, "{s:?}");
+    let replacement = function(ctx, "(function(x){globalThis.seen++; return x+10;})");
+    let object = ctx
+        .eval(Source::from_bytes(
+            "globalThis.seen=0; ({valueOf(){seen++;return 3;}})",
+        ))
+        .unwrap();
+    assert_eq!(invoke(ctx, &replacement, 5.into()), 31.);
+    assert_eq!(invoke(ctx, &f, object), 33.);
+    assert_eq!(
+        ctx.eval(Source::from_bytes("seen")).unwrap().as_number(),
+        Some(3.)
+    );
+    assert_eq!(paths(&caller).call_exits, s.call_exits + 2);
+    #[cfg(feature = "inferno-aot")]
+    {
+        let before = paths(&caller);
+        ctx.enable_inferno_aot_only();
+        assert_eq!(invoke(ctx, &f, 6.into()), -15.);
+        assert_eq!(paths(&caller), before);
+    }
+}
+
+#[test]
+fn path_jit_reloads_the_current_closure_at_the_call_site() {
+    let ctx = &mut Context::default();
+    let make = function(ctx, "(function(k){return x=>x*k+1;})");
+    let make_fn =
+        |ctx: &mut Context, k: i32| make.call(&JsValue::undefined(), &[k.into()], ctx).unwrap();
+    let closures = [make_fn(ctx, 2), make_fn(ctx, 7)];
+    let caller = function(ctx, "(function(f,x){return f(x)+9;})");
+    for i in 0..300 {
+        let r = caller
+            .call(
+                &JsValue::undefined(),
+                &[closures[i % 2].clone(), 3.into()],
+                ctx,
+            )
+            .unwrap();
+        assert_eq!(r.as_number(), Some(if i % 2 == 0 { 16. } else { 31. }));
+    }
+    assert!(paths(&caller).inlined_calls > 240, "{:?}", paths(&caller));
+}

@@ -113,13 +113,15 @@ fn print_stats(
     block: &boa_engine::vm::CodeBlock,
 ) -> std::io::Result<()> {
     let paths = block.jit_trace_stats();
-    if paths.recordings != 0 {
+    if paths.recordings != 0 || paths.inlined_calls != 0 {
         writeln!(
             out,
-            "trace_executions={:?} trace_instructions={} linked={} side_traces={} branch_exits={} type_exits={}",
+            "trace_executions={:?} trace_instructions={} linked={} trace_calls={} call_exits={} side_traces={} branch_exits={} type_exits={}",
             paths.executions,
             paths.instructions,
             paths.linked_executions,
+            paths.inlined_calls,
+            paths.call_exits,
             paths.side_traces,
             paths.branch_exits,
             paths.type_exits

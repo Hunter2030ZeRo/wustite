@@ -19,9 +19,18 @@ struct Guard {
     miss: u8,
 }
 
+pub(in crate::vm::jit) mod calls;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Source {
+    Register(u32),
+    Argument(u32),
+    Capture(u32),
+}
+
 #[derive(Clone, Default)]
 struct Plan {
-    inputs: Vec<(u32, u8)>,
+    inputs: Vec<(Source, u8)>,
     writes: Vec<(u32, u8)>,
     ops: Vec<Op>,
     guards: Vec<Guard>,
@@ -32,11 +41,15 @@ impl Plan {
         if let Some(&(_, lane)) = self.writes.iter().find(|&&(r, _)| r == reg) {
             return lane;
         }
-        if let Some(index) = self.inputs.iter().position(|&(r, _)| r == reg) {
+        self.input(Source::Register(reg))
+    }
+
+    fn input(&mut self, source: Source) -> u8 {
+        if let Some(index) = self.inputs.iter().position(|&(r, _)| r == source) {
             return self.inputs[index].1;
         }
         let lane = self.push(Op::Load(self.inputs.len()));
-        self.inputs.push((reg, lane));
+        self.inputs.push((source, lane));
         lane
     }
 
@@ -54,7 +67,13 @@ impl Plan {
         }
     }
 
-    fn lower(mut self, block: &CodeBlock, pcs: &[u32], end: u32) -> Option<(Self, usize, u32)> {
+    fn lower(
+        mut self,
+        block: &CodeBlock,
+        pcs: &[u32],
+        end: u32,
+        callee: bool,
+    ) -> Option<(Self, usize, u32)> {
         let local;
         let full = block.structure_map.full();
         let map = if let Some(full) = full {
@@ -69,7 +88,7 @@ impl Plan {
         for (i, &pc) in pcs.iter().enumerate() {
             // Leave room for two new inputs and one result. Long paths
             // continue at the first bytecode not included in this image.
-            if !linked && (i == 20 || plan.ops.len() > LANES - 3) {
+            if !callee && !linked && (i == 20 || plan.ops.len() > LANES - 3) {
                 return (arithmetic > 0 && arithmetic + plan.guards.len() >= 2)
                     .then_some((self, i, pc));
             }
@@ -88,6 +107,8 @@ impl Plan {
                     let def = map.value(id)?;
                     let lane = match def.origin {
                         V::Move(src) => plan.read(src.register),
+                        V::Argument(i) if callee => plan.input(Source::Argument(i)),
+                        V::Binding(i) if callee => plan.input(Source::Capture(i)),
                         V::Integer(x) => plan.push(Op::Literal(f64::from(x).to_bits())),
                         V::NumberBits(bits) => plan.push(Op::Literal(bits)),
                         _ => return None,
@@ -142,7 +163,7 @@ impl Plan {
             plan.write(dst, lane);
         }
         (arithmetic > 0
-            && (linked || arithmetic + plan.guards.len() >= 2)
+            && (callee || linked || arithmetic + plan.guards.len() >= 2)
             && plan.inputs.len() <= LANES
             && plan.writes.len() <= LANES)
             .then_some((self, pcs.len(), end))
@@ -208,11 +229,14 @@ impl Trace {
         tier: usize,
     ) -> Option<Self> {
         let block = &ctx.vm.frame().code_block;
-        let (plan, len, stop) = Plan::default().lower(block, pcs, end)?;
+        let (plan, len, stop) = Plan::default().lower(block, pcs, end, false)?;
         let continuation =
             (len < pcs.len()).then(|| pcs[len..].iter().copied().chain([end]).collect());
         // Avoid installing numeric traces for string concatenations.
-        for &(reg, _) in &plan.inputs {
+        for &(source, _) in &plan.inputs {
+            let Source::Register(reg) = source else {
+                return None;
+            };
             if !plan.writes.iter().any(|&(r, _)| r == reg) {
                 ctx.vm.get_register(reg as usize).as_number()?;
             }
@@ -232,12 +256,19 @@ impl Trace {
 
     pub(in crate::vm::jit) fn run(&mut self, regs: &mut [JsValue]) -> Outcome {
         let mut values = [0.; LANES];
-        for (slot, &(reg, _)) in values.iter_mut().zip(&self.plan.inputs) {
+        for (slot, &(source, _)) in values.iter_mut().zip(&self.plan.inputs) {
+            let Source::Register(reg) = source else {
+                return Outcome::Type;
+            };
             let Some(x) = regs[reg as usize].as_number() else {
                 return Outcome::Type;
             };
             *slot = x;
         }
+        self.execute(regs, values)
+    }
+
+    fn execute(&mut self, regs: &mut [JsValue], mut values: [f64; LANES]) -> Outcome {
         // SAFETY: the live RX page takes this private LANES-element f64
         // array via SysV RDI. Input and output counts are both bounded
         // by LANES. No VM pointers escape into generated code.
@@ -261,7 +292,7 @@ impl Trace {
     fn link(&mut self, block: &CodeBlock) -> Option<()> {
         let tail = self.continuation.take()?;
         let (&end, pcs) = tail.split_last()?;
-        let (plan, len, end) = self.plan.clone().lower(block, pcs, end)?;
+        let (plan, len, end) = self.plan.clone().lower(block, pcs, end, false)?;
         // Never make a hot prefix depend on an untested branch in its tail.
         if plan.guards.len() != self.plan.guards.len() {
             return None;

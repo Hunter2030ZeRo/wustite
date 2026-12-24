@@ -3,7 +3,7 @@
 //! next frame or continuation can immediately start its own recording.
 use super::compiler::{
     initial_tier,
-    trace::{Outcome, Trace},
+    trace::{Outcome, Trace, calls::Call},
 };
 use crate::{
     Context,
@@ -29,6 +29,10 @@ pub struct TraceStats {
     pub instructions: u64,
     /// Successful entries that forwarded values across a trace boundary.
     pub linked_executions: u64,
+    /// Guarded ordinary calls completed without creating a callee frame.
+    pub inlined_calls: u64,
+    /// Guard misses that returned control to the Call handler.
+    pub call_exits: u64,
     /// New alternative paths installed for existing sites.
     pub side_traces: u64,
     /// Entries that fell back to the VM after a branch mismatch.
@@ -70,6 +74,13 @@ impl CodeBlock {
 struct Cache {
     stats: TraceStats,
     sites: Vec<Site>,
+    calls: Vec<CallSite>,
+}
+
+struct CallSite {
+    pc: u32,
+    hits: u8,
+    code: Option<Call>,
 }
 
 #[derive(Default)]
@@ -103,7 +114,7 @@ impl Recorder {
                 | Opcode::JumpIfNotLessThanOrEqual
                 | Opcode::JumpIfNotGreaterThanOrEqual
         );
-        if cfg!(feature = "fuzz") || (!start && self.pcs.is_empty()) {
+        if cfg!(feature = "fuzz") || (!start && self.pcs.is_empty() && op != Opcode::Call) {
             return false;
         }
         let frame = ctx.vm.frame();
@@ -163,6 +174,9 @@ impl Recorder {
                 self.finish(ctx);
             }
         }
+        if op == Opcode::Call {
+            return Self::call(ctx);
+        }
         if !start {
             return false;
         }
@@ -184,7 +198,7 @@ impl Recorder {
         self.pcs.truncate(self.used);
         if let Some(cache) = profile.cache.get() {
             let mut cache = cache.borrow_mut();
-            let Cache { sites, stats } = &mut **cache;
+            let Cache { sites, stats, .. } = &mut **cache;
             if let Some(site) = sites.iter_mut().find(|s| s.pc == self.pcs[0]) {
                 if site.paths.len() < MAX_PATHS
                     && self.pcs.len() > 1
@@ -205,6 +219,50 @@ impl Recorder {
         self.pcs.clear();
     }
 
+    fn call(ctx: &mut Context) -> bool {
+        let pc = ctx.vm.frame().pc;
+        let block = ctx.vm.frame().code_block.clone();
+        let profile = &block.jit_profile.paths;
+        let mut cache = profile.cache.get_or_init(Default::default).borrow_mut();
+        let Cache { calls, stats, .. } = &mut **cache;
+        let site = if let Some(i) = calls.iter().position(|s| s.pc == pc) {
+            &mut calls[i]
+        } else if calls.len() < 8 {
+            calls.push(CallSite {
+                pc,
+                hits: 0,
+                code: None,
+            });
+            calls.last_mut().expect("inserted call site")
+        } else {
+            return false;
+        };
+        if site.code.is_none() {
+            site.hits = site.hits.saturating_add(1);
+            if site.hits != 32 && site.hits != 128 {
+                return false;
+            }
+            let Some(tier) = initial_tier() else {
+                return false;
+            };
+            let Some(call) = Call::compile(ctx, tier) else {
+                if site.hits == 128 {
+                    profile.skipped.set([pc + 1, profile.skipped.get()[0]]);
+                }
+                return false;
+            };
+            stats.compilations[tier] += call.count() as u64;
+            site.code = Some(call);
+        }
+        let Some(trace) = site.code.as_mut().and_then(|call| call.run(ctx)) else {
+            stats.call_exits += 1;
+            return false;
+        };
+        stats.inlined_calls += 1;
+        stats.hit(trace, &block);
+        true
+    }
+
     fn probe(&mut self, ctx: &mut Context) -> bool {
         let frame = ctx.vm.frames.last_mut().expect("frame must exist");
         let pc = frame.pc;
@@ -216,7 +274,7 @@ impl Recorder {
             .cache
             .get_or_init(Default::default)
             .borrow_mut();
-        let Cache { sites, stats } = &mut **cache;
+        let Cache { sites, stats, .. } = &mut **cache;
         let site = if let Some(i) = sites.iter().position(|s| s.pc == pc) {
             &mut sites[i]
         } else if sites.len() < MAX_SITES {
@@ -241,12 +299,7 @@ impl Recorder {
                 Outcome::Hit(end) => {
                     site.preferred = i;
                     frame.pc = end;
-                    stats.executions[trace.tier] += 1;
-                    stats.instructions += trace.len as u64;
-                    stats.linked_executions += u64::from(trace.linked);
-                    if trace.promote(block) {
-                        stats.compilations[trace.tier] += 1;
-                    }
+                    stats.hit(trace, block);
                     return true;
                 }
                 Outcome::Branch => branch = true,
@@ -272,5 +325,16 @@ impl Recorder {
             self.used = 1;
         }
         false
+    }
+}
+
+impl TraceStats {
+    fn hit(&mut self, trace: &mut Trace, block: &CodeBlock) {
+        self.executions[trace.tier] += 1;
+        self.instructions += trace.len as u64;
+        self.linked_executions += u64::from(trace.linked);
+        if trace.promote(block) {
+            self.compilations[trace.tier] += 1;
+        }
     }
 }
