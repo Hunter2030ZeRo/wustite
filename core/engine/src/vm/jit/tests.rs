@@ -2531,3 +2531,21 @@ fn path_jit_spans_long_expressions_inside_called_functions() {
     let outer = paths(&caller);
     assert!(outer.instructions > 4400, "{outer:?}");
 }
+
+#[test]
+fn path_jit_links_hot_continuations_without_replaying_the_prefix() {
+    let ctx = &mut Context::default();
+    let f = function(
+        ctx,
+        "(function(x){let t=x*3+7;t=t*5-11;t=t/2+1;t=t*3+7;t=t*5-11;t=t/2+1;t=t*3+7;t=t*5-11;t=t/2+1;return t;})",
+    );
+    for i in -256..256 {
+        let mut t = f64::from(i);
+        for _ in 0..3 {
+            t = ((t * 3. + 7.) * 5. - 11.) / 2. + 1.;
+        }
+        assert_eq!(call(ctx, &f, i), t);
+    }
+    let s = paths(&f);
+    assert!(s.linked_executions > 400, "{s:?}");
+}

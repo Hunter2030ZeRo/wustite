@@ -116,9 +116,10 @@ fn print_stats(
     if paths.recordings != 0 {
         writeln!(
             out,
-            "trace_executions={:?} trace_instructions={} side_traces={} branch_exits={} type_exits={}",
+            "trace_executions={:?} trace_instructions={} linked={} side_traces={} branch_exits={} type_exits={}",
             paths.executions,
             paths.instructions,
+            paths.linked_executions,
             paths.side_traces,
             paths.branch_exits,
             paths.type_exits

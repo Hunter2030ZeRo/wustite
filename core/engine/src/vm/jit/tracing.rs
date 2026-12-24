@@ -13,7 +13,7 @@ use std::cell::{Cell, OnceCell, RefCell};
 
 const MAX_SITES: usize = 24;
 const MAX_PATHS: usize = 3;
-const MAX_LENGTH: usize = 20;
+const MAX_LENGTH: usize = 80;
 
 /// Per-code-block native path counters, independent of whole-loop counters.
 /// Array indices are `SnakeDance`, Graviton and Inferno respectively.
@@ -27,6 +27,8 @@ pub struct TraceStats {
     pub executions: [u64; 3],
     /// Bytecodes covered by committed transactions.
     pub instructions: u64,
+    /// Successful entries that forwarded values across a trace boundary.
+    pub linked_executions: u64,
     /// New alternative paths installed for existing sites.
     pub side_traces: u64,
     /// Entries that fell back to the VM after a branch mismatch.
@@ -241,7 +243,8 @@ impl Recorder {
                     frame.pc = end;
                     stats.executions[trace.tier] += 1;
                     stats.instructions += trace.len as u64;
-                    if trace.promote() {
+                    stats.linked_executions += u64::from(trace.linked);
+                    if trace.promote(block) {
                         stats.compilations[trace.tier] += 1;
                     }
                     return true;

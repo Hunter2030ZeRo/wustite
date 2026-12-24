@@ -12,13 +12,14 @@ use crate::{
     },
 };
 
+#[derive(Clone)]
 struct Guard {
     lhs: u8,
     rhs: u8,
     miss: u8,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Plan {
     inputs: Vec<(u32, u8)>,
     writes: Vec<(u32, u8)>,
@@ -53,7 +54,7 @@ impl Plan {
         }
     }
 
-    fn lower(block: &CodeBlock, pcs: &[u32], end: u32) -> Option<(Self, usize, u32)> {
+    fn lower(mut self, block: &CodeBlock, pcs: &[u32], end: u32) -> Option<(Self, usize, u32)> {
         let local;
         let full = block.structure_map.full();
         let map = if let Some(full) = full {
@@ -62,14 +63,18 @@ impl Plan {
             local = Decoded::path(block, pcs, end);
             local.view()
         };
-        let mut plan = Self::default();
+        let linked = !self.ops.is_empty();
+        let plan = &mut self;
         let mut arithmetic = 0;
         for (i, &pc) in pcs.iter().enumerate() {
             // Leave room for two new inputs and one result. Long paths
             // continue at the first bytecode not included in this image.
-            if plan.ops.len() > LANES - 3 {
+            if !linked && (i == 20 || plan.ops.len() > LANES - 3) {
                 return (arithmetic > 0 && arithmetic + plan.guards.len() >= 2)
-                    .then_some((plan, i, pc));
+                    .then_some((self, i, pc));
+            }
+            if plan.ops.len() > usize::from(u8::MAX) - 3 {
+                return None;
             }
             let next = pcs.get(i + 1).copied().unwrap_or(end);
             let fallthrough = block.bytecode.next_instruction(pc as usize).1 as u32;
@@ -136,20 +141,36 @@ impl Plan {
             }
             plan.write(dst, lane);
         }
-        (arithmetic > 0 && arithmetic + plan.guards.len() >= 2 && plan.ops.len() <= LANES)
-            .then_some((plan, pcs.len(), end))
+        (arithmetic > 0
+            && (linked || arithmetic + plan.guards.len() >= 2)
+            && plan.inputs.len() <= LANES
+            && plan.writes.len() <= LANES)
+            .then_some((self, pcs.len(), end))
     }
 
-    fn emit(&self, tier: usize) -> Image {
+    fn emit(&self, tier: usize) -> Option<Image> {
         let mut w = Writer::new(vec![0xf3, 0x0f, 0x1e, 0xfa]);
-        let names = linear::emit(&mut w, &self.ops, tier, 0);
+        let short;
+        let linked;
+        let names: &[u8] = if self.ops.len() <= LANES {
+            short = linear::emit(&mut w, &self.ops, tier, 0);
+            &short
+        } else {
+            let live = self
+                .writes
+                .iter()
+                .map(|&(_, v)| v)
+                .chain(self.guards.iter().flat_map(|g| [g.lhs, g.rhs]));
+            linked = linear::linked(&mut w, &self.ops, tier, live)?;
+            &linked
+        };
         let mut exits = Vec::new();
         for g in &self.guards {
             w.xmm(0x66, 0x2e, names[g.lhs as usize], names[g.rhs as usize]);
             exits.push(w.jcc(g.miss));
         }
-        for &(_, lane) in &self.writes {
-            w.scalar(0x11, names[lane as usize], 8 * usize::from(lane));
+        for (i, &(_, lane)) in self.writes.iter().enumerate() {
+            w.scalar(0x11, names[lane as usize], 8 * i);
         }
         w.0.extend([0xb8, 1, 0, 0, 0, 0xc3]);
         if !exits.is_empty() {
@@ -158,7 +179,7 @@ impl Plan {
             }
             w.0.extend([0x31, 0xc0, 0xc3]);
         }
-        w.finish()
+        Some(w.finish())
     }
 }
 
@@ -169,6 +190,8 @@ pub(in crate::vm::jit) struct Trace {
     pub(in crate::vm::jit) len: usize,
     pub(in crate::vm::jit) tier: usize,
     hits: u32,
+    continuation: Option<Box<[u32]>>,
+    pub(in crate::vm::jit) linked: bool,
 }
 
 pub(in crate::vm::jit) enum Outcome {
@@ -185,18 +208,22 @@ impl Trace {
         tier: usize,
     ) -> Option<Self> {
         let block = &ctx.vm.frame().code_block;
-        let (plan, len, end) = Plan::lower(block, pcs, end)?;
+        let (plan, len, stop) = Plan::default().lower(block, pcs, end)?;
+        let continuation =
+            (len < pcs.len()).then(|| pcs[len..].iter().copied().chain([end]).collect());
         // Avoid installing numeric traces for string concatenations.
         for &(reg, _) in &plan.inputs {
             if !plan.writes.iter().any(|&(r, _)| r == reg) {
                 ctx.vm.get_register(reg as usize).as_number()?;
             }
         }
-        let page = plan.emit(tier).install()?;
+        let page = plan.emit(tier)?.install()?;
         Some(Self {
             plan,
             page,
-            end,
+            end: stop,
+            continuation,
+            linked: false,
             len,
             tier,
             hits: 0,
@@ -212,8 +239,8 @@ impl Trace {
             *slot = x;
         }
         // SAFETY: the live RX page takes this private LANES-element f64
-        // array via SysV RDI. Every input and output index is below
-        // ops.len() <= LANES. No VM pointers escape into generated code.
+        // array via SysV RDI. Input and output counts are both bounded
+        // by LANES. No VM pointers escape into generated code.
         let ok = unsafe {
             std::mem::transmute::<*const u8, unsafe extern "C" fn(*mut f64) -> u32>(
                 self.page.as_ptr(),
@@ -222,14 +249,36 @@ impl Trace {
         if ok == 0 {
             return Outcome::Branch;
         }
-        for &(reg, lane) in &self.plan.writes {
-            regs[reg as usize] = values[lane as usize].into();
+        for (&(reg, _), value) in self.plan.writes.iter().zip(values) {
+            regs[reg as usize] = value.into();
         }
         self.hits = self.hits.saturating_add(1);
         Outcome::Hit(self.end)
     }
 
-    pub(in crate::vm::jit) fn promote(&mut self) -> bool {
+    // The head was already executed. Keep its old continuation PC on this
+    // visit. Subsequent entries can run both observed segments in one image.
+    fn link(&mut self, block: &CodeBlock) -> Option<()> {
+        let tail = self.continuation.take()?;
+        let (&end, pcs) = tail.split_last()?;
+        let (plan, len, end) = self.plan.clone().lower(block, pcs, end)?;
+        // Never make a hot prefix depend on an untested branch in its tail.
+        if plan.guards.len() != self.plan.guards.len() {
+            return None;
+        }
+        let page = plan.emit(self.tier)?.install()?;
+        self.page = page;
+        self.plan = plan;
+        self.len += len;
+        self.end = end;
+        self.linked = true;
+        Some(())
+    }
+
+    pub(in crate::vm::jit) fn promote(&mut self, block: &CodeBlock) -> bool {
+        if self.hits == 32 && self.continuation.is_some() {
+            return self.link(block).is_some();
+        }
         if cfg!(feature = "jit-number-bench") {
             return false;
         }
@@ -239,8 +288,8 @@ impl Trace {
             _ => return false,
         };
         // Pay for an RX mapping only when eliminating redundant definitions.
-        let image = self.plan.emit(tier);
-        if image.0.len() < self.page.len()
+        if let Some(image) = self.plan.emit(tier)
+            && image.0.len() < self.page.len()
             && let Some(page) = image.install()
         {
             self.page = page;

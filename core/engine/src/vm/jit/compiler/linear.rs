@@ -36,3 +36,58 @@ pub(super) fn emit(w: &mut Writer, ops: &[Op], tier: usize, offset: usize) -> [u
     }
     names
 }
+
+/// Link a longer SSA sequence without assigning a permanent XMM register
+/// to every definition. Only guard operands and published results have to
+/// survive to the end. Keep the short emitter cheap for ordinary leaves.
+pub(super) fn linked(
+    w: &mut Writer,
+    ops: &[Op],
+    tier: usize,
+    live: impl Iterator<Item = u8>,
+) -> Option<Vec<u8>> {
+    let mut defs = Vec::with_capacity(ops.len());
+    let mut aliases = Vec::with_capacity(ops.len());
+    for &op in ops {
+        let inst = match op {
+            Op::Binary(kind, a, b) => Op::Binary(kind, aliases[a as usize], aliases[b as usize]),
+            _ => op,
+        };
+        let reuse = tier > 0 && (tier == 2 || !matches!(inst, Op::Binary(..)));
+        if reuse && let Some(prev) = defs.iter().position(|v| *v == inst) {
+            aliases.push(prev as u8);
+        } else {
+            aliases.push(defs.len() as u8);
+            defs.push(inst);
+        }
+    }
+    let mut last: Vec<_> = (0..defs.len()).collect();
+    for (i, op) in defs.iter().enumerate() {
+        if let &Op::Binary(_, a, b) = op {
+            last[a as usize] = i;
+            last[b as usize] = i;
+        }
+    }
+    for value in live {
+        last[aliases[value as usize] as usize] = defs.len();
+    }
+    let mut regs = Vec::with_capacity(defs.len());
+    let mut until = [0; LANES];
+    for (i, op) in defs.into_iter().enumerate() {
+        // scalar_binary preserves a dying RHS when it aliases the
+        // destination. XMM15 is its reserved scratch register.
+        let dst = until.iter().position(|&end| end <= i)?;
+        until[dst] = last[i];
+        let dst = dst as u8;
+        match op {
+            Op::Load(slot) => w.scalar(0x10, dst, slot * 8),
+            Op::Literal(bits) => w.literal(dst, bits),
+            Op::Binary(op, a, b) => w.scalar_binary(op, dst, regs[a as usize], regs[b as usize]),
+        }
+        regs.push(dst);
+    }
+    for lane in &mut aliases {
+        *lane = regs[*lane as usize];
+    }
+    Some(aliases)
+}
