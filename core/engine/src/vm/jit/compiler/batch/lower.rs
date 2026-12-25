@@ -9,6 +9,7 @@ use crate::vm::{
 #[derive(Clone, Copy)]
 enum Value {
     Index,
+    Accumulator,
     Base,
     Row,
     Column(usize),
@@ -234,7 +235,16 @@ impl Plan {
         body: &[Fact],
     ) -> Option<(Sum, Vec<(Op, u32)>)> {
         let (last, rest) = body.split_last()?;
-        let (sum, add, steps) = if last.action == A::Opaque {
+        // A function-local compound assignment copies the accumulator to a
+        // temporary and moves it back after the add. Track both copies.
+        let writeback = copy(map, last);
+        let (sum, add, steps) = if let Some((_, dst)) = writeback {
+            if dst >= index || dst == base {
+                return None;
+            }
+            let (add, steps) = rest.split_last()?;
+            (None, add, steps)
+        } else if last.action == A::Opaque {
             let (Instruction::SetName { src, binding_index }, _) =
                 code.bytecode.next_instruction(last.pc as usize)
             else {
@@ -254,6 +264,12 @@ impl Plan {
             return None;
         }
         let mut regs = vec![(base, Value::Base), (index, Value::Index)];
+        if let Some((src, dst)) = writeback {
+            if src != acc || src <= index {
+                return None;
+            }
+            regs.push((dst, Value::Accumulator));
+        }
         let mut fields = Vec::new();
         let mut binding = false;
         for f in steps {
@@ -318,7 +334,10 @@ impl Plan {
             Some((r, b)) if r == acc && matches!(find(acc)?,Value::Binding(k) if k==b) => {
                 Sum::Binding(b)
             }
-            None if acc < index && acc != base => Sum::Register(acc),
+            None if writeback.is_some() && matches!(find(acc)?, Value::Accumulator) => {
+                Sum::Register(writeback?.1)
+            }
+            None if writeback.is_none() && acc < index && acc != base => Sum::Register(acc),
             _ => return None,
         };
         match find(add.rhs?.register)? {

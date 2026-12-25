@@ -1121,6 +1121,22 @@ impl NumberCode {
 
     pub(in crate::vm::jit) fn compile(ctx: &Context, input: Input<'_>) -> Option<Self> {
         let plan = Plan::read(&ctx.vm.frame().code_block, input, Some(ctx))?;
+        // run_views projects entire columns into temporary storage, capped
+        // at LIMIT. Leave larger record scans to bounded direct slot loads
+        // instead of installing a projection that will fail every attempt.
+        for &(slot, kind) in &plan.arrays {
+            if matches!(kind, Kind::Records(_))
+                && let Some(base) = ctx.vm.get_register(plan.regs[slot as usize]).as_object()
+                && base.is_array()
+                && let Ok(array) = base.try_borrow()
+                && let Some(IndexedProperties::DenseElement(rows)) =
+                    array.properties().indexed_properties()
+                && rows.len() > LIMIT as usize
+                && super::batch::Plan::read(ctx, input).is_some()
+            {
+                return None;
+            }
+        }
         #[cfg(feature = "jit-timing")]
         crate::vm::jit::runtime::timing::lowered();
         #[cfg(feature = "jit-number-bench")]

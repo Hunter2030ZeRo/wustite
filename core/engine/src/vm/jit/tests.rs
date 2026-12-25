@@ -3002,3 +3002,27 @@ fn native_typed_stride_observes_custom_length() {
     assert_eq!(result.as_number(), Some(1201.));
     assert_eq!(stats[0].native_typed_reads, [0; 3]);
 }
+
+#[cfg(not(feature = "jsvalue-enum"))]
+#[test]
+fn native_record_batch_handles_local_writeback_beyond_projection_limit() {
+    let ctx = &mut Context::default();
+    let f = function(
+        ctx,
+        r"(function(){
+        const rows=[];
+        for(let i=0;i<70001;i++)rows.push({x:i,y:i*3,z:i-2});
+        let total=0;
+        for(let i=0;i<rows.length;i++)total+=rows[i].y+rows[i].x-rows[i].z;
+        return total;
+    })",
+    );
+    let value = f.call(&JsValue::undefined(), &[], ctx).unwrap();
+    assert_eq!(value.as_number(), Some(70001. * (35000. * 3. + 2.)));
+    let fun = f.downcast_ref::<OrdinaryFunction>().unwrap();
+    let scan = fun.codeblock().jit_loop_stats().nth(1).unwrap();
+    assert!(
+        scan.native_record_reads.iter().sum::<u64>() > 65000,
+        "{scan:?}"
+    );
+}
