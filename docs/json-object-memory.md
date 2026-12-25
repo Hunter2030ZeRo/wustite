@@ -1,5 +1,8 @@
 # Direct JSON parsing and compact object storage
 
+The [follow-up comparison](typed-array-object-performance.md) covers
+bulk typed array fill, fixed-key object literals and indexed reads.
+
 On this host, parsing a 20,000-record array took **13 ms**, down from
 174.5 ms. Peak RSS fell **78%** from 65.3 to 14.1 MiB. The intermediate
 build accounts for most of both changes. Compact storage had a clearer
