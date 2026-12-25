@@ -79,6 +79,8 @@ pub struct Vm {
     /// The current frame is always the last element. A dummy frame is always
     /// present at position 0 so the stack is never empty.
     pub(crate) frames: Vec<CallFrame>,
+    /// Native frames share empty bytecode. Realm, arguments and PC stay per call.
+    pub(crate) native_code: Gc<CodeBlock>,
 
     pub(crate) stack: Stack,
 
@@ -427,6 +429,7 @@ impl Vm {
             realm,
         ));
         Self {
+            native_code: frames[0].code_block.clone(),
             frames,
             stack: Stack::new(1024),
             return_value: JsValue::undefined(),

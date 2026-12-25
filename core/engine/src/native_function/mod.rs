@@ -24,7 +24,7 @@ use crate::{
         },
     },
     realm::Realm,
-    vm::{CallFrame, CallFrameFlags, CodeBlock},
+    vm::{CallFrame, CallFrameFlags},
 };
 
 mod continuation;
@@ -368,7 +368,7 @@ pub(crate) fn native_function_call(
     // Push a lightweight frame for the native call so the frame stack
     // correctly represents the spec's execution context stack (§10.3).
     let native_frame = CallFrame::new(
-        Gc::new(CodeBlock::new(JsString::default(), 0, true)),
+        context.vm.native_code.clone(),
         None,
         EnvironmentStack::new(),
         realm,
@@ -431,7 +431,7 @@ fn native_function_construct(
 
     // Push a lightweight frame for the native construct call.
     let native_frame = CallFrame::new(
-        Gc::new(CodeBlock::new(JsString::default(), 0, true)),
+        context.vm.native_code.clone(),
         None,
         EnvironmentStack::new(),
         realm,
