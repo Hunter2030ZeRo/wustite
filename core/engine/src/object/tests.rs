@@ -88,6 +88,35 @@ fn inline_slots_survive_growth_indexing_and_collection() {
 }
 
 #[test]
+fn spilled_named_slots_move_to_mixed_storage_on_first_index() {
+    use crate::{Context, Source};
+    let ctx = &mut Context::default();
+    let eval = |ctx: &mut Context, src: &str| ctx.eval(Source::from_bytes(src)).unwrap();
+    let value = eval(
+        ctx,
+        "const wide = JSON.parse('{\"a\":1,\"b\":2,\"c\":3,\"d\":4,\"e\":{\"n\":5}}'); wide",
+    );
+    let object = value.as_object().unwrap();
+    assert!(matches!(
+        object.borrow().properties().storage,
+        super::ObjectStorage::Named(_)
+    ));
+    eval(
+        ctx,
+        "Object.defineProperty(wide, 'b', {get(){ return this.a + 1 }}); delete wide.c; wide[0] = {n:6}",
+    );
+    assert!(matches!(
+        object.borrow().properties().storage,
+        super::ObjectStorage::General { .. }
+    ));
+    boa_gc::force_collect();
+    assert_eq!(
+        eval(ctx, "wide.b + wide.d + wide.e.n + wide[0].n").as_number(),
+        Some(17.)
+    );
+}
+
+#[test]
 fn named_storage_preserves_descriptors_and_array_elements() {
     run_test_actions([TestAction::assert(
         r#"
