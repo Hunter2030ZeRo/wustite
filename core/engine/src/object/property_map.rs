@@ -492,9 +492,6 @@ impl<'a> IntoIterator for &'a IndexedProperties {
 /// The property values are stored in different data structures based on keys.
 #[derive(Default, Debug, Trace, Finalize)]
 pub struct PropertyMap {
-    /// Properties stored with integers as keys.
-    pub(crate) indexed_properties: IndexedProperties,
-
     pub(crate) shape: Shape,
     pub(crate) storage: ObjectStorage,
 }
@@ -504,11 +501,32 @@ impl PropertyMap {
     #[must_use]
     #[inline]
     pub fn new(shape: Shape, indexed_properties: IndexedProperties) -> Self {
+        Self::with_storage(shape, indexed_properties, Vec::new())
+    }
+
+    pub(super) fn with_storage(
+        shape: Shape,
+        indexed: IndexedProperties,
+        named: Vec<JsValue>,
+    ) -> Self {
         Self {
-            indexed_properties,
             shape,
-            storage: Vec::default(),
+            storage: ObjectStorage::new(named, indexed),
         }
+    }
+
+    pub(crate) fn initialize_slots(&mut self, named: Vec<JsValue>) {
+        debug_assert!(self.storage.is_empty());
+        let indexed = std::mem::take(self.indexed_properties_mut());
+        self.storage = ObjectStorage::new(named, indexed);
+    }
+
+    pub(crate) fn indexed_properties(&self) -> Option<&IndexedProperties> {
+        self.storage.elements()
+    }
+
+    pub(crate) fn indexed_properties_mut(&mut self) -> &mut IndexedProperties {
+        self.storage.elements_mut()
     }
 
     /// Construct a [`PropertyMap`] with the given prototype with a unique [`Shape`].
@@ -516,9 +534,8 @@ impl PropertyMap {
     #[inline]
     pub fn from_prototype_unique_shape(prototype: JsPrototype) -> Self {
         Self {
-            indexed_properties: IndexedProperties::default(),
             shape: UniqueShape::new(prototype, PropertyTableInner::default()).into(),
-            storage: Vec::default(),
+            storage: ObjectStorage::default(),
         }
     }
 
@@ -531,9 +548,8 @@ impl PropertyMap {
     ) -> Self {
         let shape = root_shape.shape().change_prototype_transition(prototype);
         Self {
-            indexed_properties: IndexedProperties::default(),
             shape: shape.into(),
-            storage: Vec::default(),
+            storage: ObjectStorage::default(),
         }
     }
 
@@ -541,7 +557,7 @@ impl PropertyMap {
     #[must_use]
     pub fn get(&self, key: &PropertyKey) -> Option<CompletePropertyDescriptor> {
         if let PropertyKey::Index(index) = key {
-            return self.indexed_properties.get(index.get());
+            return self.indexed_properties()?.get(index.get());
         }
         if let Some(slot) = self.shape.lookup(key) {
             return Some(self.get_storage(slot));
@@ -558,7 +574,7 @@ impl PropertyMap {
         out_slot: &mut Slot,
     ) -> Option<CompletePropertyDescriptor> {
         if let PropertyKey::Index(index) = key {
-            return self.indexed_properties.get(index.get());
+            return self.indexed_properties()?.get(index.get());
         }
         if let Some(slot) = self.shape.lookup(key) {
             out_slot.index = slot.index;
@@ -615,7 +631,7 @@ impl PropertyMap {
         out_slot: &mut Slot,
     ) -> bool {
         if let PropertyKey::Index(index) = key {
-            return self.indexed_properties.insert(index.get(), property);
+            return self.indexed_properties_mut().insert(index.get(), property);
         }
 
         let attributes = property.to_slot_attributes();
@@ -692,7 +708,8 @@ impl PropertyMap {
     /// Remove the property with the given key from the [`PropertyMap`].
     pub fn remove(&mut self, key: &PropertyKey) -> bool {
         if let PropertyKey::Index(index) = key {
-            return self.indexed_properties.remove(index.get());
+            return self.indexed_properties().is_some()
+                && self.indexed_properties_mut().remove(index.get());
         }
         if let Some(slot) = self.shape.lookup(key) {
             // shift all elements when removing.
@@ -710,12 +727,12 @@ impl PropertyMap {
 
     /// Overrides all the indexed properties, setting it to dense storage.
     pub(crate) fn override_indexed_properties(&mut self, properties: ThinVec<JsValue>) {
-        self.indexed_properties = IndexedProperties::DenseElement(properties);
+        *self.indexed_properties_mut() = IndexedProperties::DenseElement(properties);
     }
 
     pub(crate) fn get_dense_property(&self, index: u32) -> Option<JsValue> {
         let index = index as usize;
-        match &self.indexed_properties {
+        match self.indexed_properties()? {
             IndexedProperties::DenseI32(properties) => {
                 properties.get(index).copied().map(JsValue::from)
             }
@@ -730,7 +747,10 @@ impl PropertyMap {
     pub(crate) fn set_dense_property(&mut self, index: u32, value: &JsValue) -> bool {
         let index = index as usize;
 
-        match &mut self.indexed_properties {
+        if self.indexed_properties().is_none() {
+            return false;
+        }
+        match self.indexed_properties_mut() {
             IndexedProperties::DenseI32(properties) => {
                 let Some(element) = properties.get_mut(index) else {
                     return false;
@@ -750,7 +770,7 @@ impl PropertyMap {
                             .map(f64::from)
                             .collect::<ThinVec<_>>();
                         properties[index] = value;
-                        self.indexed_properties = IndexedProperties::DenseF64(properties);
+                        *self.indexed_properties_mut() = IndexedProperties::DenseF64(properties);
 
                         return true;
                     }
@@ -761,7 +781,8 @@ impl PropertyMap {
                             .map(JsValue::from)
                             .collect::<ThinVec<_>>();
                         properties[index] = value.clone();
-                        self.indexed_properties = IndexedProperties::DenseElement(properties);
+                        *self.indexed_properties_mut() =
+                            IndexedProperties::DenseElement(properties);
 
                         return true;
                     }
@@ -782,7 +803,7 @@ impl PropertyMap {
                         .map(JsValue::from)
                         .collect::<ThinVec<_>>();
                     properties[index] = value.clone();
-                    self.indexed_properties = IndexedProperties::DenseElement(properties);
+                    *self.indexed_properties_mut() = IndexedProperties::DenseElement(properties);
                     return true;
                 };
 
@@ -802,7 +823,10 @@ impl PropertyMap {
 
     /// Returns the vec of dense indexed properties if they exist.
     pub(crate) fn to_dense_indexed_properties(&self) -> Option<ThinVec<JsValue>> {
-        match &self.indexed_properties {
+        let Some(indexed) = self.indexed_properties() else {
+            return Some(ThinVec::new());
+        };
+        match indexed {
             IndexedProperties::DenseI32(properties) => {
                 Some(properties.iter().copied().map(JsValue::from).collect())
             }
@@ -816,7 +840,8 @@ impl PropertyMap {
 
     /// Returns the vec of dense indexed properties if they exist.
     pub(crate) fn dense_indexed_properties_mut(&mut self) -> Option<&mut ThinVec<JsValue>> {
-        if let IndexedProperties::DenseElement(properties) = &mut self.indexed_properties {
+        self.indexed_properties()?;
+        if let IndexedProperties::DenseElement(properties) = self.indexed_properties_mut() {
             Some(properties)
         } else {
             None
@@ -829,7 +854,10 @@ impl PropertyMap {
     #[inline]
     #[must_use]
     pub fn index_properties(&self) -> IndexProperties<'_> {
-        self.indexed_properties.iter()
+        self.indexed_properties().map_or_else(
+            || IndexProperties::DenseI32([].iter().enumerate()),
+            IndexedProperties::iter,
+        )
     }
 
     /// An iterator visiting all index keys in arbitrary order. The iterator element type is `&'a u32`.
@@ -838,7 +866,8 @@ impl PropertyMap {
     #[inline]
     #[must_use]
     pub fn index_property_keys(&self) -> IndexPropertyKeys<'_> {
-        self.indexed_properties.keys()
+        self.indexed_properties()
+            .map_or(IndexPropertyKeys::Dense(0..0), IndexedProperties::keys)
     }
 
     /// An iterator visiting all index values in arbitrary order. The iterator element type is `&'a Property`.
@@ -847,7 +876,10 @@ impl PropertyMap {
     #[inline]
     #[must_use]
     pub fn index_property_values(&self) -> IndexPropertyValues<'_> {
-        self.indexed_properties.values()
+        self.indexed_properties().map_or_else(
+            || IndexPropertyValues::DenseI32([].iter()),
+            IndexedProperties::values,
+        )
     }
 
     /// Returns `true` if the given key is contained in the [`PropertyMap`].
@@ -855,7 +887,9 @@ impl PropertyMap {
     #[must_use]
     pub fn contains_key(&self, key: &PropertyKey) -> bool {
         if let PropertyKey::Index(index) = key {
-            return self.indexed_properties.contains_key(index.get());
+            return self
+                .indexed_properties()
+                .is_some_and(|p| p.contains_key(index.get()));
         }
         self.shape.lookup(key).is_some()
     }

@@ -254,7 +254,7 @@ pub(crate) fn batch(
     SCRATCH.with(|scratch| {
         let mut scratch = scratch.try_borrow_mut().ok()?;
         let Scratch { converted, mask } = &mut *scratch;
-        let input = &obj.properties().indexed_properties;
+        let input = obj.properties().indexed_properties()?;
         let len = frame.limit as usize;
         let data = match input {
             IndexedProperties::DenseF64(v) if v.len() == len => v.as_slice(),

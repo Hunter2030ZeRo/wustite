@@ -154,7 +154,7 @@ impl Sink {
                 if !obj.extensible {
                     return None;
                 }
-                let mut data: ThinVec<f64> = match &obj.properties().indexed_properties {
+                let mut data: ThinVec<f64> = match obj.properties().indexed_properties()? {
                     IndexedProperties::DenseI32(v) if v.len() <= LIMIT as usize => {
                         v.iter().copied().map(f64::from).collect()
                     }
@@ -217,7 +217,7 @@ impl Pending {
             }
             Self::Array(object, data) => {
                 let mut obj = object.try_borrow_mut().ok()?;
-                obj.properties_mut().indexed_properties = IndexedProperties::DenseF64(data);
+                *obj.properties_mut().indexed_properties_mut() = IndexedProperties::DenseF64(data);
             }
         }
         Some(())

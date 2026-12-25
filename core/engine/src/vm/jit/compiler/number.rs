@@ -938,7 +938,7 @@ fn kind(base: &JsValue) -> Option<Kind> {
     }
     let obj = base.as_object()?;
     if obj.is_array() {
-        return match &obj.try_borrow().ok()?.properties().indexed_properties {
+        return match obj.try_borrow().ok()?.properties().indexed_properties()? {
             IndexedProperties::DenseI32(_) => Some(Kind::I32),
             IndexedProperties::DenseF64(_) | IndexedProperties::DenseElement(_) => Some(Kind::F64),
             _ => None,
@@ -1202,7 +1202,7 @@ impl NumberCode {
                 return None;
             }
             let a = obj.try_borrow().ok()?;
-            let IndexedProperties::DenseElement(rows) = &a.properties().indexed_properties else {
+            let IndexedProperties::DenseElement(rows) = a.properties().indexed_properties()? else {
                 return None;
             };
             if rows.len() > LIMIT as usize {
@@ -1269,7 +1269,7 @@ impl NumberCode {
         let obj = base.as_object()?;
         if obj.is_array() {
             let a = obj.try_borrow().ok()?;
-            return match &a.properties().indexed_properties {
+            return match a.properties().indexed_properties()? {
                 IndexedProperties::DenseI32(v) if view_kind == Kind::I32 => {
                     run(v.as_ptr().cast(), v.len())
                 }

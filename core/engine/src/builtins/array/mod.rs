@@ -344,7 +344,7 @@ impl Array {
             {
                 let props = obj.properties_mut();
                 props.storage[0] = JsValue::new(values.len() as u32);
-                props.indexed_properties = IndexedProperties::DenseF64(values);
+                *props.indexed_properties_mut() = IndexedProperties::DenseF64(values);
                 return Ok(());
             }
         }
@@ -398,7 +398,7 @@ impl Array {
             return None;
         }
         let props = array.properties_mut();
-        let dense = &mut props.indexed_properties;
+        let dense = props.indexed_properties_mut();
         let size = match dense {
             IndexedProperties::DenseI32(v) => v.len(),
             IndexedProperties::DenseF64(v) => v.len(),
@@ -1347,7 +1347,7 @@ impl Array {
         if o.is_array() {
             let mut o_borrow = o.borrow_mut();
             if let IndexedProperties::DenseI32(dense) =
-                &mut o_borrow.properties_mut().indexed_properties
+                o_borrow.properties_mut().indexed_properties_mut()
                 && len <= dense.len() as u64
             {
                 let v = dense.remove(0);
@@ -1356,7 +1356,7 @@ impl Array {
                 return Ok(v.into());
             }
             if let IndexedProperties::DenseF64(dense) =
-                &mut o_borrow.properties_mut().indexed_properties
+                o_borrow.properties_mut().indexed_properties_mut()
                 && len <= dense.len() as u64
             {
                 let v = dense.remove(0);

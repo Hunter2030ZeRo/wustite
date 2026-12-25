@@ -110,14 +110,16 @@ impl ObjectTemplate {
     pub(crate) fn create<T: NativeObject>(&self, data: T, storage: Vec<JsValue>) -> JsObject {
         let internal_methods = data.internal_methods();
 
-        let mut object = Object {
+        let object = Object {
             data: ObjectData::new(data),
             extensible: true,
-            properties: PropertyMap::new(self.shape.clone().into(), IndexedProperties::default()),
+            properties: PropertyMap::with_storage(
+                self.shape.clone().into(),
+                IndexedProperties::default(),
+                storage,
+            ),
             private_elements: ThinVec::new(),
         };
-
-        object.properties.storage = storage;
 
         JsObject::from_object_and_vtable(object, internal_methods)
     }
@@ -133,14 +135,16 @@ impl ObjectTemplate {
         indexed_properties: IndexedProperties,
     ) -> JsObject {
         let internal_methods = data.internal_methods();
-        let mut object = Object {
+        let object = Object {
             data: ObjectData::new(data),
             extensible: true,
-            properties: PropertyMap::new(self.shape.clone().into(), indexed_properties),
+            properties: PropertyMap::with_storage(
+                self.shape.clone().into(),
+                indexed_properties,
+                storage,
+            ),
             private_elements: ThinVec::new(),
         };
-
-        object.properties.storage = storage;
 
         JsObject::from_object_and_vtable(object, internal_methods)
     }
