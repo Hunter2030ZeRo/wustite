@@ -49,14 +49,44 @@ def memory(pid):
             max(fields["VmHWM"], fields["Rss"]), unnamed_rx(proc))
 
 
-def objects(count, wide=False):
+def object_setup(count, wide=False):
     extra = ", z: i + 3, w: i + 4" if wide else ""
     return f"""
         const a = globalThis.keep = [];
         for (let i = 0; i < {count}; i++) a.push({{id: i, x: i + 1, y: i * 2{extra}}});
+    """
+
+
+def objects(count, wide=False):
+    return object_setup(count, wide) + """
         let check = 0;
         for (let i = 0; i < a.length; i++) check += a[i].x + a[i].y - a[i].id;
     """, count ** 2
+
+
+def phase_cases():
+    # The optional third tuple member runs before the workload clock.
+    # Launch-to-result and process memory still include this setup.
+    records = object_setup(100000)
+    data = "const bytes = globalThis.keep = new Uint8Array(16 * 1024 * 1024);"
+    return {
+        "objects-build": (records + """
+            const check = a.length + a[0].x + a[99999].y + a[99999].id;
+        """, 100000 + 1 + 2 * 99999 + 99999),
+        "objects-read": ("""
+            let check = 0;
+            for (let i = 0; i < a.length; i++) check += a[i].x + a[i].y - a[i].id;
+        """, 100000 ** 2, records),
+        "typed-alloc": (data + "const check = bytes.length + bytes[0];", 16 * 1024 * 1024),
+        "typed-fill": ("""
+            bytes.fill(37);
+            const check = bytes[0] + bytes[bytes.length - 1];
+        """, 74, data),
+        "typed-read": ("""
+            let check = 0;
+            for (let i = 0; i < bytes.length; i += 4096) check += bytes[i];
+        """, 4096 * 37, data + "bytes.fill(37);"),
+    }
 
 
 def cases():
@@ -143,7 +173,7 @@ def environment():
     return env
 
 
-def sample(name, command, script, source, expected, timing=False):
+def sample(name, command, script, source, expected, timing=False, setup=""):
     # The minimal Rust shell returns a single number. Check the result in
     # the guest before using that channel for the elapsed time.
     result = "check"
@@ -161,7 +191,7 @@ if (check !== {expected}) throw new Error("incorrect checksum");
         end = f"{result};"
     else:
         end = f'print("ready " + {result}); readline();'
-    script.write_text(source + "\n" + end + "\n")
+    script.write_text(setup + source + "\n" + end + "\n")
     env = environment()
     start = time.perf_counter_ns()
     with subprocess.Popen([*command, script], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -192,12 +222,12 @@ def compare(commands, rounds, workloads, script, timing):
     writer = csv.writer(sys.stdout, lineterminator="\n")
     timings = ["work_ms", "ready_ns"] if timing else []
     writer.writerow(["case", "round", "host", "checksum", *(f"{m}_kib" for m in METRICS), *timings])
-    for case, (source, expected) in workloads.items():
+    for case, (source, expected, *setup) in workloads.items():
         samples = {name: [] for name in names}
         for r in range(rounds):
             k = r % len(names)
             for name in names[k:] + names[:k]:
-                values = sample(name, commands[name], script, source, expected, timing)
+                values = sample(name, commands[name], script, source, expected, timing, *setup)
                 samples[name].append(values[1])
                 writer.writerow([case, r + 1, name, expected, *values])
             sys.stdout.flush()
@@ -207,7 +237,7 @@ def compare(commands, rounds, workloads, script, timing):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    hosts = ("wustite_before", "wustite_json", "wustite", "wustite_nojit",
+    hosts = ("wustite_before", "wustite_json", "wustite_fill", "wustite", "wustite_nojit",
              "v8", "jsc", "spidermonkey", *RUNTIMES)
     for host in hosts:
         parser.add_argument("--" + host.replace("_", "-"), dest=host, metavar="EXECUTABLE")
@@ -215,7 +245,8 @@ def main():
     parser.add_argument("--timing", action="store_true",
                         help="measure script time and launch through first verified result")
     workloads = cases()
-    parser.add_argument("--case", action="append", choices=list(workloads))
+    phases = phase_cases()
+    parser.add_argument("--case", action="append", choices=list(workloads | phases))
     args = parser.parse_args()
     commands = {}
     for host in hosts:
@@ -232,6 +263,7 @@ def main():
         if commands["wustite"][0].samefile(commands["wustite_nojit"][0]):
             parser.error("use separate JIT and interpreter builds")
     if args.case:
+        workloads.update(phases)
         workloads = {key: workloads[key] for key in args.case}
     with tempfile.TemporaryDirectory() as directory:
         script = Path(directory) / "work.cjs"
