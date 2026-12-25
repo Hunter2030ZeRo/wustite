@@ -2950,3 +2950,55 @@ fn native_record_batch_guards_before_publication() {
     assert_eq!(value.as_number(), Some(500500.));
     assert_eq!(stats[0].native_records, [0; 3]);
 }
+
+#[cfg(not(feature = "jsvalue-enum"))]
+#[test]
+fn native_typed_strides_cover_offsets_and_tail() {
+    for (kind, fill) in [
+        ("Int8", -12.),
+        ("Uint8", 251.),
+        ("Uint8Clamped", 250.),
+        ("Int16", -16000.),
+        ("Uint16", 61000.),
+        ("Int32", -500000.),
+        ("Uint32", 4294967295.),
+        ("Float32", -1.25),
+        ("Float64", 1.375),
+    ] {
+        let (result, stats) = run_record_script(&format!(
+            r"
+            const buffer=new ArrayBuffer(100000);
+            const view=new {kind}Array(buffer,16,10001);
+            view.fill({fill});
+            view[9999]=3;
+            let sum=1;
+            for(let i=0;i<view.length;i+=3)sum+=view[i];
+            sum;
+        "
+        ));
+        assert_eq!(result.as_number(), Some(3333. * fill + 4.), "{kind}");
+        assert!(
+            stats[0].native_typed_reads.iter().sum::<u64>() > 3000,
+            "{kind} {:?}",
+            stats[0]
+        );
+    }
+}
+
+#[cfg(not(feature = "jsvalue-enum"))]
+#[test]
+fn native_typed_stride_observes_custom_length() {
+    let (result, stats) = run_record_script(
+        r"
+        const view=new Uint8Array(4000);
+        view.fill(1);
+        let calls=0;
+        Object.defineProperty(view,'length',{get(){calls++;return 3000}});
+        let sum=0;
+        for(let i=0;i<view.length;i+=5)sum+=view[i];
+        sum+calls;
+    ",
+    );
+    assert_eq!(result.as_number(), Some(1201.));
+    assert_eq!(stats[0].native_typed_reads, [0; 3]);
+}

@@ -38,6 +38,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         s.total_bytes_allocated
     );
     for s in block.jit_loop_stats() {
+        println!("typed reads {:?}", s.native_typed_reads);
         println!(
             "record stores {:?} reads {:?}",
             s.native_records, s.native_record_reads

@@ -226,8 +226,9 @@ pub(in crate::vm::jit) enum Plan {
 }
 
 impl Plan {
-    pub(in crate::vm::jit) fn read(code: &CodeBlock, map: Input<'_>) -> Option<Self> {
-        if let Some(batch) = super::batch::Plan::read(code, map) {
+    pub(in crate::vm::jit) fn read(ctx: &Context, map: Input<'_>) -> Option<Self> {
+        let code = &ctx.vm.frame().code_block;
+        if let Some(batch) = super::batch::Plan::read(ctx, map) {
             return Some(Self::Batch(batch));
         }
         GeneralPlan::read(code, map).map(Self::General)

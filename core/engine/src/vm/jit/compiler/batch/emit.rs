@@ -6,6 +6,9 @@ use super::{Body, Field, Op, Plan};
 impl Plan {
     pub(in crate::vm::jit::compiler) fn emit<const LANES: u8>(&self) -> Option<Page> {
         let mut w = Writer::new(vec![0xf3, 0x0f, 0x1e, 0xfa]);
+        if let Body::Typed { kind, .. } = self.body {
+            return super::typed::emit(kind, LANES, w);
+        }
         if LANES > 1
             && let Body::Reduce { fields, .. } = &self.body
         {
@@ -17,6 +20,7 @@ impl Plan {
         for lane in 0..LANES {
             w.0.extend([0x48, 0x8b, 0x47, lane * 8]); // rax = row
             match &self.body {
+                Body::Typed { .. } => return None,
                 Body::Create { fields, .. } => {
                     for (i, &field) in fields.iter().enumerate() {
                         let offset = (i * 8) as u8;

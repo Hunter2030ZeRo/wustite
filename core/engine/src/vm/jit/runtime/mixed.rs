@@ -3,7 +3,7 @@ use super::{LoopStats, State, timing};
 use crate::{
     Context,
     vm::{
-        CodeBlock, CompletionRecord,
+        CompletionRecord,
         jit::{
             compiler::mixed::{Code, Plan},
             structure_map::Input,
@@ -23,9 +23,9 @@ pub(super) struct Active {
 }
 
 impl Active {
-    pub(super) fn compile(block: &CodeBlock, input: Input<'_>) -> Option<Self> {
+    pub(super) fn compile(ctx: &Context, input: Input<'_>) -> Option<Self> {
         let start = timing::start();
-        let plan = Plan::read(block, input)?;
+        let plan = Plan::read(ctx, input)?;
         #[cfg(feature = "jit-timing")]
         timing::lowered();
         let tier = crate::vm::jit::compiler::initial_tier()?;
@@ -41,7 +41,7 @@ impl Active {
             stats: Cell::new(stats),
             #[cfg(all(feature = "jit-graviton", not(feature = "jit-number-bench")))]
             promotion: RefCell::new(super::Promotion::new(
-                block.jit_profile.policy.get(),
+                ctx.vm.frame().code_block.jit_profile.policy.get(),
                 input.summary,
                 false,
             )),

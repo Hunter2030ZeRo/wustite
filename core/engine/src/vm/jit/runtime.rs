@@ -194,6 +194,8 @@ pub struct LoopStats {
     pub native_records: [u64; 3],
     /// Dense records consumed by native slot loads per tier.
     pub native_record_reads: [u64; 3],
+    /// Elements loaded by guarded typed reductions per tier.
+    pub native_typed_reads: [u64; 3],
     /// Installed helper-backed loop plans.
     pub mixed_compilations: u32,
     /// Static expression sites emitted into mixed loop code.
@@ -661,7 +663,7 @@ fn run_ready(
         let Some(plan) = Plan::read(source(), register_count, trace) else {
             if trace.is_none()
                 && summary.barriers != 0
-                && let Some(active) = mixed::Active::compile(block, source())
+                && let Some(active) = mixed::Active::compile(ctx, source())
             {
                 state.mixed.get_or_init(|| Box::new(active));
                 return;

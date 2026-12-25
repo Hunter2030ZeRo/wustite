@@ -901,7 +901,7 @@ fn field(base: &JsValue, key: &crate::property::PropertyKey) -> Option<f64> {
 
 // Typed array length is a configurable accessor. Follow only ordinary
 // prototypes, and never invoke a replacement getter while native state is live.
-fn typed_length(ctx: &Context, base: &crate::JsObject) -> Option<f64> {
+pub(super) fn typed_length(ctx: &Context, base: &crate::JsObject) -> Option<f64> {
     let array = base.downcast_ref::<TypedArray>()?;
     let BufferObject::Buffer(buffer) = array.viewed_array_buffer() else {
         return None;

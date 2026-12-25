@@ -2,6 +2,7 @@
 //! indices. The VM retains ownership of the heap and all live references.
 mod emit;
 mod lower;
+mod typed;
 use super::x64::Page;
 use crate::{
     Context, JsObject, JsValue,
@@ -38,6 +39,10 @@ enum Sum {
 }
 
 enum Body {
+    Typed {
+        sum: Sum,
+        kind: super::number::Kind,
+    },
     Create {
         bound: u32,
         layout: usize,
@@ -50,6 +55,7 @@ enum Body {
 }
 
 pub(in crate::vm::jit) struct Plan {
+    stride: i32,
     index: u32,
     base: u32,
     body: Body,
@@ -78,7 +84,7 @@ impl Plan {
             .vm
             .get_register(self.index as usize)
             .as_i32()?
-            .checked_add(1)?;
+            .checked_add(self.stride)?;
         if start < 0 {
             return None;
         }
@@ -86,6 +92,14 @@ impl Plan {
         let lanes = 1_i32 << tier;
         let count = |end: i32| (end - start).clamp(0, BATCH) / lanes * lanes;
         let n = match &self.body {
+            Body::Typed { .. } => {
+                let n = self.typed(ctx, page, &base, start, lanes)?;
+                if n == 0 {
+                    return Some(0);
+                }
+                stats.native_typed_reads[tier] += n as u64;
+                n
+            }
             Body::Create {
                 bound,
                 layout,
@@ -137,7 +151,7 @@ impl Plan {
         };
         // Resume just before the step, including for the final loop test.
         ctx.vm
-            .set_register(self.index as usize, (start + n - 1).into());
+            .set_register(self.index as usize, (start + (n - 1) * self.stride).into());
         let frame = ctx.vm.frame_mut();
         frame.loop_iteration_count = frame.loop_iteration_count.wrapping_add(n as u64);
         Some(n as u32)

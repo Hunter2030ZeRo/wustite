@@ -24,24 +24,50 @@ fn copy(map: Input<'_>, f: &Fact) -> Option<(u32, u32)> {
 }
 
 impl Plan {
-    pub(in crate::vm::jit) fn read(code: &CodeBlock, map: Input<'_>) -> Option<Self> {
-        if cfg!(feature = "jsvalue-enum") || size_of::<crate::JsValue>() != 8 {
+    pub(in crate::vm::jit) fn read(ctx: &crate::Context, map: Input<'_>) -> Option<Self> {
+        let code = &ctx.vm.frame().code_block;
+        let (tail, steps) = map.instructions.split_last()?;
+        if tail.action != A::Jump(map.head) || steps.first()?.pc != map.head || tail.pc != map.tail
+        {
             return None;
         }
-        let [step, rest @ .., tail] = map.instructions else {
-            return None;
+        let (index, stride, rest) = if let A::Compute(id) = steps.first()?.action {
+            let inc = map.operation_site(id)?;
+            let index = inc.lhs.register;
+            if inc.kind != Op::Inc || map.value(inc.output?)?.register != index {
+                return None;
+            }
+            (index, 1, &steps[1..])
+        } else {
+            let [mov, k, add, store, rest @ ..] = steps else {
+                return None;
+            };
+            let (index, tmp) = copy(map, mov)?;
+            let A::Define(k) = k.action else { return None };
+            let k = map.value(k)?;
+            let V::Integer(stride) = k.origin else {
+                return None;
+            };
+            let A::Compute(id) = add.action else {
+                return None;
+            };
+            let op = map.operation_site(id)?;
+            if stride <= 0
+                || tmp <= index
+                || k.register <= index
+                || k.register == tmp
+                || op.kind != Op::Add
+                || op.lhs.register != tmp
+                || op.rhs?.register != k.register
+                || map.value(op.output?)?.register != tmp
+                || copy(map, store)? != (tmp, index)
+            {
+                return None;
+            }
+            (index, stride, rest)
         };
-        if tail.action != A::Jump(map.head) || step.pc != map.head || tail.pc != map.tail {
-            return None;
-        }
-        let A::Compute(id) = step.action else {
-            return None;
-        };
-        let inc = map.operation_site(id)?;
-        let index = inc.lhs.register;
-        if inc.kind != Op::Inc || map.value(inc.output?)?.register != index {
-            return None;
-        }
+        let records =
+            !cfg!(feature = "jsvalue-enum") && size_of::<crate::JsValue>() == 8 && stride == 1;
         let count = rest.iter().position(|f| f.action == A::Count)?;
         let (test, prefix) = rest[..count].split_last()?;
         let A::Compute(id) = test.action else {
@@ -54,7 +80,7 @@ impl Plan {
         }
         let body = &rest[count + 1..];
         match prefix {
-            [] => Self::build(code, map, index, bound, body),
+            [] if records => Self::build(code, map, index, bound, body),
             [mov, len] => {
                 let (base, tmp) = copy(map, mov)?;
                 let A::Compute(id) = len.action else {
@@ -70,7 +96,23 @@ impl Plan {
                 {
                     return None;
                 }
-                Self::scan(code, map, index, base, body)
+                let (sum, fields) = Self::scan(code, map, index, base, body)?;
+                let body = if fields.is_empty() {
+                    let obj = ctx.vm.get_register(base as usize).as_object()?;
+                    let view = obj.downcast_ref::<crate::builtins::typed_array::TypedArray>()?;
+                    let kind = super::super::number::typed_kind(view.kind())?;
+                    Body::Typed { sum, kind }
+                } else if records {
+                    Body::Reduce { sum, fields }
+                } else {
+                    return None;
+                };
+                Some(Self {
+                    stride,
+                    index,
+                    base,
+                    body,
+                })
             }
             _ => None,
         }
@@ -173,6 +215,7 @@ impl Plan {
             .map(|(_, r)| regs.iter().rev().find(|(reg, _)| reg == r).map(|(_, v)| *v))
             .collect::<Option<_>>()?;
         Some(Self {
+            stride: 1,
             index,
             base,
             body: Body::Create {
@@ -189,7 +232,7 @@ impl Plan {
         index: u32,
         base: u32,
         body: &[Fact],
-    ) -> Option<Self> {
+    ) -> Option<(Sum, Vec<(Op, u32)>)> {
         let (last, rest) = body.split_last()?;
         let (sum, add, steps) = if last.action == A::Opaque {
             let (Instruction::SetName { src, binding_index }, _) =
@@ -278,13 +321,11 @@ impl Plan {
             None if acc < index && acc != base => Sum::Register(acc),
             _ => return None,
         };
-        if !matches!(find(add.rhs?.register)?,Value::Partial(n) if n==fields.len()) {
-            return None;
+        match find(add.rhs?.register)? {
+            Value::Row if fields.is_empty() => {}
+            Value::Partial(n) if n == fields.len() => {}
+            _ => return None,
         }
-        Some(Self {
-            index,
-            base,
-            body: Body::Reduce { sum, fields },
-        })
+        Some((sum, fields))
     }
 }
