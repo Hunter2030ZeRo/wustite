@@ -1,5 +1,8 @@
 # Process memory across JS engines and runtimes
 
+These are the original measurements. See the [follow-up with timings](json-object-memory.md)
+for direct JSON parsing, compact object storage and a fresh peer comparison.
+
 Wustite had a small baseline on this Linux host. Retained objects and
 temporary memory during JSON parsing were more significant than JIT
 overhead on these inputs. The application results also depend on the
@@ -75,10 +78,9 @@ was 27.1 MiB. Traversing the rows gave a similar peak of 74.1 MiB, so the
 full traversal is unnecessary to reproduce it. The parse-only control was
 added after the other runtime cases and used the same six rotations.
 
-[Json::parse](../core/engine/src/builtins/json/mod.rs#L260) checks syntax,
-constructs an expression, builds a script AST, emits bytecode and executes
-it even without a reviver. Those intermediate representations are candidates
-for allocation profiling. These process measurements cannot assign bytes to
+In the original build, `Json::parse` checked syntax, constructed an
+expression, built a script AST, emitted bytecode and executed it even
+without a reviver. These process measurements cannot assign bytes to
 each step.
 
 ## OpenTerMu
