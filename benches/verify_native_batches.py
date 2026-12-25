@@ -17,6 +17,7 @@ def scripts():
     for name in ("objects", "objects-wide"):
         source, expected = cases()[name]
         yield name, source, expected, ("stores", "reads")
+        yield name + "-function", source, expected, ("stores", "reads")
     for name in ("typed-read", "typed-scan"):
         source, expected, setup = phase_cases()[name]
         yield name, setup + source, expected, ("typed",)
@@ -38,6 +39,10 @@ def verify(binary, path, tier):
     env = environment()
     env["WUSTITE_NUMBER_BACKEND"] = tier
     for name, source, expected, required in scripts():
+        if name.endswith("-function"):
+            env["PROBE_FUNCTION"] = "1"
+        else:
+            env.pop("PROBE_FUNCTION", None)
         path.write_text(source + f'\nif (check !== {expected}) throw Error("checksum"); check;')
         result = subprocess.check_output([binary, path], env=env, text=True, timeout=30)
         totals = {}
