@@ -82,6 +82,12 @@ def phase_cases():
             bytes.fill(37);
             const check = bytes[0] + bytes[bytes.length - 1];
         """, 74, data),
+        # More loads than the page walk so millisecond timers can resolve
+        # interpreter costs without changing allocation or fill work.
+        "typed-scan": ("""
+            let check = 0;
+            for (let i = 0; i < bytes.length; i += 64) check += bytes[i];
+        """, 262144 * 37, data + "bytes.fill(37);"),
         "typed-read": ("""
             let check = 0;
             for (let i = 0; i < bytes.length; i += 4096) check += bytes[i];
@@ -237,7 +243,8 @@ def compare(commands, rounds, workloads, script, timing):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    hosts = ("wustite_before", "wustite_json", "wustite_fill", "wustite", "wustite_nojit",
+    hosts = ("wustite_before", "wustite_json", "wustite_fill", "wustite_cache",
+             "wustite", "wustite_nojit",
              "v8", "jsc", "spidermonkey", *RUNTIMES)
     for host in hosts:
         parser.add_argument("--" + host.replace("_", "-"), dest=host, metavar="EXECUTABLE")
