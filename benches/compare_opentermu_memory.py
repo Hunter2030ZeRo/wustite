@@ -75,18 +75,20 @@ def sample(binary, project):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("project", type=Path)
+    parser.add_argument("--wusrt-before")
     parser.add_argument("--wusrt")
     parser.add_argument("--bun")
     parser.add_argument("--rounds", type=int, default=5)
     args = parser.parse_args()
     hosts = [(n, Path(shutil.which(p) or p).absolute()) for n, p in
-             [("wusrt", args.wusrt), ("bun", args.bun)] if p]
+             [("wusrt_before", args.wusrt_before), ("wusrt", args.wusrt), ("bun", args.bun)] if p]
     if not hosts or args.rounds < 1:
         parser.error("select at least one runtime and positive rounds")
     writer = csv.writer(sys.stdout, lineterminator="\n")
     writer.writerow(["screen", "round", "host", *(f"{m}_kib" for m in METRICS)])
     for r in range(args.rounds):
-        for host, binary in (hosts[::-1] if r % 2 else hosts):
+        k = r % len(hosts)
+        for host, binary in hosts[k:] + hosts[:k]:
             for label, *row in sample(binary, args.project):
                 writer.writerow([label, r + 1, host, *row])
             sys.stdout.flush()

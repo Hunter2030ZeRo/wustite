@@ -14,7 +14,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 LIBRARY = ROOT / "core/engine/tests/assets/simple-statistics/simple-statistics.min.js"
-RUNTIMES = ("wusrt", "node", "bun")
+RUNTIMES = ("wusrt_before", "wusrt", "node", "bun")
 METRICS = ("rss", "pss", "uss", "pss_anon", "pss_file", "pss_shmem", "swap_pss", "peak_rss",
            "unnamed_rx_rss")
 
@@ -49,10 +49,11 @@ def memory(pid):
             max(fields["VmHWM"], fields["Rss"]), unnamed_rx(proc))
 
 
-def objects(count):
+def objects(count, wide=False):
+    extra = ", z: i + 3, w: i + 4" if wide else ""
     return f"""
         const a = globalThis.keep = [];
-        for (let i = 0; i < {count}; i++) a.push({{id: i, x: i + 1, y: i * 2}});
+        for (let i = 0; i < {count}; i++) a.push({{id: i, x: i + 1, y: i * 2{extra}}});
         let check = 0;
         for (let i = 0; i < a.length; i++) check += a[i].x + a[i].y - a[i].id;
     """, count ** 2
@@ -90,6 +91,7 @@ def cases():
         """, 32 * 64 * sum(range(256))),
         "objects10k": objects(10000),
         "objects": objects(100000),
+        "objects-wide": objects(100000, wide=True),
         "json-text": (json_text + """
             globalThis.keep = text;
             const check = text.length;
@@ -101,6 +103,16 @@ def cases():
             let check = 0;
             for (const row of rows) check += row.id + row.label.length + Number(row.ok);
         """, 20000 * 49),
+        "json-batches": ("""
+            const text = '[' + '{"id":42,"label":"sample","ok":true},'.repeat(9) +
+                '{"id":42,"label":"sample","ok":true}]';
+            let check = 0;
+            for (let i = 0; i < 2000; i++) {
+                const rows = JSON.parse(text);
+                check += rows.length + rows[i % 10].id + rows[9].label.length;
+            }
+            globalThis.keep = text;
+        """, 2000 * (10 + 42 + 6)),
         "typed": ("""
             const bytes = globalThis.keep = new Uint8Array(16 * 1024 * 1024);
             bytes.fill(37);
@@ -131,44 +143,61 @@ def environment():
     return env
 
 
-def sample(name, command, script, source, expected):
+def sample(name, command, script, source, expected, timing=False):
+    # The minimal Rust shell returns a single number. Check the result in
+    # the guest before using that channel for the elapsed time.
+    result = "check"
+    if timing:
+        source = f"""const startedAt = Date.now();
+{source}
+const elapsedMs = Date.now() - startedAt;
+if (check !== {expected}) throw new Error("incorrect checksum");
+"""
+        result = "elapsedMs"
     if name in RUNTIMES:
         # No busy polling, inspector, external memory profiler or forced GC.
-        end = 'setTimeout(() => {}, 350); console.log("ready " + check);'
+        end = f'setTimeout(() => {{}}, 350); console.log("ready " + {result});'
     elif name.startswith("wustite"):
-        end = "check;"
+        end = f"{result};"
     else:
-        end = 'print("ready " + check); readline();'
+        end = f'print("ready " + {result}); readline();'
     script.write_text(source + "\n" + end + "\n")
+    env = environment()
+    start = time.perf_counter_ns()
     with subprocess.Popen([*command, script], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                          cwd=script.parent, env=environment()) as proc:
+                          cwd=script.parent, env=env) as proc:
         try:
             if not select.select([proc.stdout], [], [], 60)[0]:
                 raise TimeoutError(f"{name} did not reach its checkpoint")
             marker = proc.stdout.readline().strip()
-            if marker != f"ready {expected}".encode():
+            ready_ns = time.perf_counter_ns() - start
+            if timing:
+                if not marker.startswith(b"ready ") or not marker[6:].isdigit():
+                    raise ValueError(f"{name}: invalid time {marker!r}")
+            elif marker != f"ready {expected}".encode():
                 raise ValueError(f"{name}: expected {expected}, got {marker!r}")
             time.sleep(0.1)
             row = memory(proc.pid)
             tail, _ = proc.communicate(None if name in RUNTIMES else b"\n", timeout=5)
             if proc.returncode or tail.strip():
                 raise RuntimeError(f"{name}: exit {proc.returncode}, unexpected output {tail!r}")
-            return row
+            return (*row, int(marker[6:]), ready_ns) if timing else row
         finally:
             if proc.poll() is None:
                 proc.kill()
 
 
-def compare(commands, rounds, workloads, run):
+def compare(commands, rounds, workloads, script, timing):
     names = list(commands)
     writer = csv.writer(sys.stdout, lineterminator="\n")
-    writer.writerow(["case", "round", "host", "checksum", *(f"{m}_kib" for m in METRICS)])
+    timings = ["work_ms", "ready_ns"] if timing else []
+    writer.writerow(["case", "round", "host", "checksum", *(f"{m}_kib" for m in METRICS), *timings])
     for case, (source, expected) in workloads.items():
         samples = {name: [] for name in names}
         for r in range(rounds):
             k = r % len(names)
             for name in names[k:] + names[:k]:
-                values = run(name, commands[name], source, expected)
+                values = sample(name, commands[name], script, source, expected, timing)
                 samples[name].append(values[1])
                 writer.writerow([case, r + 1, name, expected, *values])
             sys.stdout.flush()
@@ -178,20 +207,25 @@ def compare(commands, rounds, workloads, run):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for host in ("wustite", "wustite_nojit", "v8", "jsc", "spidermonkey", *RUNTIMES):
+    hosts = ("wustite_before", "wustite_json", "wustite", "wustite_nojit",
+             "v8", "jsc", "spidermonkey", *RUNTIMES)
+    for host in hosts:
         parser.add_argument("--" + host.replace("_", "-"), dest=host, metavar="EXECUTABLE")
     parser.add_argument("--rounds", type=int, default=5)
+    parser.add_argument("--timing", action="store_true",
+                        help="measure script time and launch through first verified result")
     workloads = cases()
     parser.add_argument("--case", action="append", choices=list(workloads))
     args = parser.parse_args()
     commands = {}
-    for host, exe in vars(args).items():
-        if host in ("case", "rounds") or not exe:
+    for host in hosts:
+        exe = getattr(args, host)
+        if not exe:
             continue
         path = shutil.which(exe)
         if not path:
             parser.error(f"missing executable {exe}")
-        commands[host] = [Path(path).absolute()] + (["run"] if host == "wusrt" else [])
+        commands[host] = [Path(path).absolute()] + (["run"] if host.startswith("wusrt") else [])
     if not commands or args.rounds < 1:
         parser.error("select one or more hosts and positive rounds")
     if "wustite" in commands and "wustite_nojit" in commands:
@@ -201,8 +235,7 @@ def main():
         workloads = {key: workloads[key] for key in args.case}
     with tempfile.TemporaryDirectory() as directory:
         script = Path(directory) / "work.cjs"
-        compare(commands, args.rounds, workloads,
-                lambda host, cmd, src, ref: sample(host, cmd, script, src, ref))
+        compare(commands, args.rounds, workloads, script, args.timing)
 
 
 if __name__ == "__main__":
