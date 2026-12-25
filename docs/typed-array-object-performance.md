@@ -1,5 +1,7 @@
 # Typed array fill and object literal performance
 
+See the [follow-up on native record and typed array loops](native-record-batches.md) for updated measurements.
+
 The 16 MiB Uint8Array workload dropped from **1,282 to 9 ms**.
 The intermediate build with only bulk fill already reached 9 ms.
 The fill phase fell from 1,279 to 1 ms, while the allocation and

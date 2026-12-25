@@ -66,4 +66,3 @@ if __name__ == "__main__":
     with TemporaryDirectory() as directory:
         for tier in TIERS:
             verify(args.probe.resolve(), Path(directory) / "probe.js", tier)
-
