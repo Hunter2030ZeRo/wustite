@@ -1,5 +1,8 @@
 # Comparing Wustite, V8, JavaScriptCore and SpiderMonkey
 
+See the [process memory comparison](process-memory.md) for separate shell,
+runtime and OpenTerMu measurements.
+
 See the [follow-up comparison after Inferno reduction optimization](jit-reductions.md)
 for the newer results and a rerun of this baseline.
 
