@@ -11,7 +11,7 @@ use crate::vm::{
 
 // Bump for changes to the bytecode, lowering, frame layouts or return convention.
 // Linux x86-64 SysV only. All integral fields are little endian.
-const MAGIC: &[u8; 8] = b"WIA64L\0\x07";
+const MAGIC: &[u8; 8] = b"WIA64L\0\x08";
 const FEATURES: usize = MAGIC.len() + 4 + 4;
 const HEADER: usize = FEATURES + 1;
 const MAX_TEXT: usize = 64 * 1024;
@@ -104,9 +104,22 @@ impl LoopPlan {
                 string(&mut bytes, binding.name());
             }
             for (i, c) in block.constants.iter().enumerate() {
-                if let crate::vm::Constant::String(text) = c {
-                    bytes.extend((i as u64).to_le_bytes());
-                    string(&mut bytes, text);
+                match c {
+                    crate::vm::Constant::String(text) => {
+                        bytes.push(0);
+                        bytes.extend((i as u64).to_le_bytes());
+                        string(&mut bytes, text);
+                    }
+                    crate::vm::Constant::ObjectLiteral(layout) => {
+                        bytes.push(1);
+                        bytes.extend((i as u64).to_le_bytes());
+                        bytes.extend((layout.fields.len() as u64).to_le_bytes());
+                        for (name, register) in &layout.fields {
+                            string(&mut bytes, name);
+                            bytes.extend(register.to_le_bytes());
+                        }
+                    }
+                    _ => {}
                 }
             }
         }

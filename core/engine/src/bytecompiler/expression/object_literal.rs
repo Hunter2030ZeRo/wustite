@@ -1,14 +1,73 @@
-use crate::bytecompiler::{Access, ByteCompiler, FunctionSpec, MethodKind, Register};
+use crate::{
+    bytecompiler::{Access, ByteCompiler, FunctionSpec, MethodKind, Register, ToJsString},
+    property::PropertyKey,
+    vm::{Constant, opcode::LiteralLayout},
+};
 use boa_ast::{
     Expression,
     expression::literal::{ObjectLiteral, PropertyDefinition},
     property::{MethodDefinitionKind, PropertyName},
 };
+use boa_gc::Gc;
 use boa_interner::Sym;
 use thin_vec::ThinVec;
 
 impl ByteCompiler<'_> {
+    // Bound live temporaries and the duplicate-key scan. No definition in
+    // this subset exposes the new object while its values are evaluated.
+    fn try_compile_record(&mut self, literal: &ObjectLiteral, dst: &Register) -> bool {
+        let props = literal.properties();
+        if !(1..=16).contains(&props.len()) {
+            return false;
+        }
+        let mut fields = Vec::with_capacity(props.len());
+        for prop in props {
+            let sym = match prop {
+                PropertyDefinition::IdentifierReference(id) => id.sym(),
+                PropertyDefinition::Property(PropertyName::Literal(name), _)
+                    if *name != Sym::__PROTO__ =>
+                {
+                    name.sym()
+                }
+                _ => return false,
+            };
+            let PropertyKey::String(name) = sym.to_js_string(self.interner()).into() else {
+                return false;
+            };
+            if fields.iter().any(|(other, _)| *other == name) {
+                return false;
+            }
+            fields.push((name, 0));
+        }
+
+        let mut values = Vec::with_capacity(props.len());
+        for (prop, (_, register)) in props.iter().zip(&mut fields) {
+            let value = self.register_allocator.alloc();
+            match prop {
+                PropertyDefinition::IdentifierReference(id) => {
+                    self.access_get(Access::Variable { name: *id }, &value);
+                }
+                PropertyDefinition::Property(_, expr) => self.compile_expr(expr, &value),
+                _ => unreachable!(),
+            }
+            *register = value.index();
+            values.push(value);
+        }
+        let index = self.constants.len() as u32;
+        self.constants
+            .push(Constant::ObjectLiteral(Gc::new(LiteralLayout::new(fields))));
+        self.bytecode
+            .emit_store_object_literal(dst.variable(), index.into());
+        for reg in values {
+            self.register_allocator.dealloc(reg);
+        }
+        true
+    }
+
     pub(crate) fn compile_object_literal(&mut self, literal: &ObjectLiteral, dst: &Register) {
+        if self.try_compile_record(literal, dst) {
+            return;
+        }
         self.bytecode.emit_store_empty_object(dst.variable());
 
         for property in literal.properties() {

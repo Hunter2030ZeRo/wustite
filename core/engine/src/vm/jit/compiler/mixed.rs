@@ -187,7 +187,8 @@ impl Effect {
             Action::CallTwo => Effect::Call { arity: 2, fallback },
             Action::CallThree => Effect::Call { arity: 3, fallback },
             Action::Opaque | Action::Call => match Opcode::decode(opcode) {
-                Opcode::StoreEmptyObject
+                Opcode::StoreObjectLiteral
+                | Opcode::StoreEmptyObject
                 | Opcode::StoreNewArray
                 | Opcode::StoreRegexp
                 | Opcode::DefineOwnPropertyByName

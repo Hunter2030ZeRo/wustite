@@ -100,6 +100,7 @@ impl Handler {
 pub(crate) enum Constant {
     /// Property field names and private names `[[description]]`s.
     String(JsString),
+    ObjectLiteral(Gc<super::opcode::LiteralLayout>),
     Function(Gc<CodeBlock>),
     BigInt(#[unsafe_ignore_trace] JsBigInt),
 
@@ -547,6 +548,9 @@ impl CodeBlock {
             } => {
                 format!("dst:{dst}, binding_index:{binding_index}, ic_index:{ic_index}")
             }
+            Instruction::StoreObjectLiteral { dst, layout } => {
+                format!("dst:{dst}, layout:{layout}")
+            }
             Instruction::DefineOwnPropertyByName {
                 object,
                 value,
@@ -881,8 +885,7 @@ impl CodeBlock {
             | Instruction::PopPrivateEnvironment
             | Instruction::Generator
             | Instruction::AsyncGenerator => String::new(),
-            Instruction::Reserved1
-            | Instruction::Reserved2
+            Instruction::Reserved2
             | Instruction::Reserved3
             | Instruction::Reserved4
             | Instruction::Reserved5
@@ -1009,6 +1012,7 @@ impl Display for CodeBlock {
                             v.to_std_string_escaped().escape_debug()
                         )?;
                     }
+                    Constant::ObjectLiteral(layout) => writeln!(f, "[OBJECT] {:?}", layout.fields)?,
                     Constant::BigInt(v) => writeln!(f, "[BIGINT] {v}n")?,
                     Constant::Function(code) => writeln!(
                         f,

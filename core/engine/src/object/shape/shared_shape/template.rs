@@ -104,6 +104,22 @@ impl ObjectTemplate {
         self
     }
 
+    /// Construct a data-only record without an intermediate heap vector.
+    pub(crate) fn create_record(&self, values: impl ExactSizeIterator<Item = JsValue>) -> JsObject {
+        use crate::{builtins::OrdinaryObject, object::ObjectStorage};
+        let properties = PropertyMap {
+            shape: self.shape.clone().into(),
+            storage: ObjectStorage::from_named(values),
+        };
+        let object = Object {
+            data: ObjectData::new(OrdinaryObject),
+            extensible: true,
+            properties,
+            private_elements: ThinVec::new(),
+        };
+        JsObject::from_object_and_vtable(object, crate::JsData::internal_methods(&OrdinaryObject))
+    }
+
     /// Create an object from the [`ObjectTemplate`]
     ///
     /// The storage must match the properties provided.

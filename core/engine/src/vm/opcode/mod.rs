@@ -2141,8 +2141,8 @@ generate_opcodes! {
     ///   - binding_index: `IndexOperand`
     DefEvalVar { binding_index: IndexOperand },
 
-    /// Reserved [`Opcode`].
-    Reserved1 => Reserved,
+    /// Create an ordinary object from a fixed set of named data slots.
+    StoreObjectLiteral { dst: RegisterOperand, layout: IndexOperand },
     /// Reserved [`Opcode`].
     Reserved2 => Reserved,
     /// Reserved [`Opcode`].

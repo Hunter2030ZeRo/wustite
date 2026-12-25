@@ -65,6 +65,17 @@ impl DerefMut for ObjectStorage {
 }
 
 impl ObjectStorage {
+    pub(super) fn from_named(values: impl ExactSizeIterator<Item = JsValue>) -> Self {
+        if values.len() > INLINE {
+            return Self::Named(values.collect());
+        }
+        let mut storage = Self::default();
+        for value in values {
+            storage.push(value);
+        }
+        storage
+    }
+
     pub(super) fn new(mut named: Vec<JsValue>, elements: IndexedProperties) -> Self {
         if named.len() == 1 {
             return Self::Single {

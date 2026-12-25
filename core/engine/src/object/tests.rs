@@ -141,3 +141,64 @@ fn named_storage_preserves_descriptors_and_array_elements() {
     "#,
     )]);
 }
+
+#[test]
+fn record_literals_evaluate_in_order_and_share_only_the_shape() {
+    use crate::{Context, Source};
+    let ctx = &mut Context::default();
+    let eval = |ctx: &mut Context, src: &str| ctx.eval(Source::from_bytes(src)).unwrap();
+    let first = eval(
+        ctx,
+        r#"
+        function make(n) { return {n, prev:n++, next:n, nested:{x:n}, last:n*2} }
+        const first = make(5);
+        first
+    "#,
+    )
+    .as_object()
+    .unwrap();
+    boa_gc::force_collect();
+    let second = eval(ctx, "const second = make(3); second")
+        .as_object()
+        .unwrap();
+    assert_eq!(
+        first.borrow().shape().to_addr_usize(),
+        second.borrow().shape().to_addr_usize()
+    );
+    assert!(
+        eval(
+            ctx,
+            r#"
+        first.nested.x = 100;
+        delete first.n;
+        const d = Object.getOwnPropertyDescriptor(second, "n");
+        second.n = 20;
+        d.enumerable && d.configurable && d.writable && d.value === 3 &&
+            second.n === 20 && first.prev === 5 && first.next === 6 &&
+            second.nested.x === 4 && second.last === 8 &&
+            Object.keys(second).join() === "n,prev,next,nested,last"
+    "#
+        )
+        .to_boolean()
+    );
+}
+
+#[test]
+fn record_literal_bailouts_and_abrupt_completion() {
+    run_test_actions([TestAction::assert(
+        r#"
+        (() => {
+            const calls = [];
+            function v(x) { calls.push(x); if(x === 2) throw 2; return x }
+            try { const bad = {a:v(1), b:v(2), c:v(3)} } catch(e) { if(e !== 2) return false }
+            const p = {inherited:7};
+            const o = {a:1, __proto__:p, a:2, ...{b:3}, get c(){return this.a+1}, ['d']:4};
+            const dup = {x:1, x:2};
+            const indexed = {a:1, '0':3, b:2};
+            return calls.join() === '1,2' && dup.x === 2 && o.inherited === 7 &&
+                o.c === 3 && o.b === 3 && o.d === 4 && indexed[0] === 3 &&
+                Object.keys(indexed).join() === '0,a,b';
+        })()
+    "#,
+    )]);
+}
