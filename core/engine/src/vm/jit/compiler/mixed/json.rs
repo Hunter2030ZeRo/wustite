@@ -2,76 +2,14 @@
 //! caller still owns the untouched argument list and the original Call PC.
 use crate::{
     Context, JsObject, JsString, JsValue,
-    builtins::{Array, json::Json},
+    builtins::json::{Json, parse_text},
     js_string,
     object::shape::slot::SlotAttributes,
-    property::{CompletePropertyDescriptor, PropertyKey},
+    property::PropertyKey,
 };
-use serde::de::{DeserializeSeed, Deserializer, Error, MapAccess, SeqAccess, Visitor};
-use std::fmt;
 
-// Building a serde_json::Value first can sort keys. Insert in source order,
-// including overwrites and "__proto__", without invoking prototype setters.
-struct Parse<'a>(&'a mut Context);
-
-impl<'de> DeserializeSeed<'de> for Parse<'_> {
-    type Value = JsValue;
-    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<JsValue, D::Error> {
-        d.deserialize_any(self)
-    }
-}
-impl<'de> Visitor<'de> for Parse<'_> {
-    type Value = JsValue;
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("plain JSON data")
-    }
-    fn visit_unit<E>(self) -> Result<JsValue, E> {
-        Ok(JsValue::null())
-    }
-    fn visit_bool<E>(self, v: bool) -> Result<JsValue, E> {
-        Ok(v.into())
-    }
-    fn visit_str<E>(self, v: &str) -> Result<JsValue, E> {
-        Ok(js_string!(v).into())
-    }
-    // Defer decimals, negative zero and wide integers to the engine parser
-    // to keep its exact rounding. Likewise for unmatched surrogate escapes.
-    fn visit_i64<E: Error>(self, v: i64) -> Result<JsValue, E> {
-        i32::try_from(v).map(JsValue::from).map_err(E::custom)
-    }
-    fn visit_u64<E: Error>(self, v: u64) -> Result<JsValue, E> {
-        u32::try_from(v).map(JsValue::from).map_err(E::custom)
-    }
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<JsValue, A::Error> {
-        let mut items = Vec::new();
-        while let Some(item) = seq.next_element_seed(Parse(self.0))? {
-            items.push(item);
-        }
-        Ok(Array::create_array_from_list(items, self.0).into())
-    }
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<JsValue, A::Error> {
-        let obj = JsObject::with_object_proto(self.0.intrinsics());
-        while let Some(key) = map.next_key::<String>()? {
-            let value = map.next_value_seed(Parse(self.0))?;
-            obj.borrow_mut().insert(
-                js_string!(key),
-                CompletePropertyDescriptor::Data {
-                    value,
-                    writable: true,
-                    enumerable: true,
-                    configurable: true,
-                },
-            );
-        }
-        Ok(obj.into())
-    }
-}
 pub(super) fn parse(text: &JsValue, ctx: &mut Context) -> Option<JsValue> {
-    let input = text.as_string()?.to_std_string().ok()?;
-    let mut d = serde_json::Deserializer::from_str(&input);
-    let value = Parse(ctx).deserialize(&mut d).ok()?;
-    d.end().ok()?;
-    Some(value)
+    parse_text(&text.as_string()?, None, ctx).ok()
 }
 
 pub(super) fn stringify(value: &JsValue, ctx: &mut Context) -> Option<JsValue> {

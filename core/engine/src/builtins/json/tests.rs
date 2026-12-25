@@ -362,3 +362,102 @@ fn json_stringify_cyclic_nested_object_throws_type_error() {
         "cyclic object value",
     )]);
 }
+
+#[test]
+fn direct_parse_grammar_and_number_rounding() {
+    run_test_actions([
+        TestAction::assert(
+            r#"
+            ['+1','01','-01','1.', '.5','1e','1e-', 'Infinity','NaN','[1,]',
+             '[,0]','{"a":1,}', '{"a" 1}', '{a:1}', 'true false', '/*x*/1',
+             '"\\x00"', '"\n"', '\u00a0null', '', '["', '1\0'].every(text => {
+                try { JSON.parse(text); return false; }
+                catch (e) { return e instanceof SyntaxError; }
+            })
+        "#,
+        ),
+        TestAction::assert(
+            r#"
+            ['-0','-0.00e+08','1.0000000000000002','1e309','-1e-999','5e-324',
+             '9007199254740993','18446744073709551616','-2147483649'].every(
+                text => Object.is(JSON.parse(' \t' + text + '\r\n'), Number(text)))
+        "#,
+        ),
+        TestAction::assert(r#"JSON.parse('"\ud800"').charCodeAt(0) === 0xd800"#),
+        TestAction::assert(
+            r#"JSON.parse('["한글",1.5e+2,"x\\t\\n\\uD800"]')[2] === "x\t\n\ud800""#,
+        ),
+    ]);
+}
+
+#[test]
+fn direct_parse_own_properties_and_source_order() {
+    run_test_actions([TestAction::assert(
+        r#"
+        (() => {
+            let hits = 0;
+            Object.defineProperty(Object.prototype, "trapped", {
+                set() { hits++; }, configurable: true
+            });
+            try {
+                const obj = JSON.parse('{"b":0,"trapped":2,"__proto__":3,"2":4,"1":5,"b":6}');
+                const d = Object.getOwnPropertyDescriptor(obj, "trapped");
+                return hits === 0 && obj.b === 6 && obj.__proto__ === 3 &&
+                    Object.getPrototypeOf(obj) === Object.prototype &&
+                    Object.keys(obj).join(",") === "1,2,b,trapped,__proto__" &&
+                    d.value === 2 && d.writable && d.configurable && d.enumerable;
+            } finally { delete Object.prototype.trapped; }
+        })()
+    "#,
+    )]);
+}
+
+#[test]
+fn direct_parse_reviver_tracks_original_values_and_replaced_containers() {
+    run_test_actions([TestAction::assert(
+        r#"
+        (() => {
+            const seen = [];
+            const obj = JSON.parse('{"a":0,"b":-0,"c":{"x":1},"a":1.20e+2,"d":["\\ud800",true]}',
+                function(k, v, ctx) {
+                    seen.push([k, ctx.source]);
+                    if (k === "a") { this.b = 0; this.c = {x:1}; }
+                    if (k === "0") return undefined;
+                    return v;
+                });
+            return obj.a === 120 && !(0 in obj.d) &&
+                seen.map(x => x[0]).join(",") === "a,b,x,c,0,1,d," &&
+                seen[0][1] === "1.20e+2" && seen[1][1] === undefined &&
+                seen[2][1] === undefined && seen[4][1] === '"\\ud800"' &&
+                seen[5][1] === "true" && seen[7][1] === undefined;
+        })()
+    "#,
+    )]);
+}
+
+#[test]
+fn direct_parse_deep_containers_and_abrupt_completion() {
+    run_test_actions([
+        TestAction::assert(
+            r#"
+            (() => {
+                let n = 0;
+                const input = "[".repeat(512) + "1" + "]".repeat(512);
+                JSON.parse(input, (k,v) => { n++; return v; });
+                return n === 513;
+            })()
+        "#,
+        ),
+        TestAction::assert(
+            r#"
+            (() => {
+                let n = 0;
+                try { JSON.parse('[1,]', () => n++); } catch(e) {}
+                try { JSON.parse('[1,2]', () => { n++; throw 77; }); }
+                catch(e) { return n === 1 && e === 77; }
+                return false;
+            })()
+        "#,
+        ),
+    ]);
+}
