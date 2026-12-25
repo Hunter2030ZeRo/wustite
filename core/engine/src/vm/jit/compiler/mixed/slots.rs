@@ -81,17 +81,21 @@ impl Slots {
             return Some(s.len().into());
         }
         let object = base.as_object()?;
-        // GetPropertyByValuePush must write back a canonical string for an index.
-        if !preserves_key
-            && object.is_array()
-            && let Key::Register(r) = key
-        {
-            let index = u32::try_from(ctx.vm.get_register(r as usize).as_i32()?).ok()?;
+        if matches!(key, Key::Length(_)) && object.is_array() {
             return object
                 .try_borrow()
                 .ok()?
                 .properties()
-                .get_dense_property(index);
+                .storage
+                .first()
+                .cloned();
+        }
+        // GetPropertyByValuePush must write back a canonical string for an index.
+        if !preserves_key
+            && let Key::Register(r) = key
+            && let Some(index) = ctx.vm.get_register(r as usize).as_i32()
+        {
+            return crate::vm::opcode::read_index(&object, u32::try_from(index).ok()?);
         }
         if !object.is_ordinary() {
             return None;

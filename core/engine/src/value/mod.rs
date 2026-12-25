@@ -1051,7 +1051,7 @@ impl JsValue {
             JsVariant::String(_) => Ok(constructors.string().prototype()),
             JsVariant::Symbol(_) => Ok(constructors.symbol().prototype()),
             JsVariant::BigInt(_) => Ok(constructors.bigint().prototype()),
-            JsVariant::Object(object) => Ok(object.clone()),
+            JsVariant::Object(object) => Ok(object),
         }
     }
 

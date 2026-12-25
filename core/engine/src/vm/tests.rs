@@ -680,3 +680,44 @@ fn with_object_environment_binding_deleted_in_unscopables() {
         TestAction::assert("strictThrew === true"),
     ]);
 }
+
+#[test]
+fn indexed_reads_and_stack_operations_preserve_exotic_behaviour() {
+    run_test_actions([TestAction::assert(
+        r#"
+        (() => {
+            const get = (o,k) => o[k];
+            const a = [7,8];
+            const proto = Object.create(Array.prototype);
+            Object.setPrototypeOf(a, proto);
+            if (get(a,0) !== 7) return false;
+            delete a[0];
+            Object.defineProperty(proto, 0, {get(){return this.length + 4}});
+            if (get(a,0) !== 6) return false;
+            let writes = 0;
+            Object.defineProperty(proto, 2, {set(v){writes += v}});
+            if (a.push(5) !== 3 || writes !== 5 || Object.hasOwn(a, 2)) return false;
+            const fixed = [1,2];
+            Object.defineProperty(fixed, 'length', {writable:false});
+            try { fixed.push(3); return false; } catch(e) { if (!(e instanceof TypeError)) return false; }
+
+            const b = new ArrayBuffer(8, {maxByteLength:16});
+            const view = new Uint16Array(b, 2);
+            view[1] = 333;
+            Object.setPrototypeOf(view, {1:99});
+            if (get(view,1) !== 333) return false;
+            b.resize(4);
+            if (get(view,1) !== undefined) return false;
+            b.resize(8);
+            if (get(view,1) !== 0) return false;
+
+            let calls = 0;
+            const proxy = new Proxy([1], {get(t,k){calls++; return t[k] + 8}});
+            if (get(proxy,0) !== 9 || calls !== 1) return false;
+            const o = {value:41, get n(){return this.value+1}};
+            const child = {__proto__:o, value:1, read(){return super.n}};
+            return o.n === 42 && child.read() === 2;
+        })()
+    "#,
+    )]);
+}

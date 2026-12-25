@@ -1,16 +1,24 @@
 use boa_string::StaticJsStrings;
 
 use crate::{
-    Context, JsExpect, JsResult, JsValue, js_string,
+    Context, JsExpect, JsObject, JsResult, JsValue,
+    builtins::typed_array::TypedArray,
+    js_string,
     object::{internal_methods::InternalMethodPropertyContext, shape::slot::SlotAttributes},
     property::PropertyKey,
     vm::opcode::{IndexOperand, Operation, RegisterOperand},
 };
 
 fn get_by_name<const LENGTH: bool>(
-    (dst, object, receiver, index): (RegisterOperand, &JsValue, &JsValue, IndexOperand),
+    (dst, object, receiver, index): (
+        RegisterOperand,
+        RegisterOperand,
+        RegisterOperand,
+        IndexOperand,
+    ),
     context: &mut Context,
 ) -> JsResult<()> {
+    let object = context.vm.get_register(object.into());
     if LENGTH {
         if let Some(object) = object.as_object()
             && object.is_array()
@@ -50,10 +58,11 @@ fn get_by_name<const LENGTH: bool>(
 
         drop(object_borrowed);
         if slot.attributes.has_get() && result.is_object() {
+            let receiver = context.vm.get_register(receiver.into()).clone();
             result = result
                 .as_object()
                 .js_expect("should contain getter")?
-                .call(receiver, &[], context)?;
+                .call(&receiver, &[], context)?;
         }
         context.vm.set_register(dst.into(), result);
         return Ok(());
@@ -63,8 +72,9 @@ fn get_by_name<const LENGTH: bool>(
 
     let key: PropertyKey = ic.name.clone().into();
 
+    let receiver = context.vm.get_register(receiver.into()).clone();
     let context = &mut InternalMethodPropertyContext::new(context);
-    let result = object.__get__(&key, receiver.clone(), context)?;
+    let result = object.__get__(&key, receiver, context)?;
 
     // Cache the property.
     let slot = *context.slot();
@@ -79,6 +89,21 @@ fn get_by_name<const LENGTH: bool>(
     Ok(())
 }
 
+/// An array hole must still search the prototype chain. Invalid typed
+/// indices, in contrast, always produce undefined.
+#[inline]
+pub(crate) fn read_index(object: &JsObject, index: u32) -> Option<JsValue> {
+    if object.is_array() {
+        return object
+            .try_borrow()
+            .ok()?
+            .properties()
+            .get_dense_property(index);
+    }
+    let view = object.downcast_ref::<TypedArray>()?;
+    Some(view.read_element(f64::from(index)).unwrap_or_default())
+}
+
 fn get_by_value<const PUSH_KEY: bool>(
     (dst, key, receiver, object): (
         RegisterOperand,
@@ -88,7 +113,7 @@ fn get_by_value<const PUSH_KEY: bool>(
     ),
     context: &mut Context,
 ) -> JsResult<()> {
-    // Keep exotic indices and any key coercion on the full property path.
+    // Keep key coercion and canonical key writeback on the full path.
     let base = context.vm.get_register(object.into());
     let key_value = context.vm.get_register(key.into());
     if !PUSH_KEY
@@ -99,6 +124,14 @@ fn get_by_value<const PUSH_KEY: bool>(
         context
             .vm
             .set_register(dst.into(), js_string!([unit].as_slice()).into());
+        return Ok(());
+    }
+    if !PUSH_KEY
+        && let Some(index) = key_value.as_i32().and_then(|v| u32::try_from(v).ok())
+        && let Some(obj) = base.as_object()
+        && let Some(value) = read_index(&obj, index)
+    {
+        context.vm.set_register(dst.into(), value);
         return Ok(());
     }
     let key_value = key_value.clone();
@@ -177,8 +210,7 @@ impl GetLengthProperty {
         (dst, object, index): (RegisterOperand, RegisterOperand, IndexOperand),
         context: &mut Context,
     ) -> JsResult<()> {
-        let object = context.vm.get_register(object.into()).clone();
-        get_by_name::<true>((dst, &object, &object, index), context)
+        get_by_name::<true>((dst, object, object, index), context)
     }
 }
 
@@ -201,8 +233,7 @@ impl GetPropertyByName {
         (dst, object, index): (RegisterOperand, RegisterOperand, IndexOperand),
         context: &mut Context,
     ) -> JsResult<()> {
-        let object = context.vm.get_register(object.into()).clone();
-        get_by_name::<false>((dst, &object, &object, index), context)
+        get_by_name::<false>((dst, object, object, index), context)
     }
 }
 
@@ -230,9 +261,7 @@ impl GetPropertyByNameWithThis {
         ),
         context: &mut Context,
     ) -> JsResult<()> {
-        let receiver = context.vm.get_register(receiver.into()).clone();
-        let object = context.vm.get_register(value.into()).clone();
-        get_by_name::<false>((dst, &object, &receiver, index), context)
+        get_by_name::<false>((dst, value, receiver, index), context)
     }
 }
 

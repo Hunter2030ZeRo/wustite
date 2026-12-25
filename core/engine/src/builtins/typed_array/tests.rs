@@ -259,11 +259,27 @@ fn fill_revalidates_after_coercion_even_when_empty() {
                 fixed.fill(1, 4, {valueOf(){b.resize(2); return 0}});
                 return false;
             } catch (e) { if (!(e instanceof TypeError)) return false; }
+            return true;
+        })()
+        "#,
+    )]);
+}
+
+#[cfg(feature = "experimental")]
+#[test]
+fn detached_during_fill_coercion() {
+    run_test_actions([TestAction::assert(
+        r#"
+        (() => {
+            const b = new ArrayBuffer(8);
+            const a = new Uint16Array(b);
             try {
                 a.fill({valueOf(){b.transfer(); return 2}}, 1, 0);
                 return false;
-            } catch (e) { return e instanceof TypeError; }
+            } catch (e) {
+                return b.detached && e instanceof TypeError && a[0] === undefined;
+            }
         })()
-        "#,
+    "#,
     )]);
 }

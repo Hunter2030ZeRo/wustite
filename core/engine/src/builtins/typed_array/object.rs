@@ -684,40 +684,43 @@ fn typed_array_get_element(obj: &JsObject, index: f64) -> JsResult<Option<JsValu
     let inner = obj
         .downcast_ref::<TypedArray>()
         .js_expect("typed_array_get_element should only be called on TypedArray objects")?;
-    let buffer = inner.viewed_array_buffer();
-    let buffer = buffer.as_buffer();
+    Ok(inner.read_element(index))
+}
 
-    // 1. If IsValidIntegerIndex(O, index) is false, return undefined.
-    let Some(buffer) = buffer.bytes(Ordering::Relaxed) else {
-        return Ok(None);
-    };
+impl TypedArray {
+    /// Read through the current buffer witness, including after detach or resize.
+    pub(crate) fn read_element(&self, index: f64) -> Option<JsValue> {
+        let buffer = self.viewed_array_buffer();
+        let buffer = buffer.as_buffer();
 
-    let Some(index) = inner.validate_index(index, buffer.len()) else {
-        return Ok(None);
-    };
+        // 1. If IsValidIntegerIndex(O, index) is false, return undefined.
+        let buffer = buffer.bytes(Ordering::Relaxed)?;
 
-    // 2. Let offset be O.[[ByteOffset]].
-    let offset = inner.byte_offset();
+        let index = self.validate_index(index, buffer.len())?;
 
-    // 3. Let elementSize be TypedArrayElementSize(O).
-    let size = inner.kind.element_size();
+        // 2. Let offset be O.[[ByteOffset]].
+        let offset = self.byte_offset();
 
-    // 4. Let byteIndexInBuffer be (ℝ(index) × elementSize) + offset.
-    let byte_index = ((index * size) + offset) as usize;
+        // 3. Let elementSize be TypedArrayElementSize(O).
+        let size = self.kind.element_size();
 
-    // 5. Let elementType be TypedArrayElementType(O).
-    let elem_type = inner.kind();
+        // 4. Let byteIndexInBuffer be (ℝ(index) × elementSize) + offset.
+        let byte_index = ((index * size) + offset) as usize;
 
-    // 6. Return GetValueFromBuffer(O.[[ViewedArrayBuffer]], byteIndexInBuffer, elementType, true, unordered).
-    // SAFETY: The TypedArray object guarantees that the buffer is aligned.
-    // The call to `is_valid_integer_index` guarantees that the index is in-bounds.
-    let value = unsafe {
-        buffer
-            .subslice(byte_index..)
-            .get_value(elem_type, Ordering::Relaxed)
-    };
+        // 5. Let elementType be TypedArrayElementType(O).
+        let elem_type = self.kind();
 
-    Ok(Some(value.into()))
+        // 6. Return GetValueFromBuffer(O.[[ViewedArrayBuffer]], byteIndexInBuffer, elementType, true, unordered).
+        // SAFETY: The TypedArray object guarantees that the buffer is aligned.
+        // The call to `is_valid_integer_index` guarantees that the index is in-bounds.
+        let value = unsafe {
+            buffer
+                .subslice(byte_index..)
+                .get_value(elem_type, Ordering::Relaxed)
+        };
+
+        Some(value.into())
+    }
 }
 
 /// Abstract operation `TypedArraySetElement ( O, index, value )`.

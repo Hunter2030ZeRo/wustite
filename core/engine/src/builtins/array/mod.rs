@@ -356,19 +356,11 @@ impl Array {
 
     // The array template has writable length in slot 0. Require a
     // hole-free dense prefix and recheck the template on every call.
-    fn dense_stack(
-        o: &JsObject,
-        len: u64,
-        items: Option<&[JsValue]>,
-        ctx: &Context,
-    ) -> Option<JsValue> {
-        if !o.is_array() || !o.extensible() || len > i32::MAX as u64 {
+    fn dense_stack(o: &JsObject, items: Option<&[JsValue]>, ctx: &Context) -> Option<JsValue> {
+        if !o.is_array() || !o.extensible() {
             return None;
         }
-        if let Some(items) = items {
-            if (len as usize).checked_add(items.len())? > i32::MAX as usize {
-                return None;
-            }
+        if items.is_some() {
             // Set must observe inherited setters and non-writable indices.
             let mut proto = o.prototype();
             for _ in 0..16 {
@@ -397,7 +389,12 @@ impl Array {
         {
             return None;
         }
+        // The template guarantees a writable own length in slot zero.
         let props = array.properties_mut();
+        let len = usize::try_from(props.storage[0].as_i32()?).ok()?;
+        if len.checked_add(items.map_or(0, <[JsValue]>::len))? > i32::MAX as usize {
+            return None;
+        }
         let dense = props.indexed_properties_mut();
         let size = match dense {
             IndexedProperties::DenseI32(v) => v.len(),
@@ -405,7 +402,7 @@ impl Array {
             IndexedProperties::DenseElement(v) => v.len(),
             _ => return None,
         };
-        if size != len as usize {
+        if size != len {
             return None;
         }
         if let Some(items) = items {
@@ -1002,11 +999,11 @@ impl Array {
     ) -> JsResult<JsValue> {
         // 1. Let O be ? ToObject(this value).
         let o = this.to_object(context)?;
-        // 2. Let len be ? LengthOfArrayLike(O).
-        let mut len = o.length_of_array_like(context)?;
-        if let Some(result) = Self::dense_stack(&o, len, Some(args), context) {
+        if let Some(result) = Self::dense_stack(&o, Some(args), context) {
             return Ok(result);
         }
+        // 2. Let len be ? LengthOfArrayLike(O).
+        let mut len = o.length_of_array_like(context)?;
         // 3. Let argCount be the number of elements in items.
         let arg_count = args.len() as u64;
         // 4. If len + argCount > 2^53 - 1, throw a TypeError exception.
@@ -1044,11 +1041,11 @@ impl Array {
     pub(crate) fn pop(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
         // 1. Let O be ? ToObject(this value).
         let o = this.to_object(context)?;
-        // 2. Let len be ? LengthOfArrayLike(O).
-        let len = o.length_of_array_like(context)?;
-        if let Some(result) = Self::dense_stack(&o, len, None, context) {
+        if let Some(result) = Self::dense_stack(&o, None, context) {
             return Ok(result);
         }
+        // 2. Let len be ? LengthOfArrayLike(O).
+        let len = o.length_of_array_like(context)?;
         // 3. If len = 0, then
         if len == 0 {
             // a. Perform ? Set(O, "length", +0𝔽, true).
