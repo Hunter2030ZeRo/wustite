@@ -707,13 +707,10 @@ impl BuiltinTypedArray {
         // 3. Let len be TypedArrayLength(taRecord).
         let len = ta.borrow().data().array_length(buf_len);
 
-        let value: JsValue = if ta.borrow().data().kind().content_type() == ContentType::BigInt {
-            // 4. If O.[[ContentType]] is BigInt, set value to ? ToBigInt(value).
-            args.get_or_undefined(0).to_bigint(context)?.into()
-        } else {
-            // 5. Otherwise, set value to ? ToNumber(value).
-            args.get_or_undefined(0).to_number(context)?.into()
-        };
+        // 4-5. Convert once, before coercing the bounds. All stores use the
+        // same element kind, even if a coercion resizes the buffer.
+        let kind = ta.borrow().data().kind();
+        let element = kind.get_element(args.get_or_undefined(0), context)?;
 
         // 6. Let relativeStart be ? ToIntegerOrInfinity(start).
         // 7. If relativeStart = -∞, let startIndex be 0.
@@ -729,40 +726,47 @@ impl BuiltinTypedArray {
 
         // 14. Set taRecord to MakeTypedArrayWithBufferWitnessRecord(O, seq-cst).
         // 15. If IsTypedArrayOutOfBounds(taRecord) is true, throw a TypeError exception.
-        let len = {
-            let ta = ta.borrow();
-
-            let Some(buf_len) = ta
-                .data()
-                .viewed_array_buffer()
-                .as_buffer()
-                .bytes(Ordering::SeqCst)
-                .filter(|b| !ta.data().is_out_of_bounds(b.len()))
-                .map(|b| b.len())
-            else {
-                return Err(JsNativeError::typ()
-                    .with_message("typed array is outside the bounds of its inner buffer")
-                    .into());
-            };
-
-            // 16. Set len to TypedArrayLength(taRecord).
-            ta.data().array_length(buf_len)
+        let ta = ta.borrow();
+        let view = ta.data();
+        let mut buffer = view.viewed_array_buffer().as_buffer_mut();
+        let Some(mut bytes) = buffer
+            .bytes(Ordering::SeqCst)
+            .filter(|b| !view.is_out_of_bounds(b.len()))
+        else {
+            return Err(JsNativeError::typ()
+                .with_message("typed array is outside the bounds of its inner buffer")
+                .into());
         };
 
-        // 17. Set endIndex to min(endIndex, len).
-        let end_index = min(end_index, len);
-
-        // 18. Let k be startIndex.
-        // 19. Repeat, while k < endIndex,
-
-        let ta = ta.upcast();
-        for k in start_index..end_index {
-            // a. Let Pk be ! ToString(𝔽(k)).
-            // b. Perform ! Set(O, Pk, value, true).
-            ta.set(k, value.clone(), true, context)
-                .js_expect("Set cannot fail here")?;
-
-            // c. Set k to k + 1.
+        // 16-19. No more user code can run. Clamp a length-tracking view
+        // after a shrink, but never extend the original range on growth.
+        let end_index = min(end_index, view.array_length(bytes.len()));
+        if start_index < end_index {
+            let size = kind.element_size();
+            let start = (view.byte_offset() + start_index * size) as usize;
+            let end = (view.byte_offset() + end_index * size) as usize;
+            match bytes.subslice_mut(start..end) {
+                SliceRefMut::Slice(dst) => {
+                    let bits = element.to_bits();
+                    match size {
+                        1 => dst.fill(bits as u8),
+                        2 => dst.as_chunks_mut::<2>().0.fill((bits as u16).to_ne_bytes()),
+                        4 => dst.as_chunks_mut::<4>().0.fill((bits as u32).to_ne_bytes()),
+                        8 => dst.as_chunks_mut::<8>().0.fill(bits.to_ne_bytes()),
+                        _ => unreachable!("invalid typed array element size"),
+                    }
+                }
+                SliceRefMut::AtomicSlice(dst) => {
+                    // Shared views require one atomic store per element.
+                    for chunk in dst.chunks_exact(size as usize) {
+                        // SAFETY: the view guarantees an aligned byte offset,
+                        // and each chunk spans exactly one element of its kind.
+                        unsafe {
+                            SliceRefMut::AtomicSlice(chunk).set_value(element, Ordering::Relaxed);
+                        }
+                    }
+                }
+            }
         }
 
         // 20. Return O.

@@ -208,3 +208,62 @@ fn uint8array_from_base64_rejects_trailing_non_whitespace_after_padding() {
         "Invalid base64 string",
     )]);
 }
+
+#[test]
+fn fill_preserves_view_boundaries_and_element_bits() {
+    run_test_actions([TestAction::assert(
+        r#"
+        (() => {
+            for (const Buffer of [ArrayBuffer, SharedArrayBuffer]) {
+                for (const Kind of [Int8Array, Uint8Array, Uint8ClampedArray, Int16Array,
+                    Uint16Array, Int32Array, Uint32Array, Float32Array, Float64Array,
+                    BigInt64Array, BigUint64Array]) {
+                    const big = Kind === BigInt64Array || Kind === BigUint64Array;
+                    const b = new Buffer(9 * Kind.BYTES_PER_ELEMENT);
+                    const all = new Kind(b);
+                    const a = new Kind(b, Kind.BYTES_PER_ELEMENT, 7);
+                    for (const v of big ? [-1n, 18446744073709551619n] :
+                            [-0, -1234.5, 256.5, 2.5, 3.5, NaN, Infinity]) {
+                        const ref = new Kind(1);
+                        ref[0] = v;
+                        if (a.fill(v, 1, -2) !== a) return false;
+                        for (let i = 0; i < all.length; i++) {
+                            const expected = i >= 2 && i < 6 ? ref[0] : big ? 0n : 0;
+                            if (!Object.is(all[i], expected)) return false;
+                        }
+                    }
+                }
+            }
+            return true;
+        })()
+        "#,
+    )]);
+}
+
+#[test]
+fn fill_revalidates_after_coercion_even_when_empty() {
+    run_test_actions([TestAction::assert(
+        r#"
+        (() => {
+            const b = new ArrayBuffer(8, {maxByteLength: 16});
+            const a = new Uint16Array(b);
+            let order = "";
+            a.fill({valueOf(){order += 'v'; return 258}},
+                   {valueOf(){order += 's'; return 1}},
+                   {valueOf(){order += 'e'; b.resize(6); return 4}});
+            if (order !== "vse" || a.join() !== "0,258,258") return false;
+            a.fill({valueOf(){b.resize(10); return 3}});
+            if (a.join() !== "3,3,3,0,0") return false;
+            const fixed = new Uint16Array(b, 2, 4);
+            try {
+                fixed.fill(1, 4, {valueOf(){b.resize(2); return 0}});
+                return false;
+            } catch (e) { if (!(e instanceof TypeError)) return false; }
+            try {
+                a.fill({valueOf(){b.transfer(); return 2}}, 1, 0);
+                return false;
+            } catch (e) { return e instanceof TypeError; }
+        })()
+        "#,
+    )]);
+}
