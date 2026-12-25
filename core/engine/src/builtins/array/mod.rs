@@ -356,7 +356,11 @@ impl Array {
 
     // The array template has writable length in slot 0. Require a
     // hole-free dense prefix and recheck the template on every call.
-    fn dense_stack(o: &JsObject, items: Option<&[JsValue]>, ctx: &Context) -> Option<JsValue> {
+    pub(crate) fn dense_stack(
+        o: &JsObject,
+        items: Option<&[JsValue]>,
+        ctx: &Context,
+    ) -> Option<JsValue> {
         if !o.is_array() || !o.extensible() {
             return None;
         }
@@ -406,6 +410,9 @@ impl Array {
             return None;
         }
         if let Some(items) = items {
+            if items.is_empty() {
+                return Some(props.storage[0].clone());
+            }
             for v in items {
                 // push_dense only fails on sparse storage. Its transitions
                 // between integer, double and tagged vectors stay dense.

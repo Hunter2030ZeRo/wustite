@@ -51,7 +51,7 @@ impl LiteralLayout {
         }
     }
 
-    fn template(&self, context: &Context) -> ObjectTemplate {
+    pub(crate) fn template(&self, context: &Context) -> ObjectTemplate {
         let intrinsics = context.intrinsics();
         if let Some(shape) = self
             .cached

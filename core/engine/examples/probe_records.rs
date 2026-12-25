@@ -39,6 +39,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     for s in block.jit_loop_stats() {
         println!(
+            "record stores {:?} reads {:?}",
+            s.native_records, s.native_record_reads
+        );
+        println!(
             "tiers {:?} mixed {} num {} trace {} exits {} bail {} decodes {} admitted {}",
             s.iterations,
             s.mixed_iterations,

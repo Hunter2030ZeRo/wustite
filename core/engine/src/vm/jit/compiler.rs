@@ -1,3 +1,4 @@
+mod batch;
 mod linear;
 pub(super) mod mixed;
 pub(super) mod trace;

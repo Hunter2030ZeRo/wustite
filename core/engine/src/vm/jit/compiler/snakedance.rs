@@ -1,6 +1,10 @@
 //! Direct x86-64 `SysV` emitter. Spills live in private scratch.
 mod allocate;
 pub(super) mod number;
+
+pub(super) fn batch(plan: &super::batch::Plan) -> Option<Page> {
+    plan.emit::<1>()
+}
 use super::x64::Page;
 use super::{
     super::lowering::{LIMIT, MAX_OPS, Op, Plan, SIDE_UNIT, SLOTS, Target},

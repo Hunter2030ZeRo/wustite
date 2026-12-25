@@ -220,7 +220,26 @@ struct Block {
     taken: Option<(u32, usize)>,
 }
 
-pub(in crate::vm::jit) struct Plan {
+pub(in crate::vm::jit) enum Plan {
+    General(GeneralPlan),
+    Batch(super::batch::Plan),
+}
+
+impl Plan {
+    pub(in crate::vm::jit) fn read(code: &CodeBlock, map: Input<'_>) -> Option<Self> {
+        if let Some(batch) = super::batch::Plan::read(code, map) {
+            return Some(Self::Batch(batch));
+        }
+        GeneralPlan::read(code, map).map(Self::General)
+    }
+    pub(in crate::vm::jit) fn expression_count(&self) -> u32 {
+        match self {
+            Self::General(plan) => plan.blocks.iter().map(|b| b.values.len() as u32).sum(),
+            Self::Batch(_) => 0,
+        }
+    }
+}
+pub(in crate::vm::jit) struct GeneralPlan {
     head: u32,
     tail: u32,
     counter: usize,
@@ -230,8 +249,8 @@ pub(in crate::vm::jit) struct Plan {
     blocks: Vec<Block>,
 }
 
-impl Plan {
-    pub(in crate::vm::jit) fn read(code: &CodeBlock, map: Input<'_>) -> Option<Self> {
+impl GeneralPlan {
+    fn read(code: &CodeBlock, map: Input<'_>) -> Option<Self> {
         let facts = map.instructions;
         let (tail, body) = facts.split_last()?;
         let [step, test, count, ..] = body else {
@@ -330,10 +349,6 @@ impl Plan {
         })
     }
 
-    pub(in crate::vm::jit) fn expression_count(&self) -> u32 {
-        self.blocks.iter().map(|b| b.values.len() as u32).sum()
-    }
-
     fn inputs(&self, ctx: &Context) -> Option<(i32, i32)> {
         Some((
             ctx.vm.get_register(self.counter).as_i32()?,
@@ -352,7 +367,7 @@ struct Run<'a> {
     slots: Slots,
     stats: &'a mut LoopStats,
     ctx: &'a mut Context,
-    plan: &'a Plan,
+    plan: &'a GeneralPlan,
     bound: i32,
     stopped: bool,
     completion: ControlFlow<CompletionRecord>,
@@ -512,6 +527,15 @@ pub(in crate::vm::jit) struct Code {
 
 impl Code {
     pub(in crate::vm::jit) fn compile(plan: &Plan, tier: usize) -> Option<Self> {
+        match plan {
+            Plan::General(blocks) => Self::compile_blocks(blocks, tier),
+            Plan::Batch(batch) => Some(Self {
+                page: batch.compile(tier)?,
+                tier,
+            }),
+        }
+    }
+    fn compile_blocks(plan: &GeneralPlan, tier: usize) -> Option<Self> {
         let mut w = Writer::default();
         // SysV: RBX=Run, R12D=index, R13D=bound, R14D=remaining, R15=helper.
         // Five preserved registers align RSP at each call. No embedded address.
@@ -598,6 +622,13 @@ impl Code {
         ctx: &mut Context,
         stats: &mut LoopStats,
     ) -> (u32, bool, ControlFlow<CompletionRecord>) {
+        let plan = match plan {
+            Plan::General(plan) => plan,
+            Plan::Batch(batch) => {
+                let n = batch.run(&self.page, self.tier, ctx, stats);
+                return (n.unwrap_or(0), n.is_none(), ControlFlow::Continue(()));
+            }
+        };
         let Some((i, bound)) = plan.inputs(ctx) else {
             return (0, true, ControlFlow::Continue(()));
         };
@@ -652,7 +683,7 @@ impl Code {
         if let Some((id, at, leaf)) = run.observed {
             let start = std::time::Instant::now();
             plan.blocks[id].steps[at].leaf = Some(leaf);
-            if let Some(next) = Self::compile(plan, self.tier) {
+            if let Some(next) = Self::compile_blocks(plan, self.tier) {
                 *self = next;
                 stats.inlined_calls += 1;
                 stats.mixed_compilations += 1;

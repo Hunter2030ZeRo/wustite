@@ -190,6 +190,10 @@ pub struct LoopStats {
     /// Completed native counted loops with helper-backed JS basic blocks.
     /// Included in iterations. These are not transactional Number iterations.
     pub mixed_iterations: u64,
+    /// Records initialized with native stores per tier.
+    pub native_records: [u64; 3],
+    /// Dense records consumed by native slot loads per tier.
+    pub native_record_reads: [u64; 3],
     /// Installed helper-backed loop plans.
     pub mixed_compilations: u32,
     /// Static expression sites emitted into mixed loop code.

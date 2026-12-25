@@ -2,6 +2,10 @@
 mod integer;
 use integer::{Bank, region};
 pub(super) mod number;
+
+pub(super) fn batch(plan: &super::batch::Plan) -> Option<super::x64::Page> {
+    plan.emit::<4>()
+}
 use super::{
     super::lowering::{LIMIT, MAX_OPS, Op, Plan, SIDE_UNIT, SLOTS, Target},
     simplify::{destination, simplify},

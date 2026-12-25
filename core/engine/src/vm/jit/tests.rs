@@ -2885,3 +2885,68 @@ fn path_jit_unavoidable_store_does_not_interrupt_hot_arms() {
     let s = paths(&f);
     assert!(s.paired_executions > 9900, "{s:?}");
 }
+
+#[cfg(not(feature = "jsvalue-enum"))]
+fn run_record_script(source: &str) -> (JsValue, Vec<LoopStats>) {
+    let ctx = &mut Context::default();
+    let script = crate::Script::parse(Source::from_bytes(source), None, ctx).unwrap();
+    let block = script.codeblock(ctx).unwrap();
+    let value = script.evaluate(ctx).unwrap();
+    (value, block.jit_loop_stats().collect())
+}
+
+#[cfg(not(feature = "jsvalue-enum"))]
+#[test]
+fn native_record_batch_build_and_reduce() {
+    let (value, stats) = run_record_script(
+        r"
+        const rows=[];
+        for(let j=0;j<5003;j++)rows.push({q:j,r:j-3,s:j*5,t:7,u:j+1000});
+        let total=0;
+        for(let k=0;k<rows.length;k++)total+=rows[k].s+rows[k].r-rows[k].q;
+        if(rows.length!==5003||rows[2050].u!==3050||rows[4096].t!==7||rows[4096]===rows[4097])throw Error();
+        total;
+    ",
+    );
+    assert_eq!(value.as_number(), Some(5003. * (2501. * 5. - 3.)));
+    assert!(
+        stats[0].native_records.iter().sum::<u64>() > 4000,
+        "{:?}",
+        stats[0]
+    );
+    assert!(
+        stats[1].native_record_reads.iter().sum::<u64>() > 4000,
+        "{:?}",
+        stats[1]
+    );
+}
+
+#[cfg(not(feature = "jsvalue-enum"))]
+#[test]
+fn native_record_batch_guards_before_publication() {
+    let (value, stats) = run_record_script(
+        r"
+        const rows=[];
+        for(let i=0;i<4099;i++)rows.push({score:i});
+        let calls=0;
+        Object.defineProperty(rows[1200],'score',{get(){calls++;return 0.5}});
+        rows[1500].score=1.25;
+        let total=0;
+        for(let i=0;i<rows.length;i++)total+=rows[i].score;
+        if(calls!==1)throw Error();
+        total;
+    ",
+    );
+    assert_eq!(value.as_number(), Some(4099. * 2049. - 2700. + 1.75));
+    assert!(stats[1].side_exits > 0);
+    let (value, stats) = run_record_script(
+        r"
+        const a=[];let calls=0;
+        Array.prototype.push=function(row){calls+=row.k};
+        for(let j=0;j<1000;j++)a.push({k:j+1});
+        calls+a.length;
+    ",
+    );
+    assert_eq!(value.as_number(), Some(500500.));
+    assert_eq!(stats[0].native_records, [0; 3]);
+}
