@@ -283,3 +283,22 @@ fn detached_during_fill_coercion() {
     "#,
     )]);
 }
+
+#[test]
+fn narrow_elements_reduce_large_numbers_before_casting() {
+    run_test_actions([TestAction::assert(
+        r#"
+        [Int8Array, Uint8Array, Int16Array, Uint16Array].every(C => {
+            const a = new C(4);
+            a.fill(1e34);
+            a[1] = 2 ** 63 + 2048;
+            a[2] = -(2 ** 63 + 2048);
+            a[3] = -257.9;
+            const signed = C === Int8Array || C === Int16Array;
+            return a[0] === 0 && a[1] === (C.BYTES_PER_ELEMENT === 1 ? 0 : 2048)
+                && a[2] === (C.BYTES_PER_ELEMENT === 1 ? 0 : signed ? -2048 : 63488)
+                && a[3] === (C.BYTES_PER_ELEMENT === 1 ? signed ? -1 : 255 : signed ? -257 : 65279);
+        })
+        "#,
+    )]);
+}
